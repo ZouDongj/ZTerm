@@ -1822,6 +1822,13 @@ const PTY_FLUSH_INTERVAL_MS: u64 = 4;
 /// `ZTERM_PTY_FLUSH_MS=<n>` always wins, so both settings stay scriptable.
 const PTY_LOOSE_FLUSH_WINDOW_MS: u64 = 40;
 const PTY_MAX_FLUSH_WINDOW_MS: u64 = 200;
+/// SSH channels can emit bursts of small (~30-80B) packets across many open
+/// tabs; emitting every ChannelMsg::Data as its own WebView2 IPC starves the
+/// renderer frame budget and xterm's WriteBuffer timers (issue #85). Coalesce
+/// per SSH reader on demand with the same 4ms default window as local PTY,
+/// bounded by SSH_OUTBOX_MAX_BYTES so sustained floods still flush promptly.
+const SSH_FLUSH_INTERVAL_MS: u64 = PTY_FLUSH_INTERVAL_MS;
+const SSH_OUTBOX_MAX_BYTES: usize = 64 * 1024;
 
 fn pty_flush_interval_ms(loose: bool) -> u64 {
     pty_flush_interval_from(std::env::var("ZTERM_PTY_FLUSH_MS").ok().as_deref(), loose)
@@ -1837,6 +1844,71 @@ fn pty_flush_interval_from(explicit: Option<&str>, loose: bool) -> u64 {
         return PTY_LOOSE_FLUSH_WINDOW_MS;
     }
     PTY_FLUSH_INTERVAL_MS
+}
+
+fn ssh_flush_interval_ms() -> u64 {
+    ssh_flush_interval_from(std::env::var("ZTERM_SSH_FLUSH_MS").ok().as_deref())
+}
+
+fn ssh_flush_interval_from(explicit: Option<&str>) -> u64 {
+    if let Some(raw) = explicit {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return ms.min(PTY_MAX_FLUSH_WINDOW_MS);
+        }
+    }
+    SSH_FLUSH_INTERVAL_MS
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SshOutboxAction {
+    None,
+    ArmTimer(std::time::Duration),
+    FlushNow(String),
+}
+
+struct SshOutbox {
+    buf: String,
+    flush_ms: u64,
+    max_bytes: usize,
+}
+
+impl SshOutbox {
+    fn new(flush_ms: u64, max_bytes: usize) -> Self {
+        Self {
+            buf: String::new(),
+            flush_ms,
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    fn push(&mut self, text: &str, timer_armed: bool) -> SshOutboxAction {
+        if text.is_empty() {
+            return SshOutboxAction::None;
+        }
+        self.buf.push_str(text);
+        if self.flush_ms == 0 || self.buf.len() >= self.max_bytes {
+            return SshOutboxAction::FlushNow(std::mem::take(&mut self.buf));
+        }
+        if !timer_armed {
+            return SshOutboxAction::ArmTimer(std::time::Duration::from_millis(self.flush_ms));
+        }
+        SshOutboxAction::None
+    }
+
+    fn take(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.buf))
+        }
+    }
+}
+
+fn flush_ssh_outbox(app: &AppHandle, tid: &str, outbox: &mut SshOutbox, flush_armed: &mut bool) {
+    *flush_armed = false;
+    if let Some(data) = outbox.take() {
+        let _ = app.emit("pty-output", json!({ "tabId": tid, "data": data }));
+    }
 }
 
 // Every tick drains the available bytes. Equal-sized consecutive bursts are
@@ -4005,8 +4077,18 @@ pub async fn ssh_connect(
         ));
         tokio::pin!(login_retire_timeout);
         let mut login_retire_fired = false;
+        let mut ssh_outbox = SshOutbox::new(ssh_flush_interval_ms(), SSH_OUTBOX_MAX_BYTES);
+        // Same anti-spin latch discipline as login_retire_timeout above (issue #15):
+        // keep flush_armed false when idle so the pinned sleep is never polled
+        // once fired, and reset it only when new output arms a coalescing window.
+        let flush_sleep = tokio::time::sleep(std::time::Duration::ZERO);
+        tokio::pin!(flush_sleep);
+        let mut flush_armed = false;
         loop {
             tokio::select! {
+                _ = &mut flush_sleep, if flush_armed => {
+                    flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_armed);
+                }
                 _ = &mut login_retire_timeout, if !login_retire_fired => {
                     login_retire_fired = true;
                     // Required steps that never matched mean the script did not
@@ -4071,9 +4153,20 @@ pub async fn ssh_connect(
                                     }
                                 }
                             }
-                            let _ = app2.emit("pty-output", json!({ "tabId": tid, "data": text }));
+                            match ssh_outbox.push(&text, flush_armed) {
+                                SshOutboxAction::None => {}
+                                SshOutboxAction::ArmTimer(delay) => {
+                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + delay);
+                                    flush_armed = true;
+                                }
+                                SshOutboxAction::FlushNow(data) => {
+                                    flush_armed = false;
+                                    let _ = app2.emit("pty-output", json!({ "tabId": tid, "data": data }));
+                                }
+                            }
                         }
                         Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) => {
+                            flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_armed);
                             let path = if matches!(msg, Some(russh::ChannelMsg::Eof)) {
                                 "channel-eof"
                             } else {
@@ -4083,6 +4176,7 @@ pub async fn ssh_connect(
                             break;
                         }
                         None => {
+                            flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_armed);
                             emit_ssh_disconnected(&app2, &tid, Some(&rid), Some("session-ended"), &reason_reader, &announced_reader);
                             break;
                         }
@@ -4093,6 +4187,7 @@ pub async fn ssh_connect(
                     if let Some((cols, rows)) = resize {
                         let _ = channel.window_change(cols as u32, rows as u32, 0, 0).await;
                     } else {
+                        flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_armed);
                         break; // channel closed
                     }
                 }
@@ -12876,6 +12971,138 @@ mod tests {
             assert_eq!(drain_pty_outbox(&mut outbox), b"second");
             assert!(drain_pty_outbox(&mut outbox).is_empty());
         }
+    }
+
+    #[test]
+    fn ssh_flush_interval_pure_branches() {
+        assert_eq!(ssh_flush_interval_from(None), SSH_FLUSH_INTERVAL_MS);
+        assert_eq!(ssh_flush_interval_from(Some("0")), 0);
+        assert_eq!(ssh_flush_interval_from(Some("12")), 12);
+        assert_eq!(
+            ssh_flush_interval_from(Some("999999")),
+            PTY_MAX_FLUSH_WINDOW_MS
+        );
+        assert_eq!(ssh_flush_interval_from(Some("bad")), SSH_FLUSH_INTERVAL_MS);
+        assert_eq!(ssh_flush_interval_from(Some("  16  ")), 16);
+    }
+
+    #[test]
+    fn ssh_outbox_coalesces_bounds_and_skips_empty() {
+        let mut box4 = SshOutbox::new(4, 16);
+        // Empty chunk (e.g. split multi-byte UTF-8 lead byte) neither emits nor arms.
+        assert_eq!(box4.push("", false), SshOutboxAction::None);
+        assert_eq!(box4.take(), None);
+
+        // First chunk arms timer; subsequent small chunks coalesce without re-arming.
+        assert_eq!(
+            box4.push("abc", false),
+            SshOutboxAction::ArmTimer(std::time::Duration::from_millis(4))
+        );
+        assert_eq!(box4.push("def", true), SshOutboxAction::None);
+        assert_eq!(box4.take(), Some("abcdef".to_string()));
+        assert_eq!(box4.take(), None);
+
+        // Exceeding max_bytes flushes immediately so sustained floods never starve.
+        assert_eq!(
+            box4.push("01234567", false),
+            SshOutboxAction::ArmTimer(std::time::Duration::from_millis(4))
+        );
+        assert_eq!(
+            box4.push("89abcdef", true),
+            SshOutboxAction::FlushNow("0123456789abcdef".to_string())
+        );
+        assert_eq!(box4.take(), None);
+
+        // Zero flush window emits every non-empty chunk immediately without arming.
+        let mut box0 = SshOutbox::new(0, 16);
+        assert_eq!(box0.push("", false), SshOutboxAction::None);
+        assert_eq!(
+            box0.push("instant", false),
+            SshOutboxAction::FlushNow("instant".to_string())
+        );
+        assert_eq!(box0.take(), None);
+    }
+
+    #[tokio::test]
+    async fn ssh_outbox_select_coalesces_flushes_on_eof_and_never_spins_idle() {
+        let (tx, mut rx) = mpsc::channel::<Option<&'static str>>(16);
+        let first_flushed = Arc::new(tokio::sync::Notify::new());
+        let first_flushed_sender = Arc::clone(&first_flushed);
+        let mut outbox = SshOutbox::new(4, 10);
+        let flush_sleep = tokio::time::sleep(std::time::Duration::ZERO);
+        tokio::pin!(flush_sleep);
+        let mut flush_armed = false;
+        let mut events: Vec<String> = Vec::new();
+
+        tx.send(Some("a")).await.unwrap();
+        tx.send(Some("b")).await.unwrap();
+        tx.send(Some("c")).await.unwrap();
+        // Wait for the first coalesced timer flush, dwell idle to prove the
+        // disarmed sleep never re-fires, trigger a max_bytes FlushNow that must
+        // disarm an active timer, then send a trailing chunk + EOF.
+        let sender = tokio::spawn(async move {
+            first_flushed_sender.notified().await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            tx.send(Some("1234")).await.unwrap();
+            tx.send(Some("567890")).await.unwrap(); // hits max_bytes=10 -> FlushNow disarms timer
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tx.send(Some("tail")).await.unwrap();
+            tx.send(None).await.unwrap();
+        });
+
+        let mut timer_fires = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut flush_sleep, if flush_armed => {
+                    flush_armed = false;
+                    timer_fires += 1;
+                    if let Some(data) = outbox.take() {
+                        events.push(format!("out:{data}"));
+                    }
+                    if timer_fires == 1 {
+                        first_flushed.notify_one();
+                    }
+                }
+                msg = rx.recv() => {
+                    match msg {
+                        Some(Some(chunk)) => {
+                            match outbox.push(chunk, flush_armed) {
+                                SshOutboxAction::None => {}
+                                SshOutboxAction::ArmTimer(delay) => {
+                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + delay);
+                                    flush_armed = true;
+                                }
+                                SshOutboxAction::FlushNow(data) => {
+                                    flush_armed = false;
+                                    events.push(format!("out:{data}"));
+                                }
+                            }
+                        }
+                        Some(None) | None => {
+                            if let Some(data) = outbox.take() {
+                                events.push(format!("out:{data}"));
+                            }
+                            events.push("eof".to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        sender.await.unwrap();
+        assert_eq!(
+            timer_fires, 1,
+            "idle periods and max_bytes FlushNow must not re-fire the pinned sleep"
+        );
+        assert_eq!(
+            events,
+            vec![
+                "out:abc".to_string(),
+                "out:1234567890".to_string(),
+                "out:tail".to_string(),
+                "eof".to_string()
+            ]
+        );
     }
 
     #[test]

@@ -4,10 +4,28 @@
 function buildHighlightRegex(text, isRegExp, isCaseSensitive) {
     try {
         const src = isRegExp ? text : text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        return new RegExp(src, isCaseSensitive ? 'gd' : 'gid');
+        return new RegExp(src, isCaseSensitive ? 'g' : 'gi');
     } catch (e) {
         return null;
     }
+}
+
+// Bounded compiled-regex cache for the pty-output hot path (issue #85): avoids
+// recompiling every rule on every line while keeping invalid patterns cached
+// as null. Callers always reset lastIndex before matching.
+const MAX_HIGHLIGHT_REGEX_CACHE = 256;
+const _highlightRegexCache = new Map();
+
+function _getCachedHighlightRegex(text, isRegExp, isCaseSensitive) {
+    if (typeof text !== 'string') return null;
+    const key = (isRegExp ? '1:' : '0:') + (isCaseSensitive ? '1:' : '0:') + text;
+    if (_highlightRegexCache.has(key)) return _highlightRegexCache.get(key);
+    const compiled = buildHighlightRegex(text, isRegExp, isCaseSensitive);
+    if (_highlightRegexCache.size >= MAX_HIGHLIGHT_REGEX_CACHE) {
+        _highlightRegexCache.delete(_highlightRegexCache.keys().next().value);
+    }
+    _highlightRegexCache.set(key, compiled);
+    return compiled;
 }
 
 // ── SGR rendition state ──
@@ -249,11 +267,19 @@ function applyHighlightToLine(line, rules, carriedState, streamState, disableAlt
     const stream = streamState || createHighlightStreamState(carriedState);
     const startState = { ...stream.sgr };
     const { ranges, changes } = scanHighlightLine(line, stream, disableAlternate);
+    if (!rules || rules.length === 0) return line;
+    // Skip rule matching when the entire line (and trailing zero-width anchor)
+    // is protected, e.g. alternate-screen TUI output with highlightAlternateDisable.
+    if (ranges.length === 1 && ranges[0].start === 0 && ranges[0].end === line.length
+        && (stream.mode !== 'ground' || !stream.sgrKnown || (disableAlternate && stream.alternate))) {
+        return line;
+    }
     // Collect all matches from each rule
     const matches = [];
     for (const rule of rules) {
-        const regex = buildHighlightRegex(rule.text, rule.isRegExp, rule.isCaseSensitive);
+        const regex = _getCachedHighlightRegex(rule.text, rule.isRegExp, rule.isCaseSensitive);
         if (!regex) continue; // invalid regex: skip this rule
+        regex.lastIndex = 0;
         let match;
         while ((match = regex.exec(line)) !== null) {
             matches.push({ start: match.index, end: match.index + match[0].length, rule });
@@ -298,6 +324,8 @@ function applyHighlightToLine(line, rules, carriedState, streamState, disableAlt
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         buildHighlightRegex,
+        _getCachedHighlightRegex,
+        MAX_HIGHLIGHT_REGEX_CACHE,
         createSgrState,
         applySgrParams,
         sgrStatesAt,
