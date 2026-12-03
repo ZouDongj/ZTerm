@@ -290,12 +290,40 @@ export function stopBackgroundRun(run, reason, onCleanupError = () => {}, { time
             if (run.observer.kill() === false) reasons.push('observer kill returned false');
           } catch (error) { reasons.push('observer kill failed: ' + error.message); onCleanupError(error); }
         }
-        let timer;
-        const outcome = await Promise.race([
-          run.observerExit,
-          new Promise(resolve => { timer = setTimeout(() => resolve({ exited: false, timedOut: true }), timeoutMs); }),
-        ]);
-        clearTimeout(timer);
+        // Defer arming the exit deadline to setImmediate (after any immediate
+        // synchronous cleanup returns), and yield through setImmediate again
+        // before reporting timeout. Callers like createOwnedCleanupCoordinator
+        // run synchronous OS cleanup right after initiating observer stop; if
+        // that blocks longer than timeoutMs, libuv's timers phase would
+        // otherwise expire ahead of the poll phase that delivers the
+        // already-exited observer's exit event.
+        const outcome = await new Promise(resolve => {
+          let settled = false;
+          let armImmediate = null;
+          let timer = null;
+          let expireImmediate = null;
+          const finish = value => {
+            if (settled) return;
+            settled = true;
+            if (armImmediate !== null) clearImmediate(armImmediate);
+            if (timer !== null) clearTimeout(timer);
+            if (expireImmediate !== null) clearImmediate(expireImmediate);
+            resolve(value);
+          };
+          run.observerExit.then(finish, error => finish({ exited: false, error }));
+          armImmediate = setImmediate(() => {
+            armImmediate = null;
+            if (settled) return;
+            timer = setTimeout(() => {
+              timer = null;
+              if (settled) return;
+              expireImmediate = setImmediate(() => {
+                expireImmediate = null;
+                finish({ exited: false, timedOut: true });
+              });
+            }, timeoutMs);
+          });
+        });
         if (outcome?.timedOut) reasons.push(`observer exit timed out after ${timeoutMs}ms`);
         else if (outcome?.error) reasons.push('observer exit proof failed: ' + outcome.error.message);
         else if (outcome?.exited !== true) reasons.push('observer exit proof is unavailable');

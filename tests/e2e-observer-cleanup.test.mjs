@@ -139,3 +139,41 @@ test('a real observer timeout cannot retry and leaves no child behind', async ()
   } finally { await disposeRealObserver(context); }
   assert.equal(context.observer.exitCode !== null || context.observer.signalCode !== null, true);
 });
+
+function blockEventLoopSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function nextCheckPhase() {
+  return new Promise(resolve => setImmediate(resolve));
+}
+
+test('a real observer exit is not falsely timed out when synchronous cleanup blocks longer than timeoutMs', async () => {
+  const context = realObserver();
+  try {
+    // Enter libuv's check phase so the stall immediately precedes uv__run_timers.
+    await nextCheckPhase();
+    const stopping = stopBackgroundRun(context.run, new Error('sync stall stop'), () => {}, { timeoutMs: 80 });
+    blockEventLoopSync(180);
+    assert.equal(await stopping, true);
+    assert.equal(context.observer.exitCode !== null || context.observer.signalCode !== null, true);
+  } finally { await disposeRealObserver(context); }
+});
+
+test('a real observer exit wins over an expired timeout after a mid-wait synchronous stall', async () => {
+  const context = realObserver();
+  context.observer.kill = () => true;
+  try {
+    const stopping = stopBackgroundRun(context.run, new Error('mid-wait stall stop'), () => {}, { timeoutMs: 80 });
+    // FIFO setImmediate runs after stopBackgroundRun's armImmediate in the same
+    // check phase, so timer is armed and this stall immediately precedes
+    // uv__run_timers -> uv__poll (forcing timer to fire before poll delivers exit).
+    await nextCheckPhase();
+    assert.equal(context.observer.exitCode, null);
+    assert.equal(context.observer.signalCode, null);
+    context.kill('SIGKILL');
+    blockEventLoopSync(180);
+    assert.equal(await stopping, true);
+    assert.equal(context.observer.exitCode !== null || context.observer.signalCode !== null, true);
+  } finally { await disposeRealObserver(context); }
+});

@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createOwnedCleanupCoordinator } from '../scripts/e2e-owned-cleanup.mjs';
-import { DesktopObserverTransientError } from '../scripts/e2e-background-policy.mjs';
+import { captureProcessExit, DesktopObserverTransientError, stopBackgroundRun } from '../scripts/e2e-background-policy.mjs';
 import { runWithDesktopRetry } from '../scripts/e2e-desktop-retry.mjs';
 
 const entries = [
@@ -67,3 +69,40 @@ for (const [entry, file] of entries) {
     });
   }
 }
+
+test('owned cleanup coordinator succeeds when synchronous runtime cleanup blocks longer than observer timeout', async () => {
+  const observer = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], {
+    stdio: 'ignore', windowsHide: true,
+  });
+  const closed = once(observer, 'close');
+  const run = {
+    observer,
+    observerExit: captureProcessExit(observer),
+    observation: null,
+    leasePath: null,
+    timer: null,
+    abortController: new AbortController(),
+    stopping: false,
+  };
+  let runtimeCleaned = false;
+  const coordinator = createOwnedCleanupCoordinator({
+    stopBackgroundObserver: () => stopBackgroundRun(run, new Error('coordinator stop'), () => {}, { timeoutMs: 80 }),
+    cleanOwnedRuntime: () => {
+      assert.equal(run.abortController.signal.aborted, true, 'observer stop side effects run before sync runtime cleanup');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 180);
+      runtimeCleaned = true;
+      return true;
+    },
+  });
+  try {
+    // Enter libuv's check phase so the sync stall immediately precedes timers.
+    await new Promise(resolve => setImmediate(resolve));
+    const result = await coordinator.killExisting();
+    assert.equal(runtimeCleaned, true);
+    assert.equal(result, true);
+    assert.equal(observer.exitCode !== null || observer.signalCode !== null, true);
+  } finally {
+    if (observer.exitCode === null && observer.signalCode === null) observer.kill('SIGKILL');
+    await closed;
+  }
+});
