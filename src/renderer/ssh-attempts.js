@@ -232,7 +232,7 @@ const SshAttempts = (() => {
     // record; onRpcTerminal itself applies no UI — the registered applier
     // (ipc.js) shares the beginClaim/finishUi guards so either channel may
     // arrive first exactly once.
-    function onRpcTerminal(token, kind, backendId, errText) {
+    function onRpcTerminal(token, kind, backendId, errText, meta) {
         const r = record(token);
         if (!r || r.rpcState !== 'pending') return false;
         r.rpcState = 'terminal';
@@ -240,7 +240,7 @@ const SshAttempts = (() => {
         if (kind === 'ok') noteBackend(token, backendId);
         releaseSlot(token);
         _retireIfDone(r, token);
-        if (_rpcApplier) { try { _rpcApplier(token, kind, r.backend, errText); } catch (e) { console.error('[ssh-attempts] rpc applier', e); } }
+        if (_rpcApplier) { try { _rpcApplier(token, kind, r.backend, errText, meta); } catch (e) { console.error('[ssh-attempts] rpc applier', e); } }
         return true;
     }
 

@@ -1594,10 +1594,14 @@ function _sendPaneInput(tab, pane, data) {
     if (tab.syncInput && tab.splitRoot) {
         getAllPanes(tab).forEach(p => {
             p._smoothCursor?._adapter?.noteInput?.(data);
-            if (p.tabId) ipcRenderer.send('pty-input', { tabId: p.tabId, data });
+            if (p.tabId) {
+                if (typeof SFTP !== 'undefined' && SFTP.noteTerminalInput) SFTP.noteTerminalInput(p.tabId, data);
+                ipcRenderer.send('pty-input', { tabId: p.tabId, data });
+            }
         });
     } else if (pane.tabId) {
         pane._smoothCursor?._adapter?.noteInput?.(data);
+        if (typeof SFTP !== 'undefined' && SFTP.noteTerminalInput) SFTP.noteTerminalInput(pane.tabId, data);
         ipcRenderer.send('pty-input', { tabId: pane.tabId, data });
     }
 }

@@ -108,7 +108,7 @@ let _sshConnectChain = Promise.resolve();
 // so user thinking time is intentionally outside this budget.)
 const SSH_CONNECT_SLOT_FALLBACK_MS = (30 + 30 + 15) * 1000;
 
-function _enqueueSshConnect(profile, token) {
+function _enqueueSshConnect(profile, token, startDir) {
     // Rust's early validation (missing host/username/attemptId) rejects the
     // invocation WITHOUT emitting ssh-error — no event will ever settle this
     // attempt. Terminate it here through the same shared transition so the
@@ -144,8 +144,15 @@ function _enqueueSshConnect(profile, token) {
         // no native counterpart that could ever answer).
         sshAttempts.markInvoked(token);
         ipcRenderer.invoke('ssh-connect', { profile: authorization?.payload || profile, attemptId: token,
+            ...(startDir ? { startDir } : {}),
             ...(authorization ? { executionOwner: authorization.executionOwner, executionTicket: authorization.executionTicket } : {}) }).then(
-            (r) => { if (typeof ZTermExecutionTrust !== 'undefined') ZTermExecutionTrust.finish('ssh:' + token); sshAttempts.onRpcTerminal(token, r && r.cancelled ? 'cancelled' : 'ok', r && r.tabId); finish(); },
+            (r) => {
+                if (typeof ZTermExecutionTrust !== 'undefined') ZTermExecutionTrust.finish('ssh:' + token);
+                const kind = r && r.cancelled ? 'cancelled' : 'ok';
+                if (r && r.startDirApplied) sshAttempts.onRpcTerminal(token, kind, r.tabId, undefined, { startDirApplied: true });
+                else sshAttempts.onRpcTerminal(token, kind, r && r.tabId);
+                finish();
+            },
             (e) => { if (typeof ZTermExecutionTrust !== 'undefined') ZTermExecutionTrust.finish('ssh:' + token); sshAttempts.onRpcTerminal(token, 'failed', null, String(e)); finish(); },
         );
     }));
@@ -212,6 +219,31 @@ function _adoptPaneFieldsIntoTab(tab, pane) {
     }
 }
 
+// Resolve the remembered terminal directory for an SSH reconnect attempt.
+// Passed as a top-level `startDir` parameter (never inside `profile`, so
+// execution-trust validation stays unaffected) ONLY when `followCwd` is
+// enabled and the wrapper's strict ADR-0004 endpoint still matches.
+function _sshReconnectStartDir(tab, pane, followCwd) {
+    if (!followCwd) return null;
+    const owner = pane || tab;
+    if (!owner || owner.type === 'local' || (tab && tab.type === 'settings')) return null;
+    const saved = owner._termLastCwd;
+    if (!saved || typeof saved.path !== 'string' || saved.path.length === 0 || saved.path[0] !== '/') {
+        return null;
+    }
+    if (/[\x00-\x1f\x7f-\x9f]/.test(saved.path)) return null;
+    const endpoint = (typeof SFTP !== 'undefined' && SFTP._sessionEndpoint)
+        ? SFTP._sessionEndpoint(tab, pane)
+        : (pane
+            ? `${pane._sshProfileId || ''}|${pane._sshUser || ''}@${pane._sshHost || ''}:${pane._sshPort || 22}`
+            : `${tab.sshProfileId || ''}|${tab.user || ''}@${tab.host || ''}:${tab.port || 22}`);
+    if (saved.endpoint !== endpoint) {
+        delete owner._termLastCwd;
+        return null;
+    }
+    return saved.path;
+}
+
 function _sshConnectWithCredentials(tab, pane) {
     const isPane = !!pane;
     // One NEW attempt per initiated connect: reconnect/retry callers cancel
@@ -228,11 +260,12 @@ function _sshConnectWithCredentials(tab, pane) {
         const p = (TabManager.sshProfiles || []).find(x => x.id === pId);
         if (p) followCwd = !!p.followCwd;
     }
+    const startDir = _sshReconnectStartDir(tab, pane, followCwd);
     const send = (cid) => {
         _enqueueSshConnect({
             host, port: port || 22, username: user, credentialId: cid || null,
             followCwd, loginScripts: _getLoginScripts(tab, pane),
-        }, token);
+        }, token, startDir);
     };
     // A profile carrying stored credentials ALWAYS re-registers on connect:
     // the profile may have been edited since the wrapper's handle was minted,
@@ -1363,6 +1396,8 @@ const TabManager = {
                 // only lives until restart (same lifecycle as _pinned).
                 if (typeof SFTP !== 'undefined' && SFTP.forgetTabState) SFTP.forgetTabState(t.id, []);
                 if (typeof SFTP !== 'undefined' && SFTP.closeForTab) SFTP.closeForTab(t.id, { immediate: true });
+                delete t._sftpLastCwd;
+                delete t._termLastCwd;
                 t.splitRoot = null;
                 t.type = 'local';
                 t.command = t.command || 'powershell.exe';
@@ -1386,6 +1421,14 @@ const TabManager = {
         const dyingSessions = tab.splitRoot ? getAllPanes(tab).map(p => p.tabId) : [tab.tabId];
         this._closeSftpForSessions(tab, dyingSessions, { immediate: true });
         if (typeof SFTP !== 'undefined' && SFTP.forgetTabState) SFTP.forgetTabState(tab.id, dyingSessions);
+        delete tab._sftpLastCwd;
+        delete tab._termLastCwd;
+        if (tab.splitRoot) {
+            for (const p of getAllPanes(tab)) {
+                delete p._sftpLastCwd;
+                delete p._termLastCwd;
+            }
+        }
         if (tab.type === 'settings') {
             document.getElementById('settings-pane')?.classList.remove('active');
         }
@@ -1650,13 +1693,12 @@ const TabManager = {
         tab._sshReconnectNotice = true;
         if (typeof showToast === 'function') showToast('正在重连: ' + this._tabDisplayName(tab));
 
-        // The old session is discarded below: the SFTP panel must not stay
-        // bound to it (it would show a dead session's listing). Reconnect
-        // closes the tab's SFTP outright — the open state and the old
-        // session's directory memory go, and the dock does not auto-reopen
-        // on the new session.
-        this._closeSftpForSessions(tab, [tab.tabId]);
-        if (typeof SFTP !== 'undefined' && SFTP.forgetTabState) SFTP.forgetTabState(tab.id, [tab.tabId]);
+        // The old session is discarded below: detach any dock binding to the
+        // dying backend id while keeping the tab's open state and the wrapper's
+        // remembered remote directory intact so reconnect restores cleanly.
+        if (typeof SFTP !== 'undefined' && SFTP.prepareReconnect) {
+            SFTP.prepareReconnect(tab.id, tab.tabId);
+        }
         // The old generation is discarded by this replacement: its attempt
         // (if still unsettled) is cancelled by identity and its queue slot
         // released, so a late event for the dead generation can neither
@@ -1683,6 +1725,7 @@ const TabManager = {
         tab.connected = false;
         this.render();
         this.updateStatus();
+        if (typeof SFTP !== 'undefined' && SFTP.updateTarget) SFTP.updateTarget();
         // The wrapper awaiting this reconnect is the one carrying the kept
         // terminal (null when the profile clears on connect): a first split
         // inside the 500ms window migrates that terminal onto a pane, and a
@@ -1741,12 +1784,12 @@ const TabManager = {
         this._reaggregateBackgroundUnread(tab);
         tab._sshReconnectNotice = true;
         if (typeof showToast === 'function') showToast('正在重连: ' + (pane._sshHost || pane.name || tab.name));
-        // The old session is discarded below: the SFTP panel must not stay
-        // bound to it. Same per-tab contract as reconnectTab (this path also
-        // serves its split delegation): the tab's open state and the old
-        // session's memory go; no auto-reopen after the reconnect.
-        this._closeSftpForSessions(tab, [pane.tabId]);
-        if (typeof SFTP !== 'undefined' && SFTP.forgetTabState) SFTP.forgetTabState(tab.id, [pane.tabId]);
+        // The old pane session is discarded below: detach any dock binding to
+        // it while preserving the tab's open state and the pane's remembered
+        // directory for reconnect restoration (sibling panes stay undisturbed).
+        if (typeof SFTP !== 'undefined' && SFTP.prepareReconnect) {
+            SFTP.prepareReconnect(tab.id, pane.tabId);
+        }
         // Same identity-exact discard as reconnectTab: the pane's OWN attempt
         // (backend id once claimed, else the token alone — a pre-claim cancel
         // releases the queue slot the replacement is about to need), never a
@@ -1775,6 +1818,7 @@ const TabManager = {
         _aggregateSplitConnected(tab);
         this.render();
         this.updateStatus();
+        if (typeof SFTP !== 'undefined' && SFTP.updateTarget) SFTP.updateTarget();
         // Fire-time owner resolution (mirrors the ssh-error retry timer in
         // ipc.js): inside the window the pane may close (its flag drops at
         // close-initiation in _closePane), or the split may collapse around
@@ -2277,6 +2321,8 @@ const TabManager = {
             // The stored tool-provided name travels with the terminal onto its
             // new pane wrapper — the split branch of resolveTabDisplayName only reads pane slots.
             if (tab._toolName !== undefined) { existing._toolName = tab._toolName; delete tab._toolName; }
+            if (tab._sftpLastCwd) { existing._sftpLastCwd = tab._sftpLastCwd; delete tab._sftpLastCwd; }
+            if (tab._termLastCwd) { existing._termLastCwd = tab._termLastCwd; delete tab._termLastCwd; }
             // Rebind onData: the terminal moved onto the pane, so it must use pane.tabId, not the now-cleared tab.tabId
             if (tab._onDataDisp) { tab._onDataDisp.dispose(); tab._onDataDisp = null; }
             existing._onDataDisp = existing.term?.onData(data => {
@@ -2872,6 +2918,8 @@ const TabManager = {
         // after the focus handoff rebinds to the remaining focused connected
         // pane or hides the dock (the tab keeps its open state either way).
         if (typeof SFTP !== 'undefined' && SFTP.forgetSession) SFTP.forgetSession(pane.tabId);
+        delete pane._sftpLastCwd;
+        delete pane._termLastCwd;
         // Destroy backend immediately but keep the DOM for exit animation.
         // The cancellation carries the pane's OWN attempt identity (backend
         // id once claimed, else the attempt token): the main process locates
@@ -3463,6 +3511,8 @@ const TabManager = {
             sshAttempts.transferPendingAttempt(targetTab, fp);
             // Same transfer rule as the terminal: the tool-provided name moves onto fp.
             if (targetTab._toolName !== undefined) { fp._toolName = targetTab._toolName; delete targetTab._toolName; }
+            if (targetTab._sftpLastCwd) { fp._sftpLastCwd = targetTab._sftpLastCwd; delete targetTab._sftpLastCwd; }
+            if (targetTab._termLastCwd) { fp._termLastCwd = targetTab._termLastCwd; delete targetTab._termLastCwd; }
             targetTab.splitRoot = this._createContainer('h');
             this._resetSplitCapture(targetTab);
             // Same rename demotion as addPaneRelativeTo's first split: the
@@ -3502,6 +3552,8 @@ const TabManager = {
             _sshUser: paneType === 'ssh' ? sshUser : undefined,
             _sshCredId: paneType === 'ssh' ? sshCredId : undefined,
             _sshProfileId: paneType === 'ssh' ? sshProfileId : undefined,
+            ...(paneType === 'ssh' && movedOwner._sftpLastCwd ? { _sftpLastCwd: movedOwner._sftpLastCwd } : {}),
+            ...(paneType === 'ssh' && movedOwner._termLastCwd ? { _termLastCwd: movedOwner._termLastCwd } : {}),
             // From the MOVED session (paneCommand/paneArgs), not the source
             // tab's command/args; an empty args array is meaningful and must
             // not be replaced by another owner's args
@@ -3593,7 +3645,11 @@ const TabManager = {
         else delete tab._toolName;
         // Connection state was synced by adoptPaneFieldsIntoTab above; with no
         // surviving pane at all the tab is simply offline.
-        if (!fp) tab.connected = false;
+        if (!fp) {
+            tab.connected = false;
+            delete tab._sftpLastCwd;
+            delete tab._termLastCwd;
+        }
         tab.splitRoot = null;
         // Sync input belongs to the split tree: reset it on the merge so a
         // later re-split does not silently resume broadcasting.
