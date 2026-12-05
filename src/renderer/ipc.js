@@ -410,6 +410,11 @@ ipcRenderer.on('pty-output', (event, { tabId, data, nativeTrace }) => {
             if (data.includes('\x1b[?1049l')) tab._altScreen = false;
             if (!tab._altScreen && typeof _settingsConfig !== 'undefined' && _settingsConfig?.restoreLocalContent === true) {
                 tab._contentBuffer = appendContentTail(tab._contentBuffer, data);
+                if (tab.term && tab.term.cols >= 2 && tab.term.rows >= 1
+                    && !tab.term._ztermReplayPending && !tab.term._ztermNeedsPostReplayFit) {
+                    tab._contentCols = tab.term.cols;
+                    tab._contentRows = tab.term.rows;
+                }
             }
             const highlighted = applyHighlight(data, tabId);
             if (tab.term) {
@@ -528,9 +533,29 @@ function _syncFitAndReportSize(tab, pane) {
     if (!term || !fitAddon || !parentEl) return;
     // Wait one frame for the DOM to settle, then fit + send the size straight to the main process (the PTY is not open yet; the main process caches it as pendingSizes)
     requestAnimationFrame(() => {
+        if (term._isDisposed || term._core?._isDisposed || term.disposed) return;
+        if (term._ztermReplayPending) {
+            // Keep the replay column width intact until xterm finishes parsing
+            // restored scrollback; still report the live viewport size when
+            // measurable so SSH pendingSizes opens at the real grid.
+            if (parentEl.clientWidth > 0 && parentEl.clientHeight > 0
+                && typeof fitAddon.proposeDimensions === 'function') {
+                try {
+                    const proposed = fitAddon.proposeDimensions();
+                    const backendTabId = pane ? pane.tabId : tab.tabId;
+                    if (backendTabId && proposed && proposed.cols > 0 && proposed.rows > 0) {
+                        ipcRenderer.send('pty-resize', { tabId: backendTabId, cols: proposed.cols, rows: proposed.rows });
+                    }
+                } catch (e) {}
+            }
+            return;
+        }
+        const hadPostReplayFit = term._ztermNeedsPostReplayFit === true;
         _fitWithScroll(term, fitAddon, parentEl);
+        // Never send unfitted replay dims when hidden or still unmeasured.
+        if (term._ztermNeedsPostReplayFit) return;
         const backendTabId = pane ? pane.tabId : tab.tabId;
-        if (backendTabId && term.cols && term.rows) {
+        if (!hadPostReplayFit && backendTabId && term.cols && term.rows) {
             ipcRenderer.send('pty-resize', { tabId: backendTabId, cols: term.cols, rows: term.rows });
         }
     });

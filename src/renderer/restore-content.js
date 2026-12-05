@@ -5,6 +5,290 @@
 // UTF-16 code units per tab; bounds the lastTabs payload written every 15s.
 const MAX_CONTENT_TAIL = 131072;
 
+// Safe replay geometry bounds. Clamping protects terminal allocation against
+// corrupt config values or pathological single-line CR payloads.
+const MIN_REPLAY_COLS = 2;
+const MAX_REPLAY_COLS = 512;
+const MIN_REPLAY_ROWS = 1;
+const MAX_REPLAY_ROWS = 200;
+const DEFAULT_REPLAY_COLS = 80;
+const MAX_REPLAY_RECENT_LINES = 64;
+
+function normalizeReplayCols(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    const cols = Math.floor(value);
+    if (cols < MIN_REPLAY_COLS) return null;
+    return Math.min(MAX_REPLAY_COLS, cols);
+}
+
+function normalizeReplayRows(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    const rows = Math.floor(value);
+    if (rows < MIN_REPLAY_ROWS) return null;
+    return Math.min(MAX_REPLAY_ROWS, rows);
+}
+
+// Conservative East Asian / emoji display-width fallback used only when the
+// renderer's unicode-width provider is not loaded (pure unit tests).
+function _fallbackCharWidth(cp) {
+    if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+    if (cp < 0x1100) return 1;
+    if (
+        (cp >= 0x1100 && cp <= 0x115f)
+        || cp === 0x2329 || cp === 0x232a
+        || (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f)
+        || (cp >= 0xac00 && cp <= 0xd7a3)
+        || (cp >= 0xf900 && cp <= 0xfaff)
+        || (cp >= 0xfe10 && cp <= 0xfe19)
+        || (cp >= 0xfe30 && cp <= 0xfe6f)
+        || (cp >= 0xff00 && cp <= 0xff60)
+        || (cp >= 0xffe0 && cp <= 0xffe6)
+        || (cp >= 0x1f300 && cp <= 0x1f64f)
+        || (cp >= 0x1f680 && cp <= 0x1f6ff)
+        || (cp >= 0x1f900 && cp <= 0x1f9ff)
+        || (cp >= 0x1fa70 && cp <= 0x1faff)
+        || (cp >= 0x20000 && cp <= 0x2fffd)
+        || (cp >= 0x30000 && cp <= 0x3fffd)
+    ) return 2;
+    return 1;
+}
+
+function _csiParam(params, index, fallback) {
+    if (!params) return fallback;
+    const parts = params.split(';');
+    if (index >= parts.length || !parts[index]) return fallback;
+    const n = parseInt(parts[index], 10);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+// Estimate the minimum column width needed so in-place line redraws (e.g.
+// yum/dnf/rpm/curl progress bars using bare CR, CHA, CUB, or CUU/CPL) do not
+// wrap prematurely and leave duplicated fragments across rows during replay.
+// Plain lines terminated by CRLF/LF do not inflate the width.
+function inferReplayCols(text, charWidth) {
+    if (typeof text !== 'string' || !text) return 0;
+    const widthOf = typeof charWidth === 'function'
+        ? charWidth
+        : (typeof globalThis !== 'undefined' && typeof globalThis.__unicodeWidth?.wcwidth === 'function'
+            ? globalThis.__unicodeWidth.wcwidth
+            : _fallbackCharWidth);
+    let inferred = 0;
+    let col = 0;
+    let lineMaxCol = 0;
+    let savedCol = 0;
+    let lastCharWidth = 0;
+    const recentLineWidths = [];
+
+    const record = (width) => {
+        if (width > inferred) inferred = Math.min(MAX_REPLAY_COLS, width);
+    };
+    const pushLineWidth = (width) => {
+        recentLineWidths.push(width);
+        if (recentLineWidths.length > MAX_REPLAY_RECENT_LINES) recentLineWidths.shift();
+    };
+
+    let i = 0;
+    while (i < text.length) {
+        const code = text.charCodeAt(i);
+        if (code === 0x1b) {
+            const next = text[i + 1];
+            if (next === '[') {
+                const start = i + 2;
+                i = start;
+                while (i < text.length && text.charCodeAt(i) >= 0x20 && text.charCodeAt(i) <= 0x3f) i++;
+                const finalCode = text.charCodeAt(i);
+                if (finalCode >= 0x40 && finalCode <= 0x7e) {
+                    const params = text.slice(start, i);
+                    const final = text[i++];
+                    const prevCharWidth = lastCharWidth;
+                    lastCharWidth = 0;
+                    if (/^[\d;]*$/.test(params)) {
+                        if (final === 'G' || final === '`') {
+                            const target = Math.max(0, _csiParam(params, 0, 1) - 1);
+                            if (target < col) record(lineMaxCol);
+                            if (target > 0) record(target + 1);
+                            col = target;
+                            if (col > lineMaxCol) lineMaxCol = col;
+                        } else if (final === 'H' || final === 'f') {
+                            const targetCol = Math.max(0, _csiParam(params, 1, 1) - 1);
+                            if (lineMaxCol > 0) {
+                                record(lineMaxCol);
+                                pushLineWidth(lineMaxCol);
+                            }
+                            if (targetCol > 0) record(targetCol + 1);
+                            col = targetCol;
+                            lineMaxCol = targetCol;
+                        } else if (final === 'A' || final === 'F') {
+                            const n = _csiParam(params, 0, 1);
+                            record(lineMaxCol);
+                            const lookback = Math.min(n, recentLineWidths.length);
+                            for (let k = recentLineWidths.length - lookback; k < recentLineWidths.length; k++) {
+                                record(recentLineWidths[k]);
+                            }
+                            if (final === 'F') {
+                                col = 0;
+                                lineMaxCol = 0;
+                            } else {
+                                lineMaxCol = col;
+                            }
+                        } else if (final === 'C' || final === 'a') {
+                            col = Math.min(MAX_REPLAY_COLS, col + _csiParam(params, 0, 1));
+                            if (col > lineMaxCol) lineMaxCol = col;
+                        } else if (final === 'D') {
+                            if (col > 0) record(lineMaxCol);
+                            col = Math.max(0, col - _csiParam(params, 0, 1));
+                        } else if (final === 'E') {
+                            pushLineWidth(lineMaxCol);
+                            col = 0;
+                            lineMaxCol = 0;
+                        } else if (final === 'B' || final === 'e') {
+                            pushLineWidth(lineMaxCol);
+                            lineMaxCol = col;
+                        } else if (final === 'b') {
+                            if (prevCharWidth > 0) {
+                                col = Math.min(MAX_REPLAY_COLS, col + prevCharWidth * _csiParam(params, 0, 1));
+                                if (col > lineMaxCol) lineMaxCol = col;
+                            }
+                        } else if (final === 's') {
+                            savedCol = col;
+                        } else if (final === 'u') {
+                            if (savedCol < col) record(lineMaxCol);
+                            col = savedCol;
+                            if (col > lineMaxCol) lineMaxCol = col;
+                        } else if (final === 'J') {
+                            const mode = params ? parseInt(params.split(';')[0], 10) : 0;
+                            if (mode === 2 || mode === 3) {
+                                recentLineWidths.length = 0;
+                                lineMaxCol = 0;
+                            }
+                        }
+                    } else if (params === '?1049' && (final === 'h' || final === 'l')) {
+                        recentLineWidths.length = 0;
+                        col = 0;
+                        lineMaxCol = 0;
+                    }
+                } else {
+                    lastCharWidth = 0;
+                }
+                continue;
+            }
+            lastCharWidth = 0;
+            if (next && ']PX^_'.includes(next)) {
+                const isOsc = next === ']';
+                i += 2;
+                while (i < text.length) {
+                    const c = text.charCodeAt(i++);
+                    if ((isOsc && c === 7) || c === 0x9c || c === 0x18 || c === 0x1a) break;
+                    if (c === 0x1b && text[i] === '\\') { i++; break; }
+                }
+                continue;
+            }
+            const escStart = ++i;
+            while (i < text.length && text.charCodeAt(i) >= 0x20 && text.charCodeAt(i) <= 0x2f) i++;
+            const finalCode = text.charCodeAt(i);
+            if (finalCode >= 0x30 && finalCode <= 0x7e) {
+                const noIntermediates = i === escStart;
+                const final = text[i++];
+                if (noIntermediates) {
+                    if (final === '7') savedCol = col;
+                    else if (final === '8') {
+                        if (savedCol < col) record(lineMaxCol);
+                        col = savedCol;
+                        if (col > lineMaxCol) lineMaxCol = col;
+                    } else if (final === 'E') {
+                        pushLineWidth(lineMaxCol);
+                        col = 0;
+                        lineMaxCol = 0;
+                    } else if (final === 'D') {
+                        pushLineWidth(lineMaxCol);
+                        lineMaxCol = col;
+                    } else if (final === 'M') {
+                        record(lineMaxCol);
+                        if (recentLineWidths.length > 0) record(recentLineWidths[recentLineWidths.length - 1]);
+                    }
+                }
+            }
+            continue;
+        }
+        if (code === 0x0d) {
+            lastCharWidth = 0;
+            let look = i + 1;
+            while (look < text.length && text.charCodeAt(look) === 0x0d) look++;
+            const followedByNewline = look >= text.length || text.charCodeAt(look) === 0x0a;
+            if (!followedByNewline && lineMaxCol > 0) {
+                record(lineMaxCol);
+                lineMaxCol = 0;
+            }
+            col = 0;
+            i = look;
+            continue;
+        }
+        if (code === 0x0a || code === 0x0b || code === 0x0c) {
+            lastCharWidth = 0;
+            pushLineWidth(lineMaxCol);
+            lineMaxCol = col;
+            i++;
+            continue;
+        }
+        if (code === 0x08) {
+            lastCharWidth = 0;
+            if (col > 0) {
+                record(lineMaxCol);
+                col -= 1;
+            }
+            i++;
+            continue;
+        }
+        if (code === 0x09) {
+            lastCharWidth = 0;
+            col = Math.min(MAX_REPLAY_COLS, (Math.floor(col / 8) + 1) * 8);
+            if (col > lineMaxCol) lineMaxCol = col;
+            i++;
+            continue;
+        }
+        if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+            lastCharWidth = 0;
+            i++;
+            continue;
+        }
+        const cp = text.codePointAt(i);
+        i += cp > 0xffff ? 2 : 1;
+        const w = widthOf(cp);
+        lastCharWidth = w > 0 ? w : 0;
+        if (w > 0) {
+            col += w;
+            if (col > lineMaxCol) lineMaxCol = col;
+        }
+    }
+    return inferred;
+}
+
+// Resolve initial replay geometry before writing restored scrollback into a
+// fresh Terminal. Stored capture dimensions take precedence over the current
+// viewport and are used verbatim (never widened by inferred redraw width,
+// which would break wrapped shell command editing at the saved width).
+// Inferred in-place redraw widths apply only to legacy saves lacking stored
+// dimensions.
+function resolveReplayDimensions({ savedCols, savedRows, viewportCols, viewportRows, replay, charWidth } = {}) {
+    const normSavedCols = normalizeReplayCols(savedCols);
+    const normSavedRows = normalizeReplayRows(savedRows);
+    const normViewportCols = normalizeReplayCols(viewportCols);
+    const normViewportRows = normalizeReplayRows(viewportRows);
+    let cols = null;
+    if (normSavedCols !== null) {
+        cols = normSavedCols;
+    } else {
+        const inferredCols = replay ? inferReplayCols(replay, charWidth) : 0;
+        if (normViewportCols !== null) {
+            cols = Math.min(MAX_REPLAY_COLS, Math.max(normViewportCols, inferredCols));
+        } else if (inferredCols > DEFAULT_REPLAY_COLS) {
+            cols = Math.min(MAX_REPLAY_COLS, inferredCols);
+        }
+    }
+    const rows = normSavedRows !== null ? normSavedRows : normViewportRows;
+    return { cols, rows };
+}
+
 // Append a raw output chunk to the captured tail. Chunk boundaries are NOT
 // content boundaries: a line (or escape sequence) split across chunks must
 // survive intact, so no per-chunk splitting is allowed — only a size-capped
@@ -172,5 +456,10 @@ function replayPayload(saved) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { appendContentTail, normalizeRestoredContent, truncateAtLastAltBalance, displayOnlyReplay, replayPayload, REPLAY_EPILOGUE, MAX_CONTENT_TAIL };
+    module.exports = {
+        appendContentTail, normalizeRestoredContent, truncateAtLastAltBalance,
+        displayOnlyReplay, replayPayload, REPLAY_EPILOGUE, MAX_CONTENT_TAIL,
+        MIN_REPLAY_COLS, MAX_REPLAY_COLS, MIN_REPLAY_ROWS, MAX_REPLAY_ROWS, DEFAULT_REPLAY_COLS,
+        normalizeReplayCols, normalizeReplayRows, inferReplayCols, resolveReplayDimensions,
+    };
 }
