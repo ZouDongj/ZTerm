@@ -975,7 +975,19 @@ const TabManager = {
                 // later split's auto-naming would overwrite the user's rename
                 // (the lock itself was lost across the restart).
                 if (tab) tab._customName = t.customName === true;
-                if (tab && t.content) tab._contentBuffer = normalizeRestoredContent(t.content);
+                if (tab && t.content) {
+                    tab._contentBuffer = normalizeRestoredContent(t.content);
+                    const cols = typeof normalizeReplayCols === 'function'
+                        ? normalizeReplayCols(t.contentCols)
+                        : (typeof t.contentCols === 'number' && Number.isFinite(t.contentCols) && Math.floor(t.contentCols) >= 2
+                            ? Math.min(512, Math.floor(t.contentCols)) : null);
+                    const rows = typeof normalizeReplayRows === 'function'
+                        ? normalizeReplayRows(t.contentRows)
+                        : (typeof t.contentRows === 'number' && Number.isFinite(t.contentRows) && Math.floor(t.contentRows) >= 1
+                            ? Math.min(200, Math.floor(t.contentRows)) : null);
+                    if (cols) tab._contentCols = cols;
+                    if (rows) tab._contentRows = rows;
+                }
 
                 if (sshOpts && sshOpts._encryptedPwd) {
                     const capturedId = tid;
@@ -1667,7 +1679,13 @@ const TabManager = {
         // fallback (SSH_CONNECT_SLOT_FALLBACK_MS) fires.
         _cancelSshAttemptOf(tab, tab.tabId, 'ssh-disconnect');
         if (_clearOnConnect(tab, null)) {
-            if (tab.term) { try { if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(tab.term); tab._smoothCursor?.dispose(); tab._smoothCursor = null; tab.term._cursorStyleDefaults?.dispose?.(); tab.term._cursorStyleDefaults = null; tab.term.dispose(); } catch(e) {}; tab.term = null; tab.fitAddon = null; }
+            if (tab.term) {
+                if (tab._contentBuffer && !tab.term._ztermReplayPending && !tab.term._ztermNeedsPostReplayFit) {
+                    if (!tab._contentCols && Number.isInteger(tab.term.cols) && tab.term.cols >= 2) tab._contentCols = tab.term.cols;
+                    if (!tab._contentRows && Number.isInteger(tab.term.rows) && tab.term.rows >= 1) tab._contentRows = tab.term.rows;
+                }
+                try { if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(tab.term); tab._smoothCursor?.dispose(); tab._smoothCursor = null; tab.term._cursorStyleDefaults?.dispose?.(); tab.term._cursorStyleDefaults = null; tab.term.dispose(); } catch(e) {}; tab.term = null; tab.fitAddon = null;
+            }
             // Reset at display teardown, before any new-session output arrives.
             tab._altScreen = false;
             const wrap = document.getElementById('wrap_' + id);
@@ -2190,6 +2208,8 @@ const TabManager = {
         // resumed gate and unread state belong to the surviving session, not
         // the container.
         tab._contentBuffer = '';
+        delete tab._contentCols;
+        delete tab._contentRows;
         tab._altScreen = owner?._altScreen === true;
         tab._bgUnread = owner?._bgUnread === true;
         tab._bgUnreadPendingVisit = owner?._bgUnreadPendingVisit === true;

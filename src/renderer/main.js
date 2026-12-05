@@ -132,6 +132,17 @@ function saveConfig() {
             // so pane changes stop overwriting the name); without it a restart
             // would recompute the name over the user's rename.
             const entry = { name: saveName, type: t.type, command: t.command || 'powershell.exe', args: t.args || [], content: saveContent, customName: t._customName === true };
+            if (saveContent) {
+                const liveTerm = t.term && !t.term._ztermReplayPending && !t.term._ztermNeedsPostReplayFit ? t.term : null;
+                const cols = Number.isInteger(t._contentCols) && t._contentCols >= 2
+                    ? Math.min(512, t._contentCols)
+                    : (liveTerm && Number.isInteger(liveTerm.cols) && liveTerm.cols >= 2 ? Math.min(512, liveTerm.cols) : 0);
+                const rows = Number.isInteger(t._contentRows) && t._contentRows >= 1
+                    ? Math.min(200, t._contentRows)
+                    : (liveTerm && Number.isInteger(liveTerm.rows) && liveTerm.rows >= 1 ? Math.min(200, liveTerm.rows) : 0);
+                if (cols > 0) entry.contentCols = cols;
+                if (rows > 0) entry.contentRows = rows;
+            }
             if (t.splitRoot) {
                 entry.splitRoot = serializeSplitNode(t.splitRoot);
             }

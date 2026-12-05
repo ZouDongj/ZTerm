@@ -109,10 +109,54 @@ function _wireViewportVisibilitySync() {
     } catch (e) {}
 }
 
+function _isTermDisposed(term) {
+    return !term || term._isDisposed === true || term._core?._isDisposed === true || term.disposed === true;
+}
+
+// Recover a visible post-replay fit that was suppressed by an active layout,
+// drag, or maximize animation. Retries on a bounded schedule until the flags
+// clear and the terminal actually fits; stops if disposed, already fitted, or
+// hidden (a later switchTo picks up _ztermNeedsPostReplayFit).
+function _schedulePostReplayFit(term, attemptsLeft = 40) {
+    if (_isTermDisposed(term) || !term._ztermNeedsPostReplayFit || term._ztermReplayPending) return;
+    if (term._ztermPostReplayFitTimer) {
+        clearTimeout(term._ztermPostReplayFitTimer);
+        term._ztermPostReplayFitTimer = null;
+    }
+    if (attemptsLeft <= 0) return;
+    term._ztermPostReplayFitTimer = setTimeout(() => {
+        term._ztermPostReplayFitTimer = null;
+        if (_isTermDisposed(term) || !term._ztermNeedsPostReplayFit || term._ztermReplayPending) return;
+        const resolved = _resolveTermOwner(term);
+        if (!resolved) return;
+        const owner = resolved.owner;
+        const parentEl = term.element ? term.element.parentElement : null;
+        if (!parentEl || parentEl.clientWidth === 0 || parentEl.clientHeight === 0) return;
+        if (_spannerDrag || TabManager._maximizing || _windowResizing || _sftpAnimating) {
+            _schedulePostReplayFit(term, attemptsLeft - 1);
+            return;
+        }
+        if (owner.fitAddon) _fitTermSync(term, owner.fitAddon, parentEl);
+    }, 50);
+}
+
 // ── Shared: fit terminal + preserve scroll-to-bottom ──
 function _fitWithScroll(term, fitAddon, parentEl) {
     if (!term || !fitAddon || !parentEl) return;
+    // Defer fitting while restored scrollback is still queued in xterm's async
+    // write buffer so narrowing cols mid-replay cannot wrap CR-redrawn lines.
+    if (term._ztermReplayPending) return;
     if (parentEl.clientWidth === 0 || parentEl.clientHeight === 0) return;
+    const neededPostReplayFit = term._ztermNeedsPostReplayFit === true;
+    let canCompletePostReplayFit = neededPostReplayFit;
+    if (neededPostReplayFit && typeof fitAddon.proposeDimensions === 'function') {
+        try {
+            const proposed = fitAddon.proposeDimensions();
+            canCompletePostReplayFit = !!(proposed && proposed.cols >= 2 && proposed.rows >= 1);
+        } catch (e) {
+            canCompletePostReplayFit = false;
+        }
+    }
     const activeBuf = term.buffer && term.buffer.active;
     const hasBufferPos = !!activeBuf && Number.isFinite(activeBuf.viewportY) && Number.isFinite(activeBuf.baseY);
     let wasAtBottom;
@@ -129,6 +173,13 @@ function _fitWithScroll(term, fitAddon, parentEl) {
     const colsBefore = term.cols, rowsBefore = term.rows;
     fitAddon.fit();
     const resized = term.cols !== colsBefore || term.rows !== rowsBefore;
+    if (canCompletePostReplayFit) {
+        term._ztermNeedsPostReplayFit = false;
+        if (term._ztermPostReplayFitTimer) {
+            clearTimeout(term._ztermPostReplayFitTimer);
+            term._ztermPostReplayFitTimer = null;
+        }
+    }
     if (wasAtBottom && (resized || !hasBufferPos || activeBuf.viewportY < activeBuf.baseY)) {
         try { term.scrollToBottom(); } catch (e) {}
     }
@@ -136,6 +187,12 @@ function _fitWithScroll(term, fitAddon, parentEl) {
     // change (returning from a hidden tab, sub-row height changes, or after a
     // paused resize). Preserves scrolled-up viewportY when wasAtBottom is false.
     _syncTerminalViewport(term);
+    // Unfitted replay terminals suppress backend pty-resize until the first
+    // real visible fit; report the settled size even when fit() was a no-op
+    // (e.g. savedCols === viewportCols) so a backend opened at 80x24 updates.
+    if (canCompletePostReplayFit && term.cols && term.rows) {
+        _sendResizeForTerm(term, term.cols, term.rows);
+    }
 }
 
 // Same-frame repaint after a grid resize. fit()/term.resize() clears the
@@ -225,8 +282,16 @@ function _scheduleSettleResize(tab) {
                 }
             });
         } else if (tab.term && tab.fitAddon) {
-            _fitTermSync(tab.term, tab.fitAddon, tab.term.element ? tab.term.element.parentElement : null);
-            if (tab.tabId && tab.term.cols && tab.term.rows) {
+            const parentEl = tab.term.element ? tab.term.element.parentElement : null;
+            // Match the split branch: hidden single tabs (zero size) and
+            // terminals mid-replay or awaiting their first visible post-replay
+            // fit must not push unfitted replay dimensions to the backend.
+            if (!parentEl || parentEl.clientWidth === 0 || parentEl.clientHeight === 0) return;
+            if (tab.term._ztermReplayPending) return;
+            const hadPostReplayFit = tab.term._ztermNeedsPostReplayFit === true;
+            _fitTermSync(tab.term, tab.fitAddon, parentEl);
+            if (tab.term._ztermNeedsPostReplayFit) return;
+            if (!hadPostReplayFit && tab.tabId && tab.term.cols && tab.term.rows) {
                 ipcRenderer.send('pty-resize', { tabId: tab.tabId, cols: tab.term.cols, rows: tab.term.rows });
             }
         }
@@ -1437,6 +1502,40 @@ function _wireTerminalBell(term) {
     });
 }
 
+// Fallback viewport dimensions for a hidden restored tab whose legacy config
+// has no saved contentCols/contentRows: reuse another visible single-terminal
+// tab's grid since all unsplit tabs share #main-area's geometry and font
+// metrics. Skipped while the SFTP dock narrows #main-area.
+function _referenceViewportSize(excludeTab) {
+    if (typeof TabManager === 'undefined' || !TabManager?.tabs) return null;
+    const mainEl = typeof document !== 'undefined' ? document.getElementById('main-area') : null;
+    if (mainEl?.classList?.contains('sftp-open')) return null;
+    const active = typeof TabManager.getActive === 'function' ? TabManager.getActive() : null;
+    const candidates = active && active !== excludeTab
+        ? [active, ...TabManager.tabs.filter(t => t !== active && t !== excludeTab)]
+        : TabManager.tabs.filter(t => t !== excludeTab);
+    for (const t of candidates) {
+        if (!t || t.type === 'settings' || t.splitRoot || !t.term) continue;
+        const wrap = typeof document !== 'undefined' ? document.getElementById('wrap_' + t.id) : null;
+        const inner = t.term.element ? t.term.element.parentElement : null;
+        const visible = (wrap && wrap.classList?.contains('active'))
+            || (inner && inner.clientWidth > 0 && inner.clientHeight > 0);
+        if (!visible) continue;
+        if (inner && inner.clientWidth > 0 && inner.clientHeight > 0
+            && t.fitAddon && typeof t.fitAddon.proposeDimensions === 'function') {
+            try {
+                const proposed = t.fitAddon.proposeDimensions();
+                if (proposed && proposed.cols >= 2 && proposed.rows >= 1) return proposed;
+            } catch (e) {}
+        }
+        if (!t.term._ztermReplayPending && !t.term._ztermNeedsPostReplayFit
+            && t.term.cols >= 2 && t.term.rows >= 1) {
+            return { cols: t.term.cols, rows: t.term.rows };
+        }
+    }
+    return null;
+}
+
 // ── Terminal wiring (shared by PTY and SSH) ──
 function wireTerminal(tab, tabId) {
     tab.tabId = tabId;
@@ -1451,7 +1550,34 @@ function wireTerminal(tab, tabId) {
     document.getElementById('wrap_' + tab.id)?.remove();
     document.getElementById('main-area').appendChild(wrap);
 
-    const term = new Terminal(_buildTerminalOptions());
+    const replay = (_settingsConfig.restoreLocalContent && tab._contentBuffer)
+        ? replayPayload(tab._contentBuffer)
+        : '';
+    const termOpts = _buildTerminalOptions();
+    const wcwidthFn = typeof window !== 'undefined' ? window.__unicodeWidth?.wcwidth : undefined;
+    const savedReplayCols = typeof normalizeReplayCols === 'function'
+        ? normalizeReplayCols(tab._contentCols)
+        : (Number.isInteger(tab._contentCols) && tab._contentCols >= 2 ? tab._contentCols : null);
+    const savedReplayRows = typeof normalizeReplayRows === 'function'
+        ? normalizeReplayRows(tab._contentRows)
+        : (Number.isInteger(tab._contentRows) && tab._contentRows >= 1 ? tab._contentRows : null);
+    if (replay) {
+        const refSize = (!savedReplayCols || !savedReplayRows) ? _referenceViewportSize(tab) : null;
+        const replaySize = typeof resolveReplayDimensions === 'function'
+            ? resolveReplayDimensions({
+                savedCols: savedReplayCols,
+                savedRows: savedReplayRows,
+                viewportCols: refSize?.cols,
+                viewportRows: refSize?.rows,
+                replay,
+                charWidth: wcwidthFn,
+            })
+            : { cols: savedReplayCols || refSize?.cols || null, rows: savedReplayRows || refSize?.rows || null };
+        if (replaySize.cols) termOpts.cols = replaySize.cols;
+        if (replaySize.rows) termOpts.rows = replaySize.rows;
+    }
+
+    const term = new Terminal(termOpts);
     _installLinkHandler(term);
     _installTerminalBehavior(term, _perceivedCaretProvider(term));
     let fitAddon, searchAddon;
@@ -1463,6 +1589,34 @@ function wireTerminal(tab, tabId) {
     _wireSearchAddon(term, searchAddon);
 
     term.open(inner);
+    // For a visible tab restoring legacy scrollback without stored dimensions,
+    // adopt the live viewport grid synchronously before writing replay bytes
+    // (term.open() has already measured cell dimensions) without narrowing
+    // below stored or inferred in-place redraw columns.
+    if (replay && (!savedReplayCols || !savedReplayRows)
+        && inner.clientWidth > 0 && inner.clientHeight > 0
+        && fitAddon && typeof fitAddon.proposeDimensions === 'function') {
+        try {
+            const proposed = fitAddon.proposeDimensions();
+            if (proposed && proposed.cols >= 2 && proposed.rows >= 1) {
+                const liveReplaySize = typeof resolveReplayDimensions === 'function'
+                    ? resolveReplayDimensions({
+                        savedCols: savedReplayCols,
+                        savedRows: savedReplayRows,
+                        viewportCols: proposed.cols,
+                        viewportRows: proposed.rows,
+                        replay,
+                        charWidth: wcwidthFn,
+                    })
+                    : { cols: savedReplayCols || proposed.cols, rows: savedReplayRows || proposed.rows };
+                const targetCols = liveReplaySize.cols || term.cols;
+                const targetRows = liveReplaySize.rows || term.rows;
+                if (targetCols !== term.cols || targetRows !== term.rows) {
+                    term.resize(targetCols, targetRows);
+                }
+            }
+        } catch (e) {}
+    }
     term.attachCustomKeyEventHandler(e => {
         if (_tryWin32CtrlJ(term, e)) return false;
         return _shortcutPassthrough(term, e);
@@ -1502,7 +1656,9 @@ function wireTerminal(tab, tabId) {
 
     // Fallback resize after 1s — covers slow-starting shells that missed the initial resize
     setTimeout(() => {
-        if (term && term.cols && term.rows) _sendResizeForTerm(term, term.cols, term.rows);
+        if (term && !_isTermDisposed(term) && !term._ztermReplayPending && !term._ztermNeedsPostReplayFit && term.cols && term.rows) {
+            _sendResizeForTerm(term, term.cols, term.rows);
+        }
     }, 1000);
 
     tab._onDataDisp = term.onData(data => {
@@ -1556,9 +1712,30 @@ function wireTerminal(tab, tabId) {
     });
 
     let historyReplay = false;
-    if (_settingsConfig.restoreLocalContent && tab._contentBuffer) {
-        const replay = replayPayload(tab._contentBuffer);
-        if (replay) { historyReplay = true; term.write(replay); }
+    if (replay) {
+        historyReplay = true;
+        term._ztermReplayPending = true;
+        term._ztermNeedsPostReplayFit = true;
+        const onReplayDone = () => {
+            term._ztermReplayPending = false;
+            if (_isTermDisposed(term)) return;
+            const resolved = _resolveTermOwner(term);
+            if (!resolved) return;
+            const owner = resolved.owner;
+            const parentEl = term.element ? term.element.parentElement : null;
+            const visible = !!(parentEl && parentEl.clientWidth > 0 && parentEl.clientHeight > 0);
+            if (!visible) return;
+            if (_spannerDrag || TabManager._maximizing || _windowResizing || _sftpAnimating) {
+                _schedulePostReplayFit(term);
+                return;
+            }
+            if (owner.fitAddon) _fitTermSync(term, owner.fitAddon, parentEl);
+        };
+        try {
+            term.write(replay, onReplayDone);
+        } catch (e) {
+            term._ztermReplayPending = false;
+        }
     }
 
     // Both writes share xterm's ordered queue. History is display-only, so
