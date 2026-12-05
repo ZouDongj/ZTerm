@@ -777,6 +777,12 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
 .sftp-rename-input{flex:1;min-width:0;background:rgba(var(--accent-rgb),0.06);border:1.5px solid rgba(var(--accent-rgb),0.25);border-radius:8px;padding:4px 10px;color:var(--text-2);font-size:12.5px;font-family:inherit;outline:none}
 .sftp-rename-input:focus{border-color:rgba(var(--accent-rgb),0.55);color:var(--text-1)}
 .sftp-empty{padding:40px;text-align:center;color:var(--text-3);font-size:13px}
+/* Actionable SFTP error state (e.g. OpenSSH subsystem refusal requiring reconnect). */
+.sftp-error-state{padding:32px 20px;display:flex;flex-direction:column;align-items:center;gap:8px}
+.sftp-error-title{color:var(--text-2);font-size:13px;font-weight:500;line-height:1.45}
+.sftp-error-hint{color:var(--text-3);font-size:12px;line-height:1.55;max-width:240px}
+.sftp-error-action{margin-top:8px}
+.sftp-error-action-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 /* Transfer button in statusbar */
 /* Top-bar transfer entry (Flutter flyout port): rounded-square icon button
    in the titlebar, count badge, and an 8px activity dot shown only while
