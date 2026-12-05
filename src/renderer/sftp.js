@@ -93,6 +93,7 @@ const SFTP = {
     // fresh sftp-open at the remote home.
     async _bind(tabId, opts) {
         const background = !!(opts && opts.refresh);
+        const immediate = !!(opts && opts.immediate);
         const held = background ? this._holdMkdirRow() : null;
         // tabId here is the main-process tabId, not TabManager's tab id
         this._tabId = tabId;
@@ -135,7 +136,7 @@ const SFTP = {
         this._restoreMkdirRow(held, body);
         // Non-modal dock: the terminal keeps the keyboard focus while the
         // panel is open (no focus move on open; close() still refocuses).
-        this._setDockVisible(true);
+        this._setDockVisible(true, immediate ? { immediate: true } : undefined);
         this._syncToggleBtn();
         // restore this tab's pin state onto the button
         const pinBtn = document.getElementById('sftp-pin-btn');
@@ -218,15 +219,15 @@ const SFTP = {
     // always owed; the open-set removal names the DYING tab — close()'s
     // active-tab guess would wipe the ACTIVE tab's open state whenever a
     // suspended dock still carries a background tab's binding.
-    closeForTab(tabId) {
+    closeForTab(tabId, opts) {
         this._openTabs.delete(tabId);
-        this._teardownDockView();
+        this._teardownDockView(opts);
     },
 
     // Shared visual/state teardown of the dock view: hide, unbind, retire the
     // request generation and hand the keyboard back to the active terminal.
-    _teardownDockView() {
-        this._setDockVisible(false);
+    _teardownDockView(opts) {
+        this._setDockVisible(false, opts && opts.immediate ? { immediate: true } : undefined);
         this._tabId = null;
         // The binding is gone: retire its request generation so no in-flight
         // open/navigate of the old view can touch the loading identity or re-arm
@@ -299,13 +300,21 @@ const SFTP = {
     // focused pane resolves to a connected SSH session; anything else hides
     // the dock (visual only — no tab's open state or memory is discarded).
     // Cheap early-outs keep hot paths (pane drag rebuilds) free of rebinds.
-    updateTarget() {
+    updateTarget(opts) {
+        const immediate = !!(opts && opts.immediate);
         const t = this.currentTargetTabId();
         this._syncToggleBtn();
         const active = TabManager.getActive();
-        if (!active || !this._openTabs.has(active.id) || !t) { if (this.isOpen) this._suspend(); return; }
-        if (this.isOpen && this._tabId === t) return;
-        this._bind(t);
+        if (!active || !this._openTabs.has(active.id) || !t) {
+            if (this.isOpen) this._suspend(immediate ? { immediate: true } : undefined);
+            else if (immediate) this._cancelRunningDockAnim();
+            return;
+        }
+        if (this.isOpen && this._tabId === t) {
+            if (immediate) this._cancelRunningDockAnim();
+            return;
+        }
+        this._bind(t, immediate ? { immediate: true } : undefined);
     },
 
     _syncToggleBtn() {
@@ -326,8 +335,8 @@ const SFTP = {
     // (forgetTabState), a pane close keeps it and lets the next updateTarget
     // rebind (forgetSession) — a hidden view can never resurrect over a
     // destroyed session.
-    _suspend() {
-        this._setDockVisible(false);
+    _suspend(opts) {
+        this._setDockVisible(false, opts && opts.immediate ? { immediate: true } : undefined);
         this._viewEpoch++;
         this._viewReq = null;
         this._refreshQueued = null;
@@ -342,17 +351,43 @@ const SFTP = {
     // _sftpAnimating directly — no borrowing of TabManager._layoutAnimating, so
     // a dock timer can never lift a split render's own suppression. A missing
     // #main-area (minimal test fixtures) still toggles the dock class alone.
-    _setDockVisible(v) {
+    // opts.immediate (tab switch / tab close) snaps the dock state without
+    // starting a width transition or predictive resize so a tab that already
+    // owns its dock state never transiently re-wraps its terminal.
+    _setDockVisible(v, opts) {
         const dock = document.getElementById('overlay-sftp');
         if (!dock) return;
         dock.setAttribute('aria-hidden', String(!v));
         const main = document.getElementById('main-area');
-        // Repeated hide of a hidden dock (close after suspend, hot-path
-        // updateTarget calls): same state and no pending animation → done.
+        const immediate = !!(opts && opts.immediate);
         const animating = !!(main && (main.classList.contains('sftp-animating') || this._dockAnimTimer));
-        if (dock.classList.contains('open') === v && !animating) return;
+        const sameState = dock.classList.contains('open') === v
+            && (!main || main.classList.contains('sftp-open') === v);
+        // Repeated call targeting the same dock state (close after suspend,
+        // pane-to-pane rebind mid-animation, refresh): never re-run predictive
+        // resize (which would double-apply the delta). An immediate tab switch
+        // still cancels any lingering dock animation from the outgoing tab.
+        if (sameState) {
+            if (immediate && animating) this._cancelDockAnim();
+            return;
+        }
         dock.classList.toggle('open', v);
         if (!main) return;
+        const noAnim = typeof _settingsConfig !== 'undefined' && _settingsConfig && _settingsConfig.animations === false;
+        if (immediate || noAnim) {
+            if (animating) this._cancelDockAnim();
+            main.classList.toggle('sftp-open', v);
+            if (noAnim && !immediate) {
+                // With animations disabled (.window.no-animations disables CSS
+                // transitions), the layout snaps immediately: fit synchronously
+                // when wired, else fall back to target-width prediction, and
+                // keep the backend settle report.
+                const tab = (typeof TabManager !== 'undefined') ? TabManager.getActive() : null;
+                if (!this._tryFitActiveTabImmediate(tab)) this._predictiveTermResize(main, v);
+                if (tab && !_sftpResizing && typeof _scheduleSettleResize === 'function') _scheduleSettleResize(tab);
+            }
+            return;
+        }
         // The transition-enabling class must land BEFORE the property change:
         // _predictiveTermResize below forces a synchronous layout (element
         // rects), and if sftp-open is already applied at that point the wrap
@@ -381,18 +416,38 @@ const SFTP = {
         }, 220);
     },
 
+    // Fit the active tab synchronously when its terminal(s) have a live
+    // fitAddon and non-zero container size (used for manual toggles when
+    // animations are disabled). Returns false when no fittable terminal exists
+    // so callers can fall back to predictive sizing.
+    _tryFitActiveTabImmediate(tab) {
+        if (!tab || tab.type === 'settings') return true;
+        if (typeof _fitActiveTabSync !== 'function') return false;
+        let hasFittable = false;
+        if (tab.splitRoot) {
+            hasFittable = getAllPanes(tab).some(p => {
+                if (!p.term || !p.fitAddon) return false;
+                const body = document.getElementById('pane-body_' + p.id);
+                return !!(body && body.clientWidth > 0 && body.clientHeight > 0);
+            });
+        } else if (tab.term && tab.fitAddon) {
+            const parent = tab.term.element ? tab.term.element.parentElement : null;
+            hasFittable = !!(parent && parent.clientWidth > 0 && parent.clientHeight > 0);
+        }
+        if (!hasFittable) return false;
+        _fitActiveTabSync();
+        return true;
+    },
+
     // Predictive terminal re-grid at the START of the dock open/close
     // animation. The wrap/split-root width transition (180ms) keeps the
     // ResizeObserver fits suppressed (_sftpAnimating), so the exact fit
     // would otherwise only happen in the settle pass ~540ms after the click
-    // (the flicker this avoids). Resizing the xterm grid straight to its
-    // predicted final column count up front moves that one-time rewrap into
-    // the click itself: the canvas takes its final width immediately while
-    // the wrap's CSS transition clips/pads the difference (both wraps and
-    // panes are overflow:hidden, and the sliding dock covers the reveal),
-    // and the backend learns the final geometry within the animation window
-    // (onResize → 150ms debounce → pty-resize). The post-animation settle
-    // fit still runs as the authoritative ±1-column correction.
+    // (the flicker this avoids). When container geometry is present, derive
+    // the idempotent absolute column count from the final target width so a
+    // terminal already at that width never double-shrinks or double-widens;
+    // minimal fixtures without wrap/body DOM fall back to the delta estimate.
+    // The post-animation settle fit still runs as the authoritative net.
     _predictiveTermResize(main, opening) {
         try {
             if (typeof TabManager === 'undefined') return;
@@ -406,17 +461,50 @@ const SFTP = {
             const cssW = parseFloat(main.style.getPropertyValue('--sftp-width')) || 320;
             const delta = Math.max(0, Math.min(cssW, mainW - 240) + 12);
             if (delta <= 0) return;
+            const targetMainW = opening ? Math.max(0, mainW - delta) : mainW;
             const sign = opening ? -1 : 1;
-            const resizeOne = (term, paneW, rootW) => {
-                if (!term || !term.cols || term.cols <= 2 || !term.rows) return;
-                const canvas = term.element && term.element.querySelector('canvas');
-                if (!canvas) return;
-                const cellW = canvas.getBoundingClientRect().width / term.cols;
+            const resolveCellW = (term) => {
+                const coreCellW = term._core && term._core._renderService && term._core._renderService.dimensions
+                    && term._core._renderService.dimensions.css && term._core._renderService.dimensions.css.cell
+                    ? term._core._renderService.dimensions.css.cell.width : 0;
+                if (Number.isFinite(coreCellW) && coreCellW > 0) return coreCellW;
+                const canvas = term.element && typeof term.element.querySelector === 'function'
+                    ? term.element.querySelector('canvas') : null;
+                if (!canvas) return 0;
+                const w = canvas.getBoundingClientRect().width / term.cols;
+                return (Number.isFinite(w) && w > 0) ? w : 0;
+            };
+            const targetColsFromWidth = (term, targetParentW, cellW) => {
+                let termPadH = 0;
+                if (term.element && typeof getComputedStyle === 'function') {
+                    const ts = getComputedStyle(term.element);
+                    if (ts && typeof ts.getPropertyValue === 'function') {
+                        termPadH = (parseInt(ts.getPropertyValue('padding-left'), 10) || 0)
+                            + (parseInt(ts.getPropertyValue('padding-right'), 10) || 0);
+                    }
+                }
+                // Mirror FitAddon.proposeDimensions() scrollbar reserve.
+                const scrollBarW = (term.options && term.options.scrollback === 0)
+                    ? 0
+                    : ((term.options && term.options.overviewRuler && term.options.overviewRuler.width) || 14);
+                const availW = Math.max(0, Math.floor(targetParentW) - termPadH - scrollBarW);
+                return Math.max(2, Math.floor(availW / cellW));
+            };
+            const resizeOne = (term, outerW, innerW, rootW) => {
+                if (!term || !(term.cols > 0) || !term.rows) return;
+                const cellW = resolveCellW(term);
                 if (!(cellW > 0)) return;
-                // A split pane scales with its root (percentage layout), so
-                // it absorbs only its proportional share of the dock delta.
-                const paneDelta = rootW > 0 && paneW > 0 ? paneW * delta / rootW : delta;
-                const cols = Math.max(2, term.cols + sign * Math.round(paneDelta / cellW));
+                let cols;
+                if (outerW > 0 && innerW > 0) {
+                    const chromeW = Math.max(0, outerW - innerW);
+                    const targetOuterW = rootW > 0 ? (targetMainW * outerW / rootW) : targetMainW;
+                    cols = targetColsFromWidth(term, Math.max(0, targetOuterW - chromeW), cellW);
+                } else {
+                    // Fallback for minimal fixtures that omit wrap/body DOM:
+                    // split panes absorb their proportional share of the delta.
+                    const paneDelta = rootW > 0 && outerW > 0 ? outerW * delta / rootW : delta;
+                    cols = Math.max(2, term.cols + sign * Math.round(paneDelta / cellW));
+                }
                 // Repaint in the same frame: resize clears the canvas bitmap
                 // synchronously while the debounced paint lands a frame later
                 // — without the flush the animation starts on a blank frame.
@@ -428,25 +516,48 @@ const SFTP = {
             if (tab.splitRoot) {
                 const rootEl = document.getElementById('split_' + tab.id);
                 const rootW = rootEl ? rootEl.getBoundingClientRect().width : 0;
+                if (rootEl && !(rootW > 0)) return;
                 getAllPanes(tab).forEach(p => {
-                    const el = rootEl ? rootEl.querySelector('.split-pane[data-pane="' + p.id + '"]') : null;
-                    resizeOne(p.term, el ? el.getBoundingClientRect().width : 0, rootW);
+                    const paneEl = rootEl ? rootEl.querySelector('.split-pane[data-pane="' + p.id + '"]') : null;
+                    const paneW = paneEl ? paneEl.getBoundingClientRect().width : 0;
+                    // Skip panes hidden under a maximized sibling (display:none -> 0px).
+                    if (paneEl && !(paneW > 0)) return;
+                    const bodyEl = document.getElementById('pane-body_' + p.id)
+                        || (p.term && p.term.element ? p.term.element.parentElement : null);
+                    const bodyW = bodyEl ? bodyEl.getBoundingClientRect().width : 0;
+                    resizeOne(p.term, paneW, bodyW, rootW);
                 });
             } else {
-                resizeOne(tab.term, 0, 0);
+                const wrapEl = document.getElementById('wrap_' + tab.id);
+                const wrapW = wrapEl ? wrapEl.getBoundingClientRect().width : 0;
+                if (wrapEl && !(wrapW > 0)) return;
+                const parentEl = tab.term && tab.term.element ? tab.term.element.parentElement : null;
+                const parentW = parentEl ? parentEl.getBoundingClientRect().width : 0;
+                resizeOne(tab.term, wrapW, parentW, 0);
             }
         } catch (e) { /* prediction is best-effort; the settle fit stays authoritative */ }
     },
 
     // Cancel a pending open/close animation (the width drag calls this on
     // pointerdown: it must own the suppression flag alone, and a width
-    // transition must not lag behind the pointer).
+    // transition must not lag behind the pointer). Never clear _sftpAnimating
+    // while a live width drag owns it.
     _cancelDockAnim() {
         clearTimeout(this._dockAnimTimer);
         this._dockAnimTimer = null;
         const main = document.getElementById('main-area');
         if (main) main.classList.remove('sftp-animating');
-        _sftpAnimating = false;
+        if (!_sftpResizing) _sftpAnimating = false;
+    },
+
+    // Cancel an in-flight dock open/close animation only when one is actually
+    // active, leaving standalone suppression (active drag or externally held
+    // _sftpAnimating) untouched.
+    _cancelRunningDockAnim() {
+        const main = document.getElementById('main-area');
+        if (this._dockAnimTimer || (main && main.classList.contains('sftp-animating'))) {
+            this._cancelDockAnim();
+        }
     },
 
     // Frontend-tab teardown (tab close, reconnect discard): the tab's open
