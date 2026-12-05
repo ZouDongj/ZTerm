@@ -25,6 +25,24 @@ function normalizeRemotePath(p) {
 // inline line: drive, then chevron-separated directory segments.
 const SFTP_ROOT_ICON = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" stroke="none"><path d="M13.85 7.85 11.9 3.73v-.01A1.2 1.2 0 0 0 10.75 3h-5.5a1.2 1.2 0 0 0-1.13.72L2.15 7.86Q2 8.16 2 8.5v2A1.5 1.5 0 0 0 3.5 12h9a1.5 1.5 0 0 0 1.5-1.5v-2q0-.33-.15-.65M5.25 4h5.5a.24.24 0 0 1 .23.14L12.34 7H3.66l1.36-2.86A.24.24 0 0 1 5.25 4M13 10.5a.5.5 0 0 1-.5.5h-9a.5.5 0 0 1-.5-.5v-2a.5.5 0 0 1 .5-.5h9a.5.5 0 0 1 .5.5zm-1-1a.5.5 0 1 1-1 0 .5.5 0 0 1 1 0"/></svg>';
 
+// Exact messages emitted by zterm.rs open_sftp_channel_classified and
+// sftp_open_message(SftpOpenStage::Subsystem, ...). Checked only on invoke
+// rejections (SftpOpOutcome::NoChannel) so channel limits, handshake failures,
+// missing sessions, and directory-op JSON errors never match. Only an explicit
+// server refusal warrants the OpenSSH config-reload + reconnect UI; 10s
+// subsystem send/reply timeouts share the Subsystem prefix in Rust but reflect
+// a stalled/unresponsive channel rather than a disabled subsystem.
+const SFTP_SUBSYSTEM_ERROR_PREFIX = 'SFTP subsystem not enabled on the server:';
+const SFTP_SUBSYSTEM_REJECTED_DETAIL = 'the server rejected the "sftp" subsystem request';
+const SFTP_SUBSYSTEM_REJECTED_MESSAGE = `${SFTP_SUBSYSTEM_ERROR_PREFIX} ${SFTP_SUBSYSTEM_REJECTED_DETAIL}`;
+const SFTP_SUBSYSTEM_TIMEOUT_MESSAGES = new Set([
+    `${SFTP_SUBSYSTEM_ERROR_PREFIX} could not send the subsystem request within 10s`,
+    `${SFTP_SUBSYSTEM_ERROR_PREFIX} no reply to the subsystem request within 10s`,
+]);
+const SFTP_SUBSYSTEM_UNAVAILABLE_TOAST = '服务器未启用 SFTP 子系统；若刚开启配置，当前 SSH 会话不会热加载，请重连 SSH';
+const SFTP_UNRESPONSIVE_MESSAGE = 'SFTP 无响应';
+const SFTP_RECONNECT_CONFIG_REASON = '服务器修改 SFTP 配置后，需要新连接才能生效。';
+
 // ── SFTP Panel ──
 // Fit suppression while the dock's open/close width animation runs (180ms CSS
 // transition; the flag drops at ~220ms when one settle pass refits). Same
@@ -175,7 +193,18 @@ const SFTP = {
                 // request was in flight (isOpen gates both), so a request whose
                 // panel is no longer visible must not surface its obsolete error.
                 if (seq !== SFTP._reqSeq || this._tabId !== myTab || !SFTP.isOpen) return;
-                showToast('无法打开 SFTP: ' + (e && e.message || e || '会话不可用'), true);
+                const errMsg = this._errorMessage(e, '会话不可用');
+                if (!this._sessionDead && this._isSubsystemRefusal(errMsg) && this._resolveLiveSshOwner(myTab)) {
+                    showToast(SFTP_SUBSYSTEM_UNAVAILABLE_TOAST, true);
+                    this._renderSubsystemError(myTab, this._viewEpoch, seq);
+                    return;
+                }
+                if (!this._sessionDead && this._isSubsystemTimeout(errMsg)) {
+                    showToast(SFTP_UNRESPONSIVE_MESSAGE, true);
+                    document.getElementById('sftp-body').innerHTML = `<div class="sftp-empty">${SFTP_UNRESPONSIVE_MESSAGE}</div>`;
+                    return;
+                }
+                showToast('无法打开 SFTP: ' + errMsg, true);
                 document.getElementById('sftp-body').innerHTML = '<div class="sftp-empty">加载失败</div>';
                 return;
             }
@@ -655,7 +684,7 @@ const SFTP = {
                 // same ownership check as successes: a superseded request's rejection must be silent.
                 if (seq === SFTP._reqSeq && this._tabId === myTab && SFTP.isOpen) {
                     if (opts && opts.follow && this._isPinned(myTab)) { this._dropFollow(); return; }
-                    this._navFailed((e && e.message || e || '会话不可用'), opts);
+                    this._navFailed(this._errorMessage(e, '会话不可用'), opts, true, seq);
                 }
                 return;
             }
@@ -719,14 +748,217 @@ const SFTP = {
     // means the remembered directory is gone: its record is dropped so the
     // next open self-heals to a fresh sftp-open (old one-shot-suspend parity;
     // a pinned path is an explicit user decision and keeps failing loudly).
-    _navFailed(msg, opts) {
+    _navFailed(msg, opts, channelRejected, seq) {
         if (opts && opts.restore) delete this._lastPath[this._tabId];
+        if (channelRejected && !this._sessionDead && this._isSubsystemRefusal(msg) && this._resolveLiveSshOwner(this._tabId)) {
+            this._files = [];
+            this._listed = false;
+            showToast(SFTP_SUBSYSTEM_UNAVAILABLE_TOAST, true);
+            this._renderSubsystemError(this._tabId, this._viewEpoch, seq);
+            return;
+        }
+        if (channelRejected && !this._sessionDead && this._isSubsystemTimeout(msg)) {
+            showToast(SFTP_UNRESPONSIVE_MESSAGE, true);
+            if (!this._listed) {
+                document.getElementById('sftp-body').innerHTML = `<div class="sftp-empty">${SFTP_UNRESPONSIVE_MESSAGE}</div>`;
+            } else {
+                this._renderListing(opts && (opts.follow || opts.refresh));
+            }
+            return;
+        }
         showToast('无法访问: ' + msg, true);
         if (!this._listed) {
             document.getElementById('sftp-body').innerHTML = '<div class="sftp-empty">加载失败</div>';
         } else {
             this._renderListing(opts && (opts.follow || opts.refresh));
         }
+    },
+
+    _errorMessage(err, fallback) {
+        if (typeof err === 'string') return err || fallback;
+        if (err && typeof err.message === 'string' && err.message) return err.message;
+        return err ? String(err) : fallback;
+    },
+
+    // Matches an explicit server rejection emitted by zterm.rs
+    // open_sftp_channel_classified / sftp_open_message(SftpOpenStage::Subsystem, ...).
+    // Callers only pass invoke-rejection errors (SftpOpOutcome::NoChannel),
+    // never JSON { error } payloads from directory operations.
+    _isSubsystemRefusal(err) {
+        const msg = this._errorMessage(err, '');
+        return msg === SFTP_SUBSYSTEM_REJECTED_MESSAGE;
+    },
+
+    // Matches the exact 10s send/reply timeouts emitted under
+    // SftpOpenStage::Subsystem in zterm.rs so stalled channels report
+    // SFTP_UNRESPONSIVE_MESSAGE instead of claiming the server disabled SFTP
+    // or suggesting an OpenSSH config reload.
+    _isSubsystemTimeout(err) {
+        const msg = this._errorMessage(err, '');
+        return SFTP_SUBSYSTEM_TIMEOUT_MESSAGES.has(msg);
+    },
+
+    // Locate the current tab (and pane, when split) owning backend sessionId.
+    // Matches _findSessionOwner in ipc.js: a split tab's own tabId is
+    // structurally null, so panes are searched whenever splitRoot is set.
+    _findSessionOwner(sessionId) {
+        if (!sessionId || typeof TabManager === 'undefined' || !Array.isArray(TabManager.tabs)) return null;
+        if (typeof _findSessionOwner === 'function') {
+            return _findSessionOwner(sessionId, null);
+        }
+        for (const tab of TabManager.tabs) {
+            if (tab.splitRoot) {
+                const pane = getAllPanes(tab).find(p => p.tabId === sessionId);
+                if (pane) return { tab, pane };
+            } else if (tab.tabId === sessionId) {
+                return { tab, pane: null };
+            }
+        }
+        return null;
+    },
+
+    // Validate that sessionId still belongs to a live, non-closing SSH tab or
+    // split pane using the tri-state connected !== false convention shared
+    // with currentTargetTabId().
+    _resolveLiveSshOwner(sessionId) {
+        const owner = this._findSessionOwner(sessionId);
+        if (!owner || !owner.tab) return null;
+        const { tab, pane } = owner;
+        if (typeof TabManager !== 'undefined' && TabManager._closingTabs && TabManager._closingTabs.has(tab.id)) {
+            return null;
+        }
+        if (pane) {
+            if (pane._closing || pane.type !== 'ssh' || pane.tabId !== sessionId || pane.connected === false) {
+                return null;
+            }
+            return owner;
+        }
+        if (tab.type !== 'ssh' || tab.tabId !== sessionId || tab.connected === false) {
+            return null;
+        }
+        return owner;
+    },
+
+    // Render the actionable subsystem-refusal state in #sftp-body. Built purely
+    // with DOM nodes and textContent (no raw backend text in innerHTML and no
+    // inline onclick). The button captures sessionId and view generation so a
+    // stale click after rebind, suspend, close, or a newer request cannot
+    // reconnect another tab or pane.
+    _renderSubsystemError(sessionId, epoch, seq) {
+        const body = document.getElementById('sftp-body');
+        if (!body) return;
+        this._mkdir = null;
+        this._cancelRename();
+        if (this._editingPath) this._renderBreadcrumb();
+        body.innerHTML = '';
+
+        const box = document.createElement('div');
+        box.className = 'sftp-empty sftp-error-state';
+
+        const title = document.createElement('div');
+        title.className = 'sftp-error-title';
+        title.textContent = '服务器未启用 SFTP 子系统';
+        box.appendChild(title);
+
+        const hint = document.createElement('div');
+        hint.className = 'sftp-error-hint';
+        hint.textContent = '若刚在服务端启用 SFTP，当前 SSH 会话进程不会热加载新配置，请重连 SSH 后重试。';
+        box.appendChild(hint);
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn-primary sftp-error-action';
+        if (typeof Icons !== 'undefined' && Icons.iconSvg) {
+            const icon = document.createElement('span');
+            icon.className = 'sftp-error-action-icon';
+            icon.setAttribute('aria-hidden', 'true');
+            icon.innerHTML = Icons.iconSvg('rotate-cw', 12);
+            btn.appendChild(icon);
+        }
+        const label = document.createElement('span');
+        label.textContent = '重连 SSH';
+        btn.appendChild(label);
+        // Swallow mousedown so clicking acts without pulling keyboard focus off
+        // the terminal (same dock-button contract as header/toolbar buttons).
+        btn.addEventListener('mousedown', (e) => {
+            if (e && e.preventDefault) e.preventDefault();
+        });
+        btn.addEventListener('click', (e) => {
+            if (e && e.stopPropagation) e.stopPropagation();
+            this._reconnectBoundSession(sessionId, epoch, seq);
+        });
+        box.appendChild(btn);
+
+        body.appendChild(box);
+    },
+
+    // Count in-flight SFTP transfers currently bound to backend sessionId.
+    // Completed, cancelled, and failed/errored transfers are excluded.
+    _countActiveTransfers(sessionId) {
+        if (!sessionId || typeof TransferManager === 'undefined' || !Array.isArray(TransferManager._transfers)) {
+            return 0;
+        }
+        return TransferManager._transfers.filter(
+            t => t && t.tabId === sessionId && !t.done && !t.cancelled && !t.failed && !t.error
+        ).length;
+    },
+
+    // Reusable confirmation prompt before reconnecting an SSH session. Explains
+    // that the current terminal session and running programs will terminate
+    // (plus any active SFTP transfers on that session) and uses showConfirm's
+    // default danger tone with the reconnect okText label. Accepts either an
+    // options object { reason, onDismiss } or a bare onDismiss callback.
+    _confirmSshReconnect(sessionId, onConfirm, opts) {
+        const isFn = typeof opts === 'function';
+        const onDismiss = isFn ? opts : (opts && typeof opts.onDismiss === 'function' ? opts.onDismiss : undefined);
+        const reason = !isFn && opts && typeof opts.reason === 'string' ? opts.reason : '';
+        const activeTransfers = this._countActiveTransfers(sessionId);
+        const consequence = activeTransfers > 0
+            ? '重连会断开当前终端会话，终端里正在运行的程序会被结束，且该会话上正在进行的 ' + activeTransfers + ' 个 SFTP 传输会被取消。'
+            : '重连会断开当前终端会话，终端里正在运行的程序会被结束。';
+        const msg = consequence + reason + '确定重连？';
+        return showConfirm(msg, () => {
+            if (typeof onConfirm === 'function') onConfirm();
+        }, '重连', undefined, onDismiss);
+    },
+
+    // Validate panel binding, view generation, active dock target, and live
+    // SSH owner for a bound-session reconnect. Called both before opening the
+    // confirm modal and inside onOk so state changes while the dialog is open
+    // cannot reconnect a stale, dead, or switched session.
+    _validateBoundReconnect(sessionId, expectedEpoch, expectedSeq) {
+        if (!sessionId || !this.isOpen || this._sessionDead) return null;
+        if (this._tabId !== sessionId) return null;
+        if (expectedEpoch !== undefined && this._viewEpoch !== expectedEpoch) return null;
+        if (expectedSeq !== undefined && this._reqSeq !== expectedSeq) return null;
+        if (this._viewReq) return null;
+        if (this.currentTargetTabId() !== sessionId) return null;
+        return this._resolveLiveSshOwner(sessionId);
+    },
+
+    // Re-validate panel binding, view generation, active dock target, and
+    // session owner before opening the confirm modal, then re-validate again
+    // inside onOk before dispatching reconnect.
+    _reconnectBoundSession(sessionId, expectedEpoch, expectedSeq) {
+        if (!this._validateBoundReconnect(sessionId, expectedEpoch, expectedSeq)) return false;
+        const targetEpoch = expectedEpoch !== undefined ? expectedEpoch : this._viewEpoch;
+        const targetSeq = expectedSeq !== undefined ? expectedSeq : this._reqSeq;
+        this._confirmSshReconnect(sessionId, () => {
+            this._executeBoundReconnect(sessionId, targetEpoch, targetSeq);
+        }, { reason: SFTP_RECONNECT_CONFIG_REASON });
+        return true;
+    },
+
+    _executeBoundReconnect(sessionId, expectedEpoch, expectedSeq) {
+        const owner = this._validateBoundReconnect(sessionId, expectedEpoch, expectedSeq);
+        if (!owner) return false;
+        const { tab, pane } = owner;
+        if (pane) {
+            TabManager._reconnectPane(tab.id, pane.id);
+        } else {
+            TabManager.reconnectTab(tab.id);
+        }
+        return true;
     },
 
     // Enter the explicit dead-session state: the dead listing is cleared
