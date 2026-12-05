@@ -1139,6 +1139,11 @@ const TabManager = {
         // or while a close deferral owns the strip).
         this._relayoutWithFlip();
         this._scrollTabIntoView(id);
+        // Sync the SFTP dock to the incoming tab's own open state BEFORE
+        // showing its wrap/split-root so the container lays out at its final
+        // width immediately without animating or predictively resizing a
+        // terminal that already matches its dock state.
+        if (typeof SFTP !== 'undefined' && SFTP.updateTarget) SFTP.updateTarget({ immediate: true });
         const tab = this.tabs.find(t => t.id === id);
         if (tab && tab.type === 'settings') {
             document.getElementById('settings-pane').classList.add('active');
@@ -1218,9 +1223,6 @@ const TabManager = {
         this.updateStatus();
         // The active terminal changed (terminal search follows)
         if (typeof _refreshSearchAfterActiveChange === 'function') _refreshSearchAfterActiveChange();
-        // SFTP dock reflects the newly active tab's own open state (hidden on
-        // tabs that never opened it; settings never targets)
-        if (typeof SFTP !== 'undefined' && SFTP.updateTarget) SFTP.updateTarget();
     },
 
     // ── Background-output unread marker (issue #26) ──
@@ -1315,8 +1317,8 @@ const TabManager = {
     // state. The per-tab open state / memory cleanup beside each call goes
     // through SFTP.forgetTabState (pane close keeps the tab's open state
     // instead — see _closePane).
-    _closeSftpForSessions(tab, ids) {
-        if (typeof SFTP !== 'undefined' && SFTP._tabId && ids.indexOf(SFTP._tabId) >= 0) SFTP.closeForTab(tab.id);
+    _closeSftpForSessions(tab, ids, opts) {
+        if (typeof SFTP !== 'undefined' && SFTP._tabId && ids.indexOf(SFTP._tabId) >= 0) SFTP.closeForTab(tab.id, opts);
     },
 
     closeTab(id) {
@@ -1360,7 +1362,7 @@ const TabManager = {
                 // never reused, so a stale entry can never be restored, it
                 // only lives until restart (same lifecycle as _pinned).
                 if (typeof SFTP !== 'undefined' && SFTP.forgetTabState) SFTP.forgetTabState(t.id, []);
-                if (typeof SFTP !== 'undefined' && SFTP.closeForTab) SFTP.closeForTab(t.id);
+                if (typeof SFTP !== 'undefined' && SFTP.closeForTab) SFTP.closeForTab(t.id, { immediate: true });
                 t.splitRoot = null;
                 t.type = 'local';
                 t.command = t.command || 'powershell.exe';
@@ -1382,7 +1384,7 @@ const TabManager = {
         // is the bound one, and the neighbor that activates at the deferred
         // removal reflects its OWN open state.
         const dyingSessions = tab.splitRoot ? getAllPanes(tab).map(p => p.tabId) : [tab.tabId];
-        this._closeSftpForSessions(tab, dyingSessions);
+        this._closeSftpForSessions(tab, dyingSessions, { immediate: true });
         if (typeof SFTP !== 'undefined' && SFTP.forgetTabState) SFTP.forgetTabState(tab.id, dyingSessions);
         if (tab.type === 'settings') {
             document.getElementById('settings-pane')?.classList.remove('active');
