@@ -213,11 +213,24 @@ function saveHighlightEdit() {
 function applyHighlight(data, tabId) {
     if (typeof data !== 'string' || !data) return data;
     const stream = tabId != null ? (_hlStreams.get(tabId) || createHighlightStreamState()) : createHighlightStreamState();
-    const rules = _highlightSettings.highlightEnabled ? _highlightRules.filter(r => r.enabled) : [];
+    const rules = (_highlightSettings.highlightEnabled && _highlightRules.length > 0)
+        ? _highlightRules.filter(r => r.enabled)
+        : [];
+    const disableAlternate = _highlightSettings.highlightAlternateDisable;
     // Scanning continues when decoration is disabled: re-enabling must not
     // mistake a continued control payload for text or forget its rendition.
+    if (rules.length === 0) {
+        scanHighlightLine(data, stream, disableAlternate);
+        if (tabId != null) _hlStreams.set(tabId, stream);
+        return data;
+    }
+    if (!data.includes('\n')) {
+        const single = applyHighlightToLine(data, rules, stream.sgr, stream, disableAlternate);
+        if (tabId != null) _hlStreams.set(tabId, stream);
+        return single;
+    }
     const result = data.split('\n').map(line =>
-        applyHighlightToLine(line, rules, stream.sgr, stream, _highlightSettings.highlightAlternateDisable));
+        applyHighlightToLine(line, rules, stream.sgr, stream, disableAlternate));
     if (tabId != null) _hlStreams.set(tabId, stream);
     return result.join('\n');
 }

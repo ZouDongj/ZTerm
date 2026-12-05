@@ -213,7 +213,18 @@ function _inkFeed(owner, tab, pane, data) {
     const adapter = (pane || tab)?._smoothCursor?._adapter;
     const port = adapter?.softwareCaretPort;
     const trackUnread = tab && tab.id !== TabManager.activeId && !tab._bgUnread && owner._bgUnreadPendingVisit !== true;
-    if (!port && !trackUnread && !owner._inkObserver) return null;
+    if (!port && !trackUnread) {
+        // Drop any retained observer once neither a live WebGL caret adapter
+        // nor unread tracking needs stream scanning (issue #85); the rebuild
+        // path below re-seeds from the live buffer whenever either resumes.
+        if (owner._inkObserver) {
+            owner._inkObserver = null;
+            owner._inkObserverAdapter = null;
+            owner._inkObserverTerm = null;
+            owner._inkWrites = null;
+        }
+        return null;
+    }
     // Adapter identity changes on WebGL context loss / renderer rebuild —
     // the observer's port closure would feed a disposed adapter. Recreate
     // with the live port whenever the adapter changed. An adapter-less DOM
@@ -397,7 +408,9 @@ ipcRenderer.on('pty-output', (event, { tabId, data, nativeTrace }) => {
             // was never captured), so it cannot teleport the replay cursor.
             if (data.includes('\x1b[?1049h')) tab._altScreen = true;
             if (data.includes('\x1b[?1049l')) tab._altScreen = false;
-            if (!tab._altScreen) tab._contentBuffer = appendContentTail(tab._contentBuffer, data);
+            if (!tab._altScreen && typeof _settingsConfig !== 'undefined' && _settingsConfig?.restoreLocalContent === true) {
+                tab._contentBuffer = appendContentTail(tab._contentBuffer, data);
+            }
             const highlighted = applyHighlight(data, tabId);
             if (tab.term) {
                 tab.term.write(highlighted,

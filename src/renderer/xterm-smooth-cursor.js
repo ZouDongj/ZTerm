@@ -645,9 +645,19 @@
     // make the mirror approximate a decision it cannot reach. readCursor
     // itself may revoke or clear, so callers that only need the decision
     // cannot call it.
+    // Unparsed-chunk suspension applies only while software-caret ownership
+    // (active takeover, a pending candidate, or a published warmup descriptor)
+    // is present. Pure protocol-cursor sessions read xterm's already-parsed
+    // buffer coordinates directly: suspending them hands frames back to the
+    // un-interpolated native cursor under queued SSH/PTY streams (issue #85).
+    function softwareCaretSuspended() {
+      return sw.enqueued > sw.watermark
+        && (sw.active || sw.pending !== null || sw.published !== null);
+    }
+
     function cursorDrawable() {
       if (renderer._cursorBlinkStateManager?.value?.isCursorVisible === false) return false;
-      if (sw.enqueued > sw.watermark) return false;
+      if (softwareCaretSuspended()) return false;
       return protocolCursorDrawable().drawable;
     }
 
@@ -764,12 +774,13 @@
         sw.bufferType = terminal.buffer.active.type;
       },
       // IPC calls this for every chunk, including chunks with no candidate.
-      // Suspend drawing before parsing, but retain the trusted source and
-      // motion anchor so an ordinary matching completion keeps smoothing.
+      // Suspend drawing before parsing only when software-caret ownership is
+      // active/pending, retaining the trusted source and motion anchor so an
+      // ordinary matching completion keeps smoothing.
       enqueued(seq) {
         if (disposed || !Number.isFinite(seq)) return;
         sw.enqueued = Math.max(sw.enqueued, seq);
-        if (sw.enqueued > sw.watermark) clearSoftwareVisual();
+        if (softwareCaretSuspended()) clearSoftwareVisual();
       },
       // Completed unit without a candidate: NEUTRAL unless it wrote to the
       // candidate cell (contradiction → revoke + reset trust). Interleaved
@@ -945,7 +956,13 @@
           && sw.published?.source === 'post-parse'
           && sw.published?.causalPrintable === true;
         if (publishedChanged && (sw.active || warmupImeAnchor || wasWarmupIme)) syncIdleTextarea();
-        if (sw.active) scheduleContinuation();
+        const focused = renderer._coreBrowserService?.isFocused === true;
+        if ((sw.active && focused)
+          || (enabled && motion.animating && !softwareCaretSuspended()
+            && renderer._cursorBlinkStateManager?.value?.isCursorVisible !== false
+            && protocolCursorDrawable().drawable)) {
+          scheduleContinuation();
+        }
       },
       invalidate(reason) {
         if (disposed) return;
@@ -1246,9 +1263,10 @@
       if (renderer._cursorBlinkStateManager?.value?.isCursorVisible === false) {
         return { drawable: false };
       }
-      if (sw.enqueued > sw.watermark) {
-        // The uncommitted chunk's base display is native-owned. Clear the
-        // stale software overlay without suppressing the protocol cursor:
+      if (softwareCaretSuspended()) {
+        // The uncommitted chunk's base display is native-owned while a
+        // software-caret descriptor or candidate is pending. Clear the stale
+        // software overlay without suppressing the protocol cursor:
         // currentlyOwnsCursor() sees the suspension and returns false here,
         // so this branch is only a visual cleanup, not a takeover.
         clearSoftwareVisual();

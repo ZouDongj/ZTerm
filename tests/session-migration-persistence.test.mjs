@@ -221,6 +221,7 @@ test('an unrenamed pane does not inherit its source container name lock', () => 
 
 async function capturedSplit(ctx, { firstAlternate = false } = {}) {
     vm.runInContext(source('restore-content.js'), ctx);
+    ctx._settingsConfig.restoreLocalContent = true;
     ctx.applyHighlight = data => data;
     const tab = wiredTab(ctx, 'source', 'local_1');
     ctx.__emit('pty-output', { tabId: 'local_1', data: 'SYNTHETIC SESSION A HISTORY\r\n' });
@@ -349,6 +350,7 @@ test('a terminal moved into another split retains its alternate-screen gate on e
 async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate = false, handshakeFailure = false }) {
     const ctx = loadVm();
     vm.runInContext(source('restore-content.js'), ctx);
+    ctx._settingsConfig.restoreLocalContent = true;
     ctx.applyHighlight = data => data;
     ctx.TabManager.sshProfiles = [{ id: 'synthetic-profile', clearOnConnect }];
     const identity = { type: 'ssh', host: 'synthetic.example', user: 'synthetic', sshProfileId: 'synthetic-profile' };
