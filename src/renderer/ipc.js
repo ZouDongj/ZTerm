@@ -651,7 +651,7 @@ function _applySshConnecting(attemptId, tabId) {
     return true;
 }
 
-function _applySshConnected(attemptId, tabId) {
+function _applySshConnected(attemptId, tabId, opts) {
     if (!tabId) return false;
     const hit = _findSessionOwner(tabId, attemptId);
     if (!hit) return false;
@@ -665,6 +665,7 @@ function _applySshConnected(attemptId, tabId) {
         _resetCaretFilterById(tabId);
         const pendingVisit = tab.id !== TabManager.activeId;
         if (pane) {
+            if (!pane.tabId) pane.tabId = tabId;
             // The budget belongs to the pane that failed; a sibling's success
             // must not re-arm another pane's handshake retries.
             pane._sshRetried = 0;
@@ -682,6 +683,7 @@ function _applySshConnected(attemptId, tabId) {
             _aggregateSplitConnected(tab);
             TabManager._reaggregateBackgroundUnread?.(tab);
         } else {
+            if (!tab.tabId) tab.tabId = tabId;
             tab._sshRetried = 0; // the tab itself owns this (non-split) session
             tab.connected = true;
             tab._sessionFailed = false; // live again — see the split branch
@@ -692,6 +694,11 @@ function _applySshConnected(attemptId, tabId) {
             if (!tab.term) wireTerminal(tab, tabId);
             if (tab.term) tab.term.write('\r\n\x1b[32m[SSH Connected]\x1b[0m\r\n');
         }
+        // Prime SFTP reconnect restoration before updateTarget() or startup
+        // OSC 7 cwd events run for the new backend session id.
+        if (typeof SFTP !== 'undefined' && SFTP.onSessionConnected) {
+            SFTP.onSessionConnected(tab, pane, tabId, opts);
+        }
         const wasReconnect = !!tab._sshReconnectNotice;
         tab._sshReconnectNotice = false;
         TabManager.render();
@@ -701,6 +708,9 @@ function _applySshConnected(attemptId, tabId) {
         // but if the container had zero size during connecting (tab hidden, etc.), settle once more here; after connected the size is registered and usable
         _scheduleSettleResize(tab);
         _upgradeStoredSshAuth(tab, pane);
+        // Sync SFTP dock/button eligibility once on first settlement so a late
+        // duplicate RPC/event settlement stays a true no-op.
+        if (typeof SFTP !== 'undefined' && SFTP.updateTarget) SFTP.updateTarget();
         return true;
     }
     // Already applied by the other channel: a TRUE no-op. A duplicate success
@@ -829,10 +839,8 @@ function _sshDisplayName(tab, pane) {
     return (prof && prof.name) || (pane && pane.name) || tab.host || tab.name;
 }
 
-ipcRenderer.on('ssh-connected', (event, { tabId, rendererId, attemptId } = {}) => {
-    if (!_applySshConnected(attemptId, tabId)) _disposeUnclaimedSsh(tabId, attemptId);
-    // The dock's bar button becomes eligible the moment its session connects
-    if (typeof SFTP !== 'undefined' && SFTP.updateTarget) SFTP.updateTarget();
+ipcRenderer.on('ssh-connected', (event, { tabId, rendererId, attemptId, startDirApplied } = {}) => {
+    if (!_applySshConnected(attemptId, tabId, { startDirApplied: !!startDirApplied })) _disposeUnclaimedSsh(tabId, attemptId);
 });
 
 // The own invocation result may arrive before, between or after the
@@ -841,10 +849,10 @@ ipcRenderer.on('ssh-connected', (event, { tabId, rendererId, attemptId } = {}) =
 // either order applies exactly once and a missed event still completes the
 // UI handoff (the success result carries the backend id).
 if (_sshAttempts) {
-    _sshAttempts.setRpcApplier((token, kind, backendId, errText) => {
+    _sshAttempts.setRpcApplier((token, kind, backendId, errText, meta) => {
         if (kind === 'ok') {
             _applySshConnecting(token, backendId);
-            if (!_applySshConnected(token, backendId)) _disposeUnclaimedSsh(backendId, token);
+            if (!_applySshConnected(token, backendId, meta)) _disposeUnclaimedSsh(backendId, token);
         } else if (kind === 'failed') {
             // No-event failure paths (early validation, transport rejection):
             // apply to the still-current owner at most once; the attempt
@@ -1094,6 +1102,9 @@ ipcRenderer.on('ssh-login-script-timeout', (event, { tabId, rendererId, expects 
 // prepared; the connection continues as a plain shell. Surface the reason so
 // the degradation stays visible (stderr is invisible in release builds).
 ipcRenderer.on('sftp-cwd-follow-unavailable', (event, { tabId, rendererId, reason } = {}) => {
+    if (tabId && typeof SFTP !== 'undefined' && SFTP.markCwdFollowUnavailable) {
+        SFTP.markCwdFollowUnavailable(tabId);
+    }
     showToast('SFTP 目录跟随不可用（终端不受影响）' + (reason ? `: ${reason}` : ''), true);
 });
 
