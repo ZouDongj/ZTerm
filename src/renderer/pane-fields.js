@@ -18,6 +18,10 @@
 //
 //   _sshRetried/_sshRetryToken - handshake retry budget/token (a pending
 //                                 retry must survive the collapse)
+//   _sftpLastCwd               - last committed SFTP directory for reconnect
+//                                 restoration (SSH only; cleared for local)
+//   _termLastCwd               - latest terminal shell cwd reported via OSC 7/1337
+//                                 for SSH reconnect startDir (SSH only; cleared for local)
 //
 // NOT handled here (each caller owns them): term/fitAddon, tabId,
 // _ptyRequestId, _smoothCursor, name, _toolName, onData disposal/rebind, DOM
@@ -53,6 +57,10 @@ function adoptPaneFieldsIntoTab(tab, pane) {
         tab.sshProfileId = pane._sshProfileId;
         tab.command = '';
         tab.args = [];
+        if (pane._sftpLastCwd) tab._sftpLastCwd = pane._sftpLastCwd;
+        else delete tab._sftpLastCwd;
+        if (pane._termLastCwd) tab._termLastCwd = pane._termLastCwd;
+        else delete tab._termLastCwd;
     } else {
         tab.host = undefined;
         tab.port = undefined;
@@ -60,6 +68,8 @@ function adoptPaneFieldsIntoTab(tab, pane) {
         tab.sshProfileId = undefined;
         tab.command = pane._command || '';
         tab.args = pane._args || [];
+        delete tab._sftpLastCwd;
+        delete tab._termLastCwd;
     }
     tab._credId = pane.type === 'ssh' ? (pane._sshCredId || tab._credId) : undefined;
     // Status dot and reconnect entry must describe the ADOPTED session, not

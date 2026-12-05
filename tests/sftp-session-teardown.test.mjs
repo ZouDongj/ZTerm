@@ -1,11 +1,14 @@
 // The SFTP panel is bound to one backend session (SFTP._tabId is the pty/ssh
 // backend id). Teardown contract (per-tab open-state model):
-// - tab close / reconnect discard (TabManager.closeTab / reconnectTab /
-//   _reconnectPane): the dying session's memory and the owning tab's open
-//   state go (SFTP.forgetTabState), and a bound panel is torn down through
-//   SFTP.closeForTab(dyingTabId) — named, never the active-tab close(), so a
-//   suspended binding on a BACKGROUND tab cannot wipe the active tab's open
-//   state.
+// - tab close / dead-shell reset (TabManager.closeTab): the dying session's
+//   memory and the owning tab's open state go (SFTP.forgetTabState), and a
+//   bound panel is torn down through SFTP.closeForTab(dyingTabId) — named,
+//   never the active-tab close(), so a suspended binding on a BACKGROUND tab
+//   cannot wipe the active tab's open state.
+// - reconnect (TabManager.reconnectTab / _reconnectPane): detaches any dock
+//   binding to the dying backend session via SFTP.prepareReconnect(tabId,
+//   sessionId) while preserving the tab's open state and the wrapper's
+//   remembered directory so the reconnected session restores cleanly.
 // - pane close (TabManager._closePane) while its tab survives: only the dying
 //   session's memory goes (SFTP.forgetSession); the panel is NOT closed — the
 //   tab keeps its open state and SFTP.updateTarget() rebinds to the remaining
@@ -24,12 +27,17 @@ function stubSftp(ctx, boundTabId, openTabs = []) {
         closeCount: 0,      // user-facing close() (active-tab semantics)
         closedForTabs: [],  // teardown closeForTab() targets
         forgotSessions: [],
+        reconnectPrepares: [],
         diedFor: [],
         forgotTabs: [],
         updateCount: 0,
         close() { this.closeCount++; this._tabId = null; },
         closeForTab(tabId) { this.closedForTabs.push(tabId); this._openTabs.delete(tabId); this._tabId = null; },
         forgetSession(id) { this.forgotSessions.push(id); },
+        prepareReconnect(tabId, sessionId) {
+            this.reconnectPrepares.push({ tabId, sessionId });
+            if (sessionId && this._tabId === sessionId) this._tabId = null;
+        },
         sessionDied(id) { this.diedFor.push(id); },
         forgetTabState(tabId, ids) { this.forgotTabs.push({ tabId, ids: [...(ids || [])] }); },
         updateTarget() { this.updateCount++; },
@@ -68,30 +76,50 @@ test('_closePane clears the memory of a dying pane the panel is NOT bound to', (
     assert.deepEqual(sftp.forgotSessions, ['ssh_B'], 'still only the dying session\'s memory goes');
 });
 
-test('_reconnectPane tears the bound panel down for the DYING tab and forgets its state', () => {
+test('_reconnectPane detaches the dying pane binding while keeping the tab open state for restore', () => {
     const ctx = loadVm();
     const { tab, p2 } = wiredSplitTab(ctx, 't_sp', 'ssh_A', null, 'ssh_B', null, { type: 'ssh', connected: true, host: 'h', user: 'u' });
     const sftp = stubSftp(ctx, 'ssh_B', ['t_sp']);
 
     ctx.TabManager._reconnectPane(tab.id, p2.id);
 
-    assert.equal(sftp.closeCount, 0, 'teardown never routes through the user-facing close');
-    assert.deepEqual(sftp.closedForTabs, [tab.id], 'the teardown close names the dying tab');
-    assert.deepEqual(sftp.forgotTabs, [{ tabId: tab.id, ids: ['ssh_B'] }],
-        'the tab\'s open state and the old session\'s memory go (no auto-reopen)');
+    assert.equal(sftp.closeCount, 0, 'reconnect never routes through the user-facing close');
+    assert.deepEqual(sftp.closedForTabs, [], 'reconnect does not wipe the tab open state via closeForTab');
+    assert.deepEqual(sftp.forgotTabs, [], 'reconnect does not discard tab open state or directory memory');
+    assert.deepEqual(sftp.reconnectPrepares, [{ tabId: tab.id, sessionId: 'ssh_B' }],
+        'reconnect detaches the dying pane session via prepareReconnect');
+    assert.equal(sftp._tabId, null, 'the dying pane binding is detached');
+    assert.ok(sftp._openTabs.has('t_sp'), 'the tab open state survives reconnect');
+    assert.ok(sftp.updateCount >= 1, 'toggle/dock target is synced after marking the pane offline');
 });
 
-test('reconnectTab tears the bound panel down for the DYING tab and forgets its state', () => {
+test('_reconnectPane leaves a sibling pane dock binding untouched', () => {
+    const ctx = loadVm();
+    const { tab, p2 } = wiredSplitTab(ctx, 't_sp', 'ssh_A', null, 'ssh_B', null, { type: 'ssh', connected: true, host: 'h', user: 'u' });
+    const sftp = stubSftp(ctx, 'ssh_A', ['t_sp']);
+
+    ctx.TabManager._reconnectPane(tab.id, p2.id);
+
+    assert.equal(sftp._tabId, 'ssh_A', 'panel bound to the surviving sibling stays bound');
+    assert.deepEqual(sftp.reconnectPrepares, [{ tabId: tab.id, sessionId: 'ssh_B' }]);
+    assert.ok(sftp._openTabs.has('t_sp'), 'the tab open state survives');
+});
+
+test('reconnectTab detaches the dying session binding while keeping the tab open state for restore', () => {
     const ctx = loadVm();
     const tab = wiredTab(ctx, 't_ssh', 'ssh_A', null, { type: 'ssh', connected: true, host: 'h', user: 'u' });
     const sftp = stubSftp(ctx, 'ssh_A', ['t_ssh']);
 
     ctx.TabManager.reconnectTab(tab.id);
 
-    assert.equal(sftp.closeCount, 0, 'teardown never routes through the user-facing close');
-    assert.deepEqual(sftp.closedForTabs, [tab.id], 'the teardown close names the dying tab');
-    assert.deepEqual(sftp.forgotTabs, [{ tabId: tab.id, ids: ['ssh_A'] }],
-        'the tab\'s open state and the old session\'s memory go');
+    assert.equal(sftp.closeCount, 0, 'reconnect never routes through the user-facing close');
+    assert.deepEqual(sftp.closedForTabs, [], 'reconnect does not wipe the tab open state via closeForTab');
+    assert.deepEqual(sftp.forgotTabs, [], 'reconnect does not discard tab open state or directory memory');
+    assert.deepEqual(sftp.reconnectPrepares, [{ tabId: tab.id, sessionId: 'ssh_A' }],
+        'reconnect detaches the dying session via prepareReconnect');
+    assert.equal(sftp._tabId, null, 'the dying session binding is detached');
+    assert.ok(sftp._openTabs.has('t_ssh'), 'the tab open state survives reconnect');
+    assert.ok(sftp.updateCount >= 1, 'toggle/dock target is synced after marking the tab offline');
 });
 
 test('closeTab still tears the panel down for any session of a split tab (shared helper) and forgets the tab', () => {

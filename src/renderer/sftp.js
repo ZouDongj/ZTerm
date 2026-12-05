@@ -58,18 +58,201 @@ const SFTP = {
     _pinnedPath: {},   // backend session id -> path, per-session pinned path
     _openTabs: new Set(), // FRONTEND tab ids (TabManager tab id, not the backend session id — a tab can hold several sessions via split, and reconnect changes the backend id) where the user opened the dock. Per-tab open state: switching to a tab that never opened SFTP shows no dock.
     _lastPath: {},     // backend session id -> last directory the panel successfully listed for it; rebind restore priority: pin > last path > fresh sftp-open. Explicit close keeps it (reopen resumes); tab close / session teardown clears it.
+    _reconnectRestore: {}, // backend session id -> pre-disconnect directory pending reconnect restore (one-shot fallback to sftp-open if the directory fails to list after reconnect)
+    _suppressInitialCwd: new Set(), // backend session ids restoring a pre-disconnect directory that consume the newly spawned login shell's first startup OSC 7 ($HOME) report once
+    _cwdFollowUnavailable: new Set(), // backend session ids whose RC cwd-follow wrapper failed to prepare (no startup OSC 7 will arrive)
+    _startDirApplied: new Set(), // backend session ids where the remote shell wrapper applied startDir directly (panel follows OSC 7 instead of panel-only restore unless pinned)
+
+    _isValidRemotePath(path) {
+        return typeof path === 'string' && path.length > 0 && path[0] === '/';
+    },
+
+    // Locate the frontend tab/pane wrapper that currently owns a backend session id.
+    _findSessionOwner(sessionId) {
+        if (!sessionId || typeof TabManager === 'undefined' || !Array.isArray(TabManager.tabs)) return null;
+        for (const tab of TabManager.tabs) {
+            if (tab.splitRoot) {
+                const pane = getAllPanes(tab).find(p => p.tabId === sessionId);
+                if (pane) return { tab, pane, owner: pane };
+            } else if (tab.tabId === sessionId) {
+                return { tab, pane: null, owner: tab };
+            }
+        }
+        return null;
+    },
+
+    // Stable endpoint fingerprint for an SSH wrapper so a directory remembered
+    // on one host/user/port/profile never leaks if the wrapper switches target.
+    // ADR-0004: when a pane is present, read strictly from the pane's own
+    // _ssh* fields and never fall back to the container tab's fields.
+    _sessionEndpoint(tab, pane) {
+        if (!tab && !pane) return '';
+        if (pane) {
+            const host = pane._sshHost || '';
+            const port = pane._sshPort || 22;
+            const user = pane._sshUser || '';
+            const profileId = pane._sshProfileId || '';
+            return `${profileId}|${user}@${host}:${port}`;
+        }
+        const host = tab.host || '';
+        const port = tab.port || 22;
+        const user = tab.user || '';
+        const profileId = tab.sshProfileId || '';
+        return `${profileId}|${user}@${host}:${port}`;
+    },
+
+    // Record the terminal shell's latest reported directory onto the owning
+    // tab or split pane independently of SFTP pin state or panel open state.
+    _recordTerminalCwd(sessionId, path, ownerInfo) {
+        if (!sessionId || !this._isValidRemotePath(path)) return;
+        const info = ownerInfo || this._findSessionOwner(sessionId);
+        if (!info || !info.owner || info.owner.type === 'local' || info.tab.type === 'settings') return;
+        info.owner._termLastCwd = {
+            path,
+            endpoint: this._sessionEndpoint(info.tab, info.pane),
+            sessionId,
+        };
+    },
+
+    // Record a committed remote directory for a live backend session and mirror
+    // it onto the owning frontend wrapper so it survives disconnect -> reconnect
+    // across backend session id replacement.
+    _recordSessionPath(sessionId, path, ownerInfo) {
+        if (!sessionId || !this._isValidRemotePath(path)) return;
+        this._lastPath[sessionId] = path;
+        const info = ownerInfo || this._findSessionOwner(sessionId);
+        if (!info || !info.owner || info.owner.type === 'local' || info.tab.type === 'settings') return;
+        info.owner._sftpLastCwd = {
+            path,
+            endpoint: this._sessionEndpoint(info.tab, info.pane),
+            sessionId,
+            pinned: this._isPinned(sessionId),
+        };
+    },
+
+    _clearOwnerReconnectPath(owner, expectedPath) {
+        if (!owner || !owner._sftpLastCwd) return;
+        if (expectedPath === undefined || owner._sftpLastCwd.path === expectedPath) {
+            delete owner._sftpLastCwd;
+        }
+    },
+
+    // Snapshot a session's committed directory (pin or last listed path) onto
+    // its frontend wrapper before disconnect/reconnect clears the dying backend
+    // id's map entries. Never reads the uninitialized '/' placeholder.
+    _snapshotForReconnect(sessionId) {
+        if (!sessionId) return;
+        const info = this._findSessionOwner(sessionId);
+        if (!info || !info.owner || info.owner.type === 'local' || info.tab.type === 'settings') return;
+        const pinned = this._isPinned(sessionId);
+        const path = (pinned && this._isValidRemotePath(this._pinnedPath[sessionId]))
+            ? this._pinnedPath[sessionId]
+            : (this._isValidRemotePath(this._lastPath[sessionId]) ? this._lastPath[sessionId] : null);
+        if (path) {
+            info.owner._sftpLastCwd = {
+                path,
+                endpoint: this._sessionEndpoint(info.tab, info.pane),
+                sessionId,
+                pinned,
+            };
+        }
+    },
+
+    // Record that the cwd-follow RC wrapper could not be prepared for this
+    // session (emitted before ssh-connected): no startup OSC 7 report will
+    // arrive, so initial-cwd suppression must not be armed for it.
+    markCwdFollowUnavailable(sessionId) {
+        if (!sessionId) return;
+        this._cwdFollowUnavailable.add(sessionId);
+        this._suppressInitialCwd.delete(sessionId);
+    },
+
+    // Disarm initial-startup OSC 7 suppression once the user submits an
+    // interactive command (\r or \n) to that session so shells without startup
+    // OSC 7 never lose their first genuine `cd` report.
+    noteTerminalInput(sessionId, data) {
+        if (!sessionId || typeof data !== 'string') return;
+        if (data.indexOf('\r') !== -1 || data.indexOf('\n') !== -1) {
+            this._suppressInitialCwd.delete(sessionId);
+        }
+    },
+
+    // Prime a newly connected SSH backend session with its wrapper's preserved
+    // pre-disconnect directory when the wrapper reconnected to the same SSH
+    // endpoint, and arm one-shot suppression for the fresh login shell's
+    // startup OSC 7 ($HOME) report when applicable. When the backend wrapper
+    // already applied startDir (`opts.startDirApplied === true`) and the panel
+    // was not pinned, skip panel-only restore and initial-cwd suppression so
+    // the panel follows the terminal shell's landed directory via OSC 7.
+    onSessionConnected(tab, pane, sessionId, opts) {
+        if (!tab || !sessionId) return;
+        const owner = pane || tab;
+        const startDirApplied = !!(opts && opts.startDirApplied);
+        if (owner.type === 'local' || tab.type === 'settings') {
+            delete owner._sftpLastCwd;
+            delete owner._termLastCwd;
+            return;
+        }
+        const endpoint = this._sessionEndpoint(tab, pane);
+        if (owner._termLastCwd && owner._termLastCwd.endpoint !== endpoint) {
+            delete owner._termLastCwd;
+        }
+        if (startDirApplied) {
+            this._startDirApplied.add(sessionId);
+        }
+        const saved = owner._sftpLastCwd;
+        if (!saved || !this._isValidRemotePath(saved.path)) return;
+        if (saved.endpoint !== endpoint) {
+            delete owner._sftpLastCwd;
+            return;
+        }
+        if (saved.sessionId === sessionId) return;
+        if (startDirApplied && !saved.pinned) {
+            this._suppressInitialCwd.delete(sessionId);
+            delete this._reconnectRestore[sessionId];
+            return;
+        }
+        this._lastPath[sessionId] = saved.path;
+        this._reconnectRestore[sessionId] = saved.path;
+        if (!saved.pinned && !this._cwdFollowUnavailable.has(sessionId)) {
+            this._suppressInitialCwd.add(sessionId);
+        }
+        if (saved.pinned) {
+            this._pinned[sessionId] = true;
+            this._pinnedPath[sessionId] = saved.path;
+        }
+    },
 
     togglePin() {
         const tabId = this._tabId;
-        if (!tabId) return;
-        this._pinned[tabId] = !this._pinned[tabId];
-        if (this._pinned[tabId]) {
-            this._pinnedPath[tabId] = this._path;
+        if (!tabId || this._sessionDead) return;
+        const enabling = !this._pinned[tabId];
+        if (enabling) {
+            // Never pin the uninitialized '/' placeholder before a real
+            // listing or committed session directory exists.
+            const committedPath = this._listed ? this._path : this._lastPath[tabId];
+            if (!this._isValidRemotePath(committedPath)) return;
+            this._pinned[tabId] = true;
+            this._pinnedPath[tabId] = committedPath;
         } else {
+            this._pinned[tabId] = false;
             delete this._pinnedPath[tabId];
+            this._suppressInitialCwd.delete(tabId);
         }
         const btn = document.getElementById('sftp-pin-btn');
         if (btn) btn.classList.toggle('pinned', !!this._pinned[tabId]);
+        const info = this._findSessionOwner(tabId);
+        if (info && info.owner.type !== 'local' && info.tab.type !== 'settings') {
+            const committedPath = this._listed ? this._path : this._lastPath[tabId];
+            if (this._isValidRemotePath(committedPath)) {
+                info.owner._sftpLastCwd = {
+                    path: committedPath,
+                    endpoint: this._sessionEndpoint(info.tab, info.pane),
+                    sessionId: tabId,
+                    pinned: !!this._pinned[tabId],
+                };
+            }
+        }
     },
 
     _isPinned(tabId) {
@@ -101,18 +284,17 @@ const SFTP = {
         // structurally null (the session lives on its panes), so the pane
         // holding this backend id names the connection (same lookup order as
         // _findSessionOwner in ipc.js).
-        let sessionName = null;
-        for (const t of TabManager.tabs) {
-            if (t.splitRoot) {
-                const pane = getAllPanes(t).find(p => p.tabId === tabId);
-                if (pane) { sessionName = pane.name || t.name || ''; break; }
-            } else if (t.tabId === tabId) {
-                sessionName = t.name || '';
-                break;
-            }
-        }
+        const ownerInfo = this._findSessionOwner(tabId);
+        const sessionName = ownerInfo
+            ? (ownerInfo.pane ? (ownerInfo.pane.name || ownerInfo.tab.name || '') : (ownerInfo.tab.name || ''))
+            : null;
         const connEl = document.getElementById('sftp-conn');
         if (connEl && sessionName !== null) connEl.textContent = sessionName;
+        // Hydrate reconnect restoration if a new backend id landed on this
+        // wrapper without routing through ipc.js's ssh-connected hook.
+        if (ownerInfo && !this._lastPath[tabId] && !this._reconnectRestore[tabId] && !this._startDirApplied.has(tabId)) {
+            this.onSessionConnected(ownerInfo.tab, ownerInfo.pane, tabId);
+        }
         // always show the loading state first, then fetch the file list; reset ALL
         // session-bound listing state before the first await so a later failure can
         // never render the previous session's rows into this panel
@@ -120,6 +302,7 @@ const SFTP = {
         this._files = [];
         this._listed = false;
         this._sessionDead = false;
+        this._editingPath = false;
         this._mkdir = held;
         // A fresh binding starts a new request generation: in-flight requests of
         // the previous binding (even of this same backend after close/reopen) no
@@ -141,23 +324,35 @@ const SFTP = {
         // restore this tab's pin state onto the button
         const pinBtn = document.getElementById('sftp-pin-btn');
         if (pinBtn) pinBtn.classList.toggle('pinned', this._isPinned(tabId));
+        const reconnectTarget = this._reconnectRestore[tabId];
         // if this tab is pinned, navigate straight to the pinned directory
         if (this._isPinned(tabId) && this._pinnedPath[tabId]) {
-            await this.navigate(this._pinnedPath[tabId], background ? { refresh: true } : undefined);
+            const navOpts = reconnectTarget
+                ? { restore: true, reconnectRestore: true, refresh: background }
+                : (background ? { refresh: true } : undefined);
+            await this.navigate(this._pinnedPath[tabId], navOpts);
             return;
         }
         // Resume the session's remembered directory. Memory is written only
-        // on listing success, so it is always a directory the panel really
-        // showed, and a suspend landing mid-restore cannot corrupt it (an
-        // unsettled restore wrote nothing; the next bind re-reads the same
-        // record). A restore whose listing FAILS drops the record
-        // (navigate's restore flag → _navFailed), so the next open falls
-        // back to a fresh sftp-open instead of failing on a dead directory
-        // forever.
+        // on listing success (or a live shell cwd report), so it is always a
+        // real directory and a suspend landing mid-restore cannot corrupt it.
+        // A same-session restore failure drops the record so the next open goes
+        // fresh; a reconnect restore failure falls back immediately to sftp-open.
         if (this._lastPath[tabId]) {
-            await this.navigate(this._lastPath[tabId], { restore: true, refresh: background });
+            await this.navigate(this._lastPath[tabId], {
+                restore: true,
+                reconnectRestore: !!reconnectTarget,
+                refresh: background,
+            });
             return;
         }
+        await this._openDefault(tabId, { refresh: background });
+    },
+
+    // Open the session's default remote directory (tracked cwd or remote home)
+    // via sftp-open. Shared by fresh binds and reconnect-restore fallbacks.
+    async _openDefault(tabId, opts) {
+        const background = !!(opts && opts.refresh);
         // Request sequence + ownership check: the user may switch tabs or close
         // the panel meanwhile; a stale response must not overwrite the current panel state
         const myTab = tabId;
@@ -187,7 +382,8 @@ const SFTP = {
                 return;
             }
             this._path = homePath || '/';
-            this._lastPath[myTab] = this._path;
+            delete this._reconnectRestore[myTab];
+            this._recordSessionPath(myTab, this._path);
             this._files = (files || []).sort((a, b) => {
                 if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
                 return a.name.localeCompare(b.name);
@@ -199,6 +395,24 @@ const SFTP = {
             // state; a superseded or retired request's finally touches nothing.
             if (this._viewReq === req) this._viewReq = null;
         }
+    },
+
+    // One-shot fallback when a reconnect-restored directory no longer exists or
+    // fails to list: clear the stale reconnect target before calling sftp-open
+    // so recovery lands cleanly on the default directory with no error loop.
+    async _fallbackReconnectRestore(tabId, failedPath, opts) {
+        delete this._lastPath[tabId];
+        delete this._reconnectRestore[tabId];
+        this._suppressInitialCwd.delete(tabId);
+        if (this._pinned[tabId]) {
+            delete this._pinned[tabId];
+            delete this._pinnedPath[tabId];
+            const pinBtn = document.getElementById('sftp-pin-btn');
+            if (pinBtn && this._tabId === tabId) pinBtn.classList.remove('pinned');
+        }
+        const info = this._findSessionOwner(tabId);
+        if (info) this._clearOwnerReconnectPath(info.owner, failedPath);
+        await this._openDefault(tabId, opts);
     },
 
     // User close for the ACTIVE frontend tab: that tab alone leaves the open
@@ -213,7 +427,7 @@ const SFTP = {
     },
 
     // Teardown close for one NAMED (possibly BACKGROUND) frontend tab whose
-    // sessions are going away (tab close, reconnect discard). The caller
+    // sessions are going away (tab close, dead-shell reset). The caller
     // (_closeSftpForSessions) only invokes this when the dock's binding
     // points at one of that tab's sessions, so the visual teardown below is
     // always owed; the open-set removal names the DYING tab — close()'s
@@ -331,10 +545,11 @@ const SFTP = {
     // with an eligible target (the restore re-reads pin/_lastPath, which are
     // recorded at listing success and so never need a suspend-time snapshot).
     // Deliberate contract: a teardown of the bound session never routes
-    // through here — tab close/reconnect clear the tab's open state
-    // (forgetTabState), a pane close keeps it and lets the next updateTarget
-    // rebind (forgetSession) — a hidden view can never resurrect over a
-    // destroyed session.
+    // through here — tab close clears the tab's open state (forgetTabState),
+    // reconnect detaches the dying backend while preserving open state and
+    // directory memory (prepareReconnect), and pane close keeps open state
+    // and lets updateTarget rebind (forgetSession) — a hidden view can never
+    // resurrect over a destroyed session.
     _suspend(opts) {
         this._setDockVisible(false, opts && opts.immediate ? { immediate: true } : undefined);
         this._viewEpoch++;
@@ -560,15 +775,35 @@ const SFTP = {
         }
     },
 
-    // Frontend-tab teardown (tab close, reconnect discard): the tab's open
-    // state and the directory memory of the listed backend sessions go. The
-    // dock itself is NOT touched here — the caller closes it through
-    // _closeSftpForSessions when the dying tab is the bound one, so other
-    // tabs' docks always survive.
+    // Frontend-tab teardown (tab close, dead-shell reset): the tab's open
+    // state and the directory memory of the listed backend sessions (plus any
+    // reconnect memory held on the tab/panes) go. The dock itself is NOT
+    // touched here — the caller closes it through _closeSftpForSessions when
+    // the dying tab is the bound one, so other tabs' docks always survive.
     forgetTabState(tabId, sessionIds) {
         this._openTabs.delete(tabId);
         for (const s of sessionIds || []) {
-            if (s) delete this._lastPath[s];
+            if (!s) continue;
+            delete this._lastPath[s];
+            delete this._reconnectRestore[s];
+            delete this._pinned[s];
+            delete this._pinnedPath[s];
+            this._suppressInitialCwd.delete(s);
+            this._cwdFollowUnavailable.delete(s);
+            this._startDirApplied.delete(s);
+        }
+        if (typeof TabManager !== 'undefined' && Array.isArray(TabManager.tabs)) {
+            const tab = TabManager.tabs.find(t => t.id === tabId);
+            if (tab) {
+                delete tab._sftpLastCwd;
+                delete tab._termLastCwd;
+                if (tab.splitRoot) {
+                    for (const p of getAllPanes(tab)) {
+                        delete p._sftpLastCwd;
+                        delete p._termLastCwd;
+                    }
+                }
+            }
         }
     },
 
@@ -584,6 +819,12 @@ const SFTP = {
     forgetSession(sessionId) {
         if (!sessionId) return;
         delete this._lastPath[sessionId];
+        delete this._reconnectRestore[sessionId];
+        delete this._pinned[sessionId];
+        delete this._pinnedPath[sessionId];
+        this._suppressInitialCwd.delete(sessionId);
+        this._cwdFollowUnavailable.delete(sessionId);
+        this._startDirApplied.delete(sessionId);
         if (this._tabId === sessionId) {
             this._viewEpoch++;
             this._reqSeq++;
@@ -593,15 +834,37 @@ const SFTP = {
         }
     },
 
+    // Reconnect detachment for one SSH session whose wrapper is staying alive
+    // (reconnectTab / _reconnectPane): preserve the tab's open state and the
+    // session's last committed directory on its wrapper so the reconnected
+    // session restores it, while detaching any dock binding to the dying
+    // backend session so it can never point at a replaced generation.
+    prepareReconnect(tabId, sessionId) {
+        if (!sessionId) return;
+        const bound = this._tabId === sessionId;
+        const wasOpen = this.isOpen;
+        this._snapshotForReconnect(sessionId);
+        this.forgetSession(sessionId);
+        if (bound) {
+            if (wasOpen) {
+                this._teardownDockView();
+            } else {
+                this._tabId = null;
+                this._syncToggleBtn();
+            }
+        }
+    },
+
     // The SSH session itself died (not a pane close): the dock keeps its
-    // open state for the tab, but a panel bound to this session must stop
-    // presenting a live listing. The ssh-disconnect-reason event is optional
-    // (a user-initiated close carries none), so the ssh-disconnected handler
-    // calls this unconditionally; the memory reset is shared with the pane-
-    // close path via forgetSession.
+    // open state for the tab and preserves the wrapper's last committed
+    // directory for reconnect restoration, while a panel bound to this session
+    // stops presenting a live listing. The ssh-disconnect-reason event is
+    // optional (a user-initiated close carries none), so ssh-disconnected calls
+    // this unconditionally.
     sessionDied(sessionId) {
         if (!sessionId) return;
         const bound = this._tabId === sessionId;
+        this._snapshotForReconnect(sessionId);
         this.forgetSession(sessionId);
         if (bound) {
             this._markSessionDead();
@@ -638,6 +901,11 @@ const SFTP = {
         // (closed, or suspended with the binding retired) owns nothing
         const myTab = this._tabId;
         const seq = ++SFTP._reqSeq;
+        // A manual user navigation in SFTP disarms startup OSC 7 suppression
+        // so subsequent terminal `cd` events are never swallowed on shells
+        // that omit an initial login prompt OSC 7 report.
+        const isManualUserNav = !(opts && (opts.follow || opts.refresh || opts.restore || opts.reconnectRestore));
+        if (isManualUserNav) this._suppressInitialCwd.delete(myTab);
         // user: a direct user navigation re-renders the breadcrumb on
         // completion and so cannot preserve an in-progress path edit;
         // background follows/refreshes render with nonUser and can.
@@ -651,11 +919,13 @@ const SFTP = {
             try {
                 result = await ipcRenderer.invoke('sftp-readdir', { tabId: myTab, path });
             } catch (e) {
-                // Rust returns Err (invoke rejects) on session disconnect. Failures obey the
-                // same ownership check as successes: a superseded request's rejection must be silent.
+                // Rust returns Err (invoke rejects) exclusively on SftpOpOutcome::NoChannel
+                // (session closed, SFTP subsystem disabled, channel timeout). Never erase
+                // reconnect memory or hammer a redundant sftp-open on channel failures;
+                // obey the same ownership check as successes so superseded rejections stay silent.
                 if (seq === SFTP._reqSeq && this._tabId === myTab && SFTP.isOpen) {
                     if (opts && opts.follow && this._isPinned(myTab)) { this._dropFollow(); return; }
-                    this._navFailed((e && e.message || e || '会话不可用'), opts);
+                    this._navFailed((e && e.message || e || '会话不可用'), opts, true);
                 }
                 return;
             }
@@ -663,14 +933,22 @@ const SFTP = {
             if (opts && opts.follow && this._isPinned(myTab)) { this._dropFollow(); return; }
             const { files, error } = result;
             if (error) {
-                this._navFailed(error, opts);
+                // Structured { error } comes from SftpOpOutcome::Failed on a live channel
+                // (e.g. deleted directory or permission denied): fall back once to sftp-open
+                // when restoring a pre-disconnect directory after reconnect.
+                if (opts && opts.reconnectRestore && !this._sessionDead) {
+                    await this._fallbackReconnectRestore(myTab, path, opts);
+                    return;
+                }
+                this._navFailed(error, opts, false);
                 return;
             }
             this._path = path;
+            delete this._reconnectRestore[myTab];
             // Per-session directory memory: only a listing the panel actually
             // rendered counts, so suspended/superseded in-flight results never
             // corrupt it.
-            this._lastPath[myTab] = path;
+            this._recordSessionPath(myTab, path);
             // directories first, then alphabetical by name within each kind
             this._files = (files || []).sort((a, b) => {
                 if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
@@ -719,8 +997,17 @@ const SFTP = {
     // means the remembered directory is gone: its record is dropped so the
     // next open self-heals to a fresh sftp-open (old one-shot-suspend parity;
     // a pinned path is an explicit user decision and keeps failing loudly).
-    _navFailed(msg, opts) {
-        if (opts && opts.restore) delete this._lastPath[this._tabId];
+    _navFailed(msg, opts, channelFailure) {
+        if (opts && opts.restore && !(opts.reconnectRestore && channelFailure)) {
+            const failedTab = this._tabId;
+            const failedPath = this._lastPath[failedTab];
+            delete this._lastPath[failedTab];
+            delete this._reconnectRestore[failedTab];
+            if (!channelFailure) {
+                const info = this._findSessionOwner(failedTab);
+                if (info) this._clearOwnerReconnectPath(info.owner, failedPath);
+            }
+        }
         showToast('无法访问: ' + msg, true);
         if (!this._listed) {
             document.getElementById('sftp-body').innerHTML = '<div class="sftp-empty">加载失败</div>';
@@ -734,9 +1021,10 @@ const SFTP = {
     // "会话不可用"), in-flight requests of the dead binding are retired (the
     // same reset close() performs, so their late responses/rejections can
     // neither repaint nor toast over this state), and further navigations
-    // are refused until a fresh open() rebinds the panel. Reconnects close
-    // the panel (tab teardown contract in tabs.js), so recovery is the
-    // reopen's fresh load.
+    // are refused until a fresh open() rebinds the panel. Reconnects detach
+    // the dead binding via prepareReconnect while keeping the tab's open state
+    // and remembered directory, so recovery rebinds to the new backend session
+    // and restores the pre-disconnect directory.
     _markSessionDead() {
         this._files = [];
         this._listed = false;
@@ -1939,11 +2227,36 @@ ipcRenderer.on('sftp-progress', (event, { tabId, transferred, total, transferId 
 // SFTP cwd follow: auto-navigate when the SSH terminal cd's. Ownership rules:
 // only the OPEN panel's own live session follows (background other-session
 // events never steer it), pinned sessions stay fixed, and an in-progress
-// breadcrumb path edit must not be destroyed by a follow re-render.
+// breadcrumb path edit must not be destroyed by a follow re-render. On SSH
+// reconnect with a remembered directory, the newly spawned login shell emits a
+// one-shot startup OSC 7 for $HOME before the user runs any command; consume
+// that initial report once so it does not overwrite the restored directory.
 ipcRenderer.on('sftp-cwd-changed', (event, { tabId, cwd } = {}) => {
-    if (SFTP.isOpen && !SFTP._isPinned(tabId) && SFTP._tabId === tabId && !SFTP._editingPath) {
-        SFTP.navigate(cwd, { follow: true });
+    if (!tabId || !SFTP._isValidRemotePath(cwd)) return;
+    const isDead = SFTP._tabId === tabId && SFTP._sessionDead;
+    const info = SFTP._findSessionOwner(tabId);
+    const liveOwner = !isDead && info && info.owner.connected !== false
+        && info.owner.type !== 'local' && info.tab.type !== 'settings';
+    // Record the terminal shell's latest reported directory onto the owning
+    // wrapper BEFORE checking pin state or panel open state so SSH reconnect
+    // restores the terminal's own directory even when SFTP is pinned or closed.
+    if (liveOwner) {
+        SFTP._recordTerminalCwd(tabId, cwd, info);
     }
+    if (SFTP._suppressInitialCwd.has(tabId)) {
+        SFTP._suppressInitialCwd.delete(tabId);
+        return;
+    }
+    if (SFTP._isPinned(tabId)) return;
+    if (SFTP.isOpen && SFTP._tabId === tabId) {
+        if (!SFTP._editingPath && !SFTP._sessionDead) {
+            SFTP.navigate(cwd, { follow: true });
+        }
+        return;
+    }
+    if (!liveOwner) return;
+    delete SFTP._reconnectRestore[tabId];
+    SFTP._recordSessionPath(tabId, cwd, info);
 });
 
 // Mid-session channel death recovery: an established SFTP channel killed on
