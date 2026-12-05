@@ -421,12 +421,72 @@ const TabManager = {
     _lastStripPlan: null,
     _lastAdaptiveTabWidth: null,
     _stripObserver: null,
+    _stripScroller: null,
+    _scrollIntoViewRaf: 0,
+    _lastStripOrderKey: null,
     // Tab id currently widened by hover (sharing/overflow only); the active
     // tab is always the first expansion priority, this is the second.
     _hoverExpandId: null,
 
     _isAdaptiveTabWidth() {
         return !!(typeof _settingsConfig !== 'undefined' && _settingsConfig && _settingsConfig.adaptiveTabWidth === true);
+    },
+
+    _isStripReducedMotion() {
+        if (typeof _settingsConfig !== 'undefined' && _settingsConfig && _settingsConfig.animations === false) {
+            return true;
+        }
+        if (typeof isTabStripReducedMotion === 'function') {
+            return isTabStripReducedMotion();
+        }
+        if (typeof ZTermReducedMotion !== 'undefined' && ZTermReducedMotion && ZTermReducedMotion.query) {
+            try { return ZTermReducedMotion.query.matches === true; } catch (e) {}
+        }
+        if (typeof matchMedia === 'function') {
+            try { return matchMedia('(prefers-reduced-motion: reduce)')?.matches === true; } catch (e) {}
+        }
+        return false;
+    },
+
+    _ensureStripScroller(vp) {
+        if (!vp || typeof createTabStripScroller !== 'function') return null;
+        if (this._stripScroller && this._stripScroller.viewport === vp) return this._stripScroller;
+        if (this._stripScroller) {
+            try { this._stripScroller.dispose(); } catch (e) {}
+            this._stripScroller = null;
+        }
+        this._stripScroller = createTabStripScroller(vp, {
+            isReducedMotion: () => this._isStripReducedMotion(),
+            onUpdate: () => this._updateScrollArrows(),
+        });
+        return this._stripScroller;
+    },
+
+    _cancelPendingTabReveal() {
+        if (!this._scrollIntoViewRaf) return;
+        const id = this._scrollIntoViewRaf;
+        this._scrollIntoViewRaf = 0;
+        if (typeof cancelAnimationFrame === 'function') {
+            try { cancelAnimationFrame(id); } catch (e) {}
+        }
+    },
+
+    _cancelTabStripScroll() {
+        if (this._stripScroller) this._stripScroller.cancel();
+    },
+
+    _scrollTabStripBy(delta, opts) {
+        const vp = document.getElementById('tab-viewport');
+        if (!vp) return;
+        this._cancelPendingTabReveal();
+        const scroller = this._ensureStripScroller(vp);
+        if (scroller) {
+            scroller.scrollBy(delta, opts);
+            return;
+        }
+        const max = Math.max(0, (vp.scrollWidth || 0) - (vp.clientWidth || 0));
+        vp.scrollLeft = Math.max(0, Math.min(max, (vp.scrollLeft || 0) + delta));
+        this._updateScrollArrows();
     },
 
     // Measure each tab's natural content width with sharing/overflow state
@@ -491,16 +551,22 @@ const TabManager = {
         bar._stripWired = true;
         const vp = document.getElementById('tab-viewport');
         if (vp) {
-            // Wheel over the strip scrolls it horizontally; map the dominant
-            // axis so both vertical wheels and trackpad/tilt horizontal
-            // deltas work (WebView2 wheel deltas are always pixel-mode).
+            this._ensureStripScroller(vp);
+            // Wheel over the strip scrolls it horizontally with rAF smoothing;
+            // map the dominant axis so both vertical wheels and trackpad/tilt
+            // horizontal deltas work cleanly.
             vp.addEventListener('wheel', (e) => {
-                const d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+                const d = typeof normalizeTabStripWheelDelta === 'function'
+                    ? normalizeTabStripWheelDelta(e, vp)
+                    : (Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX);
                 if (!d) return;
-                vp.scrollLeft += d;
+                this._scrollTabStripBy(d);
                 if (e.cancelable) e.preventDefault();
             }, { passive: false });
-            vp.addEventListener('scroll', () => this._updateScrollArrows());
+            vp.addEventListener('scroll', () => {
+                if (this._stripScroller) this._stripScroller.handleScrollEvent();
+                this._updateScrollArrows();
+            });
             // Hover expansion (sharing/overflow only): the tab under the
             // pointer widens toward its content width after a short dwell;
             // once one tab is expanded, sweeping across neighbors retargets
@@ -564,7 +630,10 @@ const TabManager = {
             }
         });
         if (typeof ResizeObserver === 'function') {
-            this._stripObserver = new ResizeObserver(() => this._relayout(true));
+            this._stripObserver = new ResizeObserver(() => {
+                this._cancelTabStripScroll();
+                this._relayout(true);
+            });
             this._stripObserver.observe(bar);
         }
     },
@@ -595,10 +664,7 @@ const TabManager = {
     },
 
     _nudgeTabStrip(dir) {
-        const vp = document.getElementById('tab-viewport');
-        if (!vp) return;
-        vp.scrollLeft += dir * 50;
-        this._updateScrollArrows();
+        this._scrollTabStripBy(dir * 50, { immediateLead: true });
     },
 
     _updateScrollArrows() {
@@ -615,7 +681,7 @@ const TabManager = {
     // armed (pointer over the strip), re-apply the last plan instead: the DOM
     // may lose the closing tab, but the survivors keep their pixel rects
     // until the pointer leaves.
-    _relayout(force) {
+    _relayout(force, fromRender) {
         const bar = document.getElementById('tabbar');
         const vp = document.getElementById('tab-viewport');
         if (!bar || !vp) return;
@@ -680,7 +746,17 @@ const TabManager = {
             const w = plan.widths ? plan.widths.get(el.getAttribute('data-tab')) : null;
             el.style.width = w != null ? w + 'px' : (plan.tabWidth == null ? '' : plan.tabWidth + 'px');
         });
-        if (plan.state !== 'overflow' && vp.scrollLeft) vp.scrollLeft = 0;
+        if (!fromRender) {
+            if (plan.state !== 'overflow') {
+                this._cancelTabStripScroll();
+                if (vp.scrollLeft) vp.scrollLeft = 0;
+            } else if (modeChanged) {
+                this._cancelTabStripScroll();
+                if (this._stripScroller) this._stripScroller.reclamp();
+            } else if (this._stripScroller) {
+                this._stripScroller.reclamp();
+            }
+        }
         this._updateScrollArrows();
     },
 
@@ -769,17 +845,43 @@ const TabManager = {
     // when the strip fits). Manual math instead of scrollIntoView: the
     // latter would also scroll outer containers (block axis) on some pages.
     _scrollTabIntoView(tabId) {
-        const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => fn();
-        raf(() => {
+        this._cancelPendingTabReveal();
+        const run = () => {
+            this._scrollIntoViewRaf = 0;
             const vp = document.getElementById('tab-viewport');
             const el = vp && vp.querySelector(`.tab[data-tab="${tabId}"]`);
             if (!vp || !el) return;
             if (!Number.isFinite(el.offsetLeft) || !Number.isFinite(el.offsetWidth)) return;
+            const scroller = this._ensureStripScroller(vp);
+            const curLeft = vp.scrollLeft || 0;
+            const viewW = vp.clientWidth || 0;
             const left = el.offsetLeft, right = left + el.offsetWidth;
-            if (left < vp.scrollLeft) vp.scrollLeft = left;
-            else if (right > vp.scrollLeft + vp.clientWidth) vp.scrollLeft = right - vp.clientWidth;
-            this._updateScrollArrows();
-        });
+            let dest = null;
+            if (left < curLeft) dest = left;
+            else if (right > curLeft + viewW) dest = Math.min(left, right - viewW);
+            if (dest !== null) {
+                if (scroller) {
+                    scroller.scrollTo(dest);
+                } else {
+                    const max = Math.max(0, (vp.scrollWidth || 0) - viewW);
+                    vp.scrollLeft = Math.max(0, Math.min(max, dest));
+                    this._updateScrollArrows();
+                }
+            } else if (scroller && scroller.isAnimating()) {
+                // Keep the newly active tab stationary instead of letting an
+                // in-flight wheel scroll carry it back out of view.
+                scroller.cancel();
+            } else {
+                this._updateScrollArrows();
+            }
+        };
+        if (typeof requestAnimationFrame === 'function') {
+            let ranSync = false;
+            const id = requestAnimationFrame(() => { ranSync = true; run(); });
+            if (!ranSync) this._scrollIntoViewRaf = id;
+        } else {
+            run();
+        }
     },
 
     init() {
@@ -1286,6 +1388,7 @@ const TabManager = {
             document.getElementById('settings-pane')?.classList.remove('active');
         }
         this._closingTabs.add(id);
+        this._cancelTabStripScroll();
         if (typeof ZTermExecutionTrust !== 'undefined') ZTermExecutionTrust.cancelOwner(tab);
         // A hover expansion on the dying tab lapses here: leaving the id set
         // would make the next hovered tab skip its 150ms dwell (the "already
@@ -1753,6 +1856,9 @@ const TabManager = {
         });
 
         const sortedTabs = this.orderedTabs();
+        const nextOrderKey = sortedTabs.map(t => t.id).join('\0');
+        const structureChanged = this._lastStripOrderKey !== null && this._lastStripOrderKey !== nextOrderKey;
+        this._lastStripOrderKey = nextOrderKey;
         sortedTabs.forEach(t => {
             if (renameKeep && t.id === renamingId) {
                 // Live input kept (title area shows the input; its value only
@@ -1879,11 +1985,21 @@ const TabManager = {
         // from the per-tab content total. Removal and re-pinning (in _relayout
         // below) happen in the same task, so no frame paints mid-state.
         this._remeasureStripTabs(bar, vp, renameKeep);
-        this._relayout(modeChanged);
+        this._relayout(modeChanged, true);
         // Restore scroll offset AFTER _relayout restores tabbar-overflow and
         // final tab widths so the viewport width/scrollWidth match the live
         // state and do not prematurely clamp a right-edge scroll position.
-        vp.scrollLeft = (this._lastStripPlan && this._lastStripPlan.state === 'overflow') ? prevScroll : 0;
+        // Cancel any in-flight smooth scroll when the tab set/order, width
+        // mode, or overflow state changed; background status redraws preserve
+        // an active glide and re-clamp its target.
+        const inOverflow = !!(this._lastStripPlan && this._lastStripPlan.state === 'overflow');
+        const cancelScroll = structureChanged || modeChanged || !inOverflow;
+        if (this._stripScroller && this._stripScroller.viewport === vp) {
+            this._stripScroller.restoreScrollLeft(inOverflow ? prevScroll : 0, { cancel: cancelScroll });
+        } else {
+            if (cancelScroll) this._cancelTabStripScroll();
+            vp.scrollLeft = inOverflow ? prevScroll : 0;
+        }
         this._updateScrollArrows();
         this._reholdStripSlides(vp, prevRects);
         this._reholdStripButtonSlides(vp, prevRects);
@@ -3719,6 +3835,8 @@ const TabManager = {
         // interactive elements must never start a tab drag.
         if (e.target.closest('button, input, textarea, [contenteditable]')) return;
         e.preventDefault();
+        this._cancelPendingTabReveal();
+        this._cancelTabStripScroll();
         const el = e.currentTarget;
         const startX = e.clientX, startY = e.clientY;
         let dragging = false;
@@ -3727,6 +3845,8 @@ const TabManager = {
             if (!dragging) {
                 if (Math.abs(ev.clientX - startX) + Math.abs(ev.clientY - startY) < 5) return;
                 dragging = true;
+                this._cancelPendingTabReveal();
+                this._cancelTabStripScroll();
                 this._dragTab = { sourceTabId: tabId, targetTabId: null, side: null, targetPaneId: null, targetAnchor: null };
                 el.classList.add('dragging');
                 const main = document.getElementById('main-area');
@@ -3982,6 +4102,8 @@ const TabManager = {
     _onTabDragStart(e, tabId) {
         const tab = this.tabs.find(t => t.id === tabId);
         if (!tab || tab.type === 'settings') { e.preventDefault(); return; }
+        this._cancelPendingTabReveal();
+        this._cancelTabStripScroll();
         this._dragTab = { sourceTabId: tabId, targetTabId: null, side: null, targetPaneId: null };
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData('text/plain', tabId);
@@ -4030,6 +4152,8 @@ const TabManager = {
         let insertIdx = this.tabs.findIndex(t => t.id === targetTabId);
         if (!insertBefore) insertIdx += 1;
         this.tabs.splice(insertIdx, 0, moved);
+        this._cancelPendingTabReveal();
+        this._cancelTabStripScroll();
         document.querySelectorAll('.tab').forEach(t => t.classList.remove('drag-over-left', 'drag-over-right'));
         this.render();
     },
@@ -4040,6 +4164,8 @@ const TabManager = {
         if (!tab) return;
         const el = document.querySelector('.tab[data-tab="' + tabId + '"] .tab-name');
         if (!el) return;
+        this._cancelPendingTabReveal();
+        this._cancelTabStripScroll();
         // Mark BEFORE the DOM swap: renders triggered from here on keep this
         // tab's node (the input stays focused through background redraws).
         this._renamingTabId = tabId;
