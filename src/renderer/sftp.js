@@ -491,7 +491,7 @@ const SFTP = {
                 return Math.max(2, Math.floor(availW / cellW));
             };
             const resizeOne = (term, outerW, innerW, rootW) => {
-                if (!term || !(term.cols > 0) || !term.rows) return;
+                if (!term || term._ztermReplayPending || !(term.cols > 0) || !term.rows) return;
                 const cellW = resolveCellW(term);
                 if (!(cellW > 0)) return;
                 let cols;

@@ -1062,7 +1062,11 @@ function saveTerminal() {
     const saving = persistSettings();
 
     TabManager.tabs.forEach(t => {
-        if (!restoreLocalContent && t._contentBuffer) t._contentBuffer = '';
+        if (!restoreLocalContent) {
+            if (t._contentBuffer) t._contentBuffer = '';
+            t._contentCols = 0;
+            t._contentRows = 0;
+        }
         if (t.term) {
             t.term.options.cursorBlink = cursorBlink;
             t.term.options.cursorStyle = cursor;
