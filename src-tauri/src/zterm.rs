@@ -2900,6 +2900,54 @@ async fn detect_shell(sftp: &russh_sftp::client::SftpSession, username: &str) ->
     passwd_login_shell(&String::from_utf8_lossy(&content), username)
 }
 
+const MAX_SSH_START_DIR_BYTES: usize = 4096;
+
+/// Validate an optional remote starting directory for SSH reconnect restore.
+/// Accepts only absolute POSIX paths free of C0/DEL/C1 control characters and
+/// within the byte length bound; everything else returns None so the remote
+/// shell stays in its default home directory.
+fn sanitize_ssh_start_dir(raw: Option<&str>) -> Option<&str> {
+    let dir = raw?;
+    if dir.is_empty() || dir.len() > MAX_SSH_START_DIR_BYTES || !dir.starts_with('/') {
+        return None;
+    }
+    if dir.chars().any(char::is_control) {
+        return None;
+    }
+    Some(dir)
+}
+
+/// Escape an arbitrary string as one literal POSIX single-quoted word.
+/// Every embedded single quote is encoded as `'\''`; inside single quotes no
+/// other character is expanded or interpreted by bash or zsh.
+fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// True only when the remote shell actually launched with the RC wrapper
+/// carrying a validated startDir (and did not degrade to a plain shell).
+fn ssh_start_dir_applied(
+    follow_cwd: bool,
+    start_dir: Option<&str>,
+    wrapper_deployed: bool,
+    wrapper_rejected: bool,
+) -> bool {
+    follow_cwd
+        && sanitize_ssh_start_dir(start_dir).is_some()
+        && wrapper_deployed
+        && !wrapper_rejected
+}
+
 /// Generate the followCwd RC wrapper files (pure function, unit-testable).
 /// Returns (file list [(remote path, content)], exec command); None for non-bash/zsh shells.
 /// The _zt_cwd printf escapes each literal % in $PWD to %25 so the reader's
@@ -2913,7 +2961,11 @@ async fn detect_shell(sftp: &russh_sftp::client::SftpSession, username: &str) ->
 /// before the inner `ZDOTDIR` / rc directory is created, eliminating the 1-RTT
 /// `umask 002/000` window where another local user could plant `.zshenv.zwc`
 /// or sibling startup files inside `ZDOTDIR`.
-fn cwd_wrapper_files(shell: &str, stamp: &str) -> Option<(Vec<(String, Vec<u8>)>, String)> {
+fn cwd_wrapper_files(
+    shell: &str,
+    stamp: &str,
+    start_dir: Option<&str>,
+) -> Option<(Vec<(String, Vec<u8>)>, String)> {
     if stamp.is_empty()
         || !stamp
             .bytes()
@@ -2923,6 +2975,7 @@ fn cwd_wrapper_files(shell: &str, stamp: &str) -> Option<(Vec<(String, Vec<u8>)>
     }
     let outer = format!("/tmp/.zterm-{}", stamp);
     let dir = format!("{}/w", outer);
+    let safe_start_dir = sanitize_ssh_start_dir(start_dir);
     if shell.ends_with("/bash") {
         let rc_path = format!("{}/rc", dir);
         // bash --rcfile starts a NON-login interactive shell: it reads neither
@@ -2933,6 +2986,19 @@ fn cwd_wrapper_files(shell: &str, stamp: &str) -> Option<(Vec<(String, Vec<u8>)>
         // status from ~/.bash_profile must not fall through to ~/.bash_login or
         // ~/.profile), with ~/.bashrc as the final fallback when no login
         // profile exists.
+        //
+        // When a validated reconnect startDir is provided, run `builtin cd --
+        // '<dir>' 2>/dev/null || :` after profile/rc loading so user `cd`
+        // aliases/functions are bypassed and `set -e` cannot skip temp-dir
+        // cleanup; if the directory was deleted or lacks permission, `cd` fails
+        // silently and the first PROMPT_COMMAND OSC 7 reports $HOME.
+        let start_dir_cmd = match safe_start_dir {
+            Some(target) => format!(
+                "builtin cd -- {} 2>/dev/null || :\n",
+                shell_single_quote(target)
+            ),
+            None => String::new(),
+        };
         let rc = format!(
             concat!(
                 "[ -f /etc/profile ] && . /etc/profile\n",
@@ -2944,12 +3010,14 @@ fn cwd_wrapper_files(shell: &str, stamp: &str) -> Option<(Vec<(String, Vec<u8>)>
                 "_zt_cwd() {{ printf '\\033]7;file://%s%s\\033\\\\' \"$HOSTNAME\" \"${{PWD//\\%/%25}}\"; }}\n",
                 "PROMPT_COMMAND=\"_zt_cwd;${{PROMPT_COMMAND}}\"\n",
                 "export COLORTERM=truecolor\n",
+                "{start_dir_cmd}",
                 "rm -f {rc_path}\n",
                 "rmdir {dir} {outer} 2>/dev/null || :\n",
             ),
             rc_path = rc_path,
             dir = dir,
             outer = outer,
+            start_dir_cmd = start_dir_cmd,
         );
         Some((
             vec![(rc_path.clone(), rc.into_bytes())],
@@ -2974,6 +3042,23 @@ fn cwd_wrapper_files(shell: &str, stamp: &str) -> Option<(Vec<(String, Vec<u8>)>
         // working across `cd` even if ~/.zshrc overwrites precmd_functions=(...)
         // wholesale; normal shells emit one extra OSC 7 per `cd`, which the
         // Rust OSC 7 parser deduplicates by value.
+        //
+        // When a validated reconnect startDir is provided, execute `builtin cd
+        // -- '<dir>' 2>/dev/null || _zt_cwd` directly inside the interactive
+        // branch after registering _zt_cwd (never inside precmd, so a user's
+        // ~/.zshrc overwriting precmd_functions cannot drop the restore).
+        // Keeping `builtin` unquoted preserves zsh's precommand modifier (which
+        // bypasses `cd` aliases/functions while still running chpwd_functions),
+        // and `|| _zt_cwd` prevents ERR_EXIT from aborting ~/.zshenv forwarding
+        // while still emitting $HOME via OSC 7 when startDir is missing and
+        // ~/.zshrc overwrites precmd_functions.
+        let start_dir_cmd = match safe_start_dir {
+            Some(target) => format!(
+                "  builtin cd -- {} 2>/dev/null || _zt_cwd\n",
+                shell_single_quote(target)
+            ),
+            None => String::new(),
+        };
         let zshenv = format!(
             concat!(
                 "[ \"$ZDOTDIR\" = \"{dir}\" ] && unset ZDOTDIR\n",
@@ -2984,11 +3069,13 @@ fn cwd_wrapper_files(shell: &str, stamp: &str) -> Option<(Vec<(String, Vec<u8>)>
                 "  precmd_functions+=(_zt_cwd)\n",
                 "  chpwd_functions+=(_zt_cwd)\n",
                 "  export COLORTERM=truecolor\n",
+                "{start_dir_cmd}",
                 "fi\n",
                 "[ -f ~/.zshenv ] && . ~/.zshenv\n",
             ),
             dir = dir,
             outer = outer,
+            start_dir_cmd = start_dir_cmd,
         );
         Some((
             vec![(format!("{}/.zshenv", dir), zshenv.into_bytes())],
@@ -3045,6 +3132,7 @@ type WrapperSlot = Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>;
 async fn prepare_cwd_wrapper(
     sftp: Arc<russh_sftp::client::SftpSession>,
     username: &str,
+    start_dir: Option<&str>,
     slot: WrapperSlot,
 ) -> Result<CwdWrapper, CwdFollowUnavailable> {
     let shell = detect_shell(&sftp, username)
@@ -3055,7 +3143,7 @@ async fn prepare_cwd_wrapper(
     // directory with their own rc files (code execution as this user).
     let stamp =
         crate::execution_trust::nonce().map_err(|_| CwdFollowUnavailable::WrapperUploadFailed)?;
-    let (files, exec) = cwd_wrapper_files(&shell, &stamp)
+    let (files, exec) = cwd_wrapper_files(&shell, &stamp, start_dir)
         .ok_or_else(|| CwdFollowUnavailable::ShellUnsupported(shell.clone()))?;
     let inner_dir = files
         .first()
@@ -3546,6 +3634,12 @@ pub async fn ssh_connect(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    // Optional reconnect start directory carried at top-level params (outside
+    // `profile` so execution-trust grants stay endpoint-scoped). Invalid values
+    // sanitize to None and never fail the connection.
+    let start_dir =
+        sanitize_ssh_start_dir(params.get("startDir").and_then(|v| v.as_str())).map(str::to_string);
+
     static SSH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let tab_id = format!(
         "ssh_{}",
@@ -3860,7 +3954,12 @@ pub async fn ssh_connect(
         // through the same Done arm instead of duplicating the emit.
         let prep = if let Some(ref s) = sftp {
             establish_cancellable(
-                prepare_cwd_wrapper(Arc::clone(s), &username, Arc::clone(&wrapper_slot)),
+                prepare_cwd_wrapper(
+                    Arc::clone(s),
+                    &username,
+                    start_dir.as_deref(),
+                    Arc::clone(&wrapper_slot),
+                ),
                 &cancel_flag,
                 // Sub-deadline, not the whole budget: a tarpitted prep must
                 // leave room for the shell start — an already-exhausted budget
@@ -3997,6 +4096,12 @@ pub async fn ssh_connect(
         }
     };
     let mut startup_messages = shell_start.prefetched;
+    let start_dir_applied = ssh_start_dir_applied(
+        follow_cwd,
+        start_dir.as_deref(),
+        exec_cmd.is_some(),
+        confirmed_wrapper_rejection,
+    );
     cancelled!(handle);
 
     // Wrap handle in Arc for writer task & session store (Handle::data takes &self)
@@ -4242,10 +4347,19 @@ pub async fn ssh_connect(
 
     let _ = app.emit(
         "ssh-connected",
-        json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }),
+        json!({
+            "tabId": tab_id,
+            "rendererId": renderer_id,
+            "attemptId": attempt_id,
+            "startDirApplied": start_dir_applied,
+        }),
     );
     let _ = reader_start_tx.send(());
-    Ok(json!({ "tabId": tab_id, "attemptId": attempt_id }))
+    Ok(json!({
+        "tabId": tab_id,
+        "attemptId": attempt_id,
+        "startDirApplied": start_dir_applied,
+    }))
 }
 
 // ── Command: ssh_disconnect ──
@@ -11011,7 +11125,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let deployed = prepare_cwd_wrapper(Arc::clone(&sftp), "tester", fresh_wrapper_slot())
+        let deployed = prepare_cwd_wrapper(Arc::clone(&sftp), "tester", None, fresh_wrapper_slot())
             .await
             .expect("wrapper deployment");
         let wrapper_dir = deployed.cleanup.dirs[1].clone();
@@ -11064,7 +11178,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let deployed = prepare_cwd_wrapper(Arc::clone(&sftp), "tester", fresh_wrapper_slot())
+        let deployed = prepare_cwd_wrapper(Arc::clone(&sftp), "tester", None, fresh_wrapper_slot())
             .await
             .expect("wrapper deployment");
         let wrapper_dir = deployed.cleanup.dirs[1].clone();
@@ -11104,7 +11218,7 @@ mod tests {
         let root = wrapper_test_root("wrapper-settle-start");
         let (sftp, _failures) = test_sftp_session(root.clone()).await;
         let mut wrapper = Some(
-            prepare_cwd_wrapper(Arc::new(sftp), "tester", fresh_wrapper_slot())
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
                 .await
                 .expect("wrapper deployment"),
         );
@@ -11129,7 +11243,7 @@ mod tests {
         let root = wrapper_test_root("wrapper-settle-failure");
         let (sftp, _failures) = test_sftp_session(root.clone()).await;
         let mut wrapper = Some(
-            prepare_cwd_wrapper(Arc::new(sftp), "tester", fresh_wrapper_slot())
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
                 .await
                 .expect("wrapper deployment"),
         );
@@ -11150,7 +11264,7 @@ mod tests {
         let root = wrapper_test_root("wrapper-settle-rejected");
         let (sftp, _failures) = test_sftp_session(root.clone()).await;
         let mut wrapper = Some(
-            prepare_cwd_wrapper(Arc::new(sftp), "tester", fresh_wrapper_slot())
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
                 .await
                 .expect("wrapper deployment"),
         );
@@ -13270,14 +13384,14 @@ mod tests {
         // ${PWD//%/%25} form only rewrites a trailing % in zsh and leaves a
         // mid-path %XX raw (then mis-decoded). Verified against bash 5.2 and
         // zsh 5.9; both shells accept ${PWD//\%/%25}.
-        let (files, _) = cwd_wrapper_files("/bin/bash", "t").expect("bash wrapper");
+        let (files, _) = cwd_wrapper_files("/bin/bash", "t", None).expect("bash wrapper");
         let rc = String::from_utf8_lossy(&files[0].1);
         assert!(
             rc.contains("\"${PWD//\\%/%25}\""),
             "bash rc must escape %: {rc}"
         );
 
-        let (files, _) = cwd_wrapper_files("/bin/zsh", "t").expect("zsh wrapper");
+        let (files, _) = cwd_wrapper_files("/bin/zsh", "t", None).expect("zsh wrapper");
         assert_eq!(files.len(), 1);
         let zshenv = files.iter().find(|(p, _)| p.ends_with("/.zshenv")).unwrap();
         let text = String::from_utf8_lossy(&zshenv.1);
@@ -13464,7 +13578,7 @@ mod tests {
         // file runs, then registers _zt_cwd and COLORTERM under an interactive
         // guard and forwards ~/.zshenv so zsh reads .zprofile/.zshrc/.zlogin/
         // .zlogout natively from $HOME or the user's own ZDOTDIR.
-        let (files, exec) = cwd_wrapper_files("/bin/zsh", "t").expect("zsh wrapper");
+        let (files, exec) = cwd_wrapper_files("/bin/zsh", "t", None).expect("zsh wrapper");
         assert_eq!(exec, "exec env ZDOTDIR=/tmp/.zterm-t/w zsh -il");
         let names: Vec<&str> = files
             .iter()
@@ -13553,7 +13667,7 @@ mod tests {
         // compinit (.zcompdump), and frameworks like prezto/zim
         // (HISTFILE="${ZDOTDIR:-$HOME}/.zhistory") resolve against $HOME or
         // the user's own ZDOTDIR natively, with no HISTFILE rewrite hack.
-        let (files, _) = cwd_wrapper_files("/bin/zsh", "t123").expect("zsh wrapper");
+        let (files, _) = cwd_wrapper_files("/bin/zsh", "t123", None).expect("zsh wrapper");
         assert_eq!(files.len(), 1);
         let text = String::from_utf8_lossy(&files[0].1);
         assert!(
@@ -13582,11 +13696,11 @@ mod tests {
         // start must see COLORTERM=truecolor: the bash rc wrapper and the zsh
         // .zshenv bootstrap. Shells with no wrapper (fish & co.) rely on the
         // SSH set_env instead (not covered here — needs a live channel).
-        let (files, _) = cwd_wrapper_files("/bin/bash", "t").expect("bash wrapper");
+        let (files, _) = cwd_wrapper_files("/bin/bash", "t", None).expect("bash wrapper");
         let rc = String::from_utf8_lossy(&files[0].1);
         assert!(rc.contains("export COLORTERM=truecolor"), "bash rc: {rc}");
 
-        let (files, _) = cwd_wrapper_files("/bin/zsh", "t").expect("zsh wrapper");
+        let (files, _) = cwd_wrapper_files("/bin/zsh", "t", None).expect("zsh wrapper");
         assert_eq!(files.len(), 1);
         let zshenv = files.iter().find(|(p, _)| p.ends_with("/.zshenv")).unwrap();
         let text = String::from_utf8_lossy(&zshenv.1);
@@ -13639,7 +13753,7 @@ mod tests {
         // both empty temporary directories BEFORE forwarding ~/.zshenv. Even
         // if ~/.zshenv overrides ZDOTDIR or execs another program, nothing
         // leaks in /tmp, and compinit never writes .zcompdump into /tmp.
-        let (files, _) = cwd_wrapper_files("/bin/zsh", "t123").expect("zsh wrapper");
+        let (files, _) = cwd_wrapper_files("/bin/zsh", "t123", None).expect("zsh wrapper");
         assert_eq!(files.len(), 1);
         let zshenv = files.iter().find(|(p, _)| p.ends_with("/.zshenv")).unwrap();
         let text = String::from_utf8_lossy(&zshenv.1);
@@ -13673,7 +13787,7 @@ mod tests {
         // both the shell parameter table and exported environment) before any
         // user startup file runs, so child processes (tmux, screen) never
         // inherit /tmp and custom ZDOTDIR overrides in ~/.zshenv work natively.
-        let (files, _) = cwd_wrapper_files("/bin/zsh", "t123").expect("zsh wrapper");
+        let (files, _) = cwd_wrapper_files("/bin/zsh", "t123", None).expect("zsh wrapper");
         let zshenv = files.iter().find(|(p, _)| p.ends_with("/.zshenv")).unwrap();
         let text = String::from_utf8_lossy(&zshenv.1);
         let first_line = text.lines().next().expect("non-empty .zshenv");
@@ -13705,16 +13819,16 @@ mod tests {
         // Invalid stamps (empty, spaces, shell metacharacters, slashes) are refused.
         for bad in ["", "a/b", "a b", "a;id", "a$(id)", "../x"] {
             assert!(
-                cwd_wrapper_files("/bin/bash", bad).is_none(),
+                cwd_wrapper_files("/bin/bash", bad, None).is_none(),
                 "must reject unsafe stamp {bad:?}"
             );
             assert!(
-                cwd_wrapper_files("/bin/zsh", bad).is_none(),
+                cwd_wrapper_files("/bin/zsh", bad, None).is_none(),
                 "must reject unsafe stamp {bad:?}"
             );
         }
 
-        let (files, exec) = cwd_wrapper_files("/bin/bash", &stamp).expect("bash wrapper");
+        let (files, exec) = cwd_wrapper_files("/bin/bash", &stamp, None).expect("bash wrapper");
         assert_eq!(files.len(), 1);
         let rc_path = format!("{dir}/rc");
         assert_eq!(files[0].0, rc_path);
@@ -13729,7 +13843,7 @@ mod tests {
             "bash cleanup must drop inner and outer private dirs without polluting $?: {rc}"
         );
 
-        let (files, exec) = cwd_wrapper_files("/bin/zsh", &stamp).expect("zsh wrapper");
+        let (files, exec) = cwd_wrapper_files("/bin/zsh", &stamp, None).expect("zsh wrapper");
         assert_eq!(files.len(), 1);
         let zshenv_path = format!("{dir}/.zshenv");
         assert_eq!(files[0].0, zshenv_path);
@@ -13810,9 +13924,10 @@ mod tests {
         let root = wrapper_test_root("wrapper-prep-ok");
         let (sftp, failures) = test_sftp_session(root.clone()).await;
 
-        let mut deployed = prepare_cwd_wrapper(Arc::new(sftp), "tester", fresh_wrapper_slot())
-            .await
-            .expect("wrapper deployment");
+        let mut deployed =
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment");
         assert_eq!(deployed.cleanup.dirs.len(), 2);
         let inner_dir = &deployed.cleanup.dirs[0];
         let outer_dir = &deployed.cleanup.dirs[1];
@@ -13885,9 +14000,10 @@ mod tests {
         .unwrap();
         let (sftp, failures) = test_sftp_session(root.clone()).await;
 
-        let mut deployed = prepare_cwd_wrapper(Arc::new(sftp), "tester", fresh_wrapper_slot())
-            .await
-            .expect("zsh wrapper deployment");
+        let mut deployed =
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("zsh wrapper deployment");
         assert_eq!(deployed.cleanup.dirs.len(), 2);
         let inner_dir = &deployed.cleanup.dirs[0];
         let outer_dir = &deployed.cleanup.dirs[1];
@@ -13978,7 +14094,7 @@ mod tests {
         std::fs::write(root.join("tmp"), b"occupied").unwrap();
         let (sftp, _failures) = test_sftp_session(root.clone()).await;
 
-        let error = prepare_cwd_wrapper(Arc::new(sftp), "tester", fresh_wrapper_slot())
+        let error = prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
             .await
             .expect_err("occupied path must abort deployment");
         assert!(matches!(error, CwdFollowUnavailable::WrapperUploadFailed));
@@ -13993,7 +14109,7 @@ mod tests {
         let (sftp, failures) = test_sftp_session(root.clone()).await;
         failures.fail_every_setstat();
 
-        let error = prepare_cwd_wrapper(Arc::new(sftp), "tester", fresh_wrapper_slot())
+        let error = prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
             .await
             .expect_err("rejected setstat must abort deployment");
         assert!(matches!(error, CwdFollowUnavailable::WrapperUploadFailed));
@@ -14024,7 +14140,7 @@ mod tests {
         // simulating a lost reply after creation.
         failures.fail_opens_with_suffix("/.zshenv");
 
-        let error = prepare_cwd_wrapper(Arc::new(sftp), "tester", fresh_wrapper_slot())
+        let error = prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
             .await
             .expect_err("failed upload must abort deployment");
         assert!(matches!(error, CwdFollowUnavailable::WrapperUploadFailed));
@@ -14059,6 +14175,7 @@ mod tests {
         let task = tokio::spawn(prepare_cwd_wrapper(
             Arc::new(sftp),
             "tester",
+            None,
             Arc::clone(&slot),
         ));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -14102,7 +14219,7 @@ mod tests {
         // (matching bash login semantics so a non-zero exit status from
         // ~/.bash_profile never falls through to ~/.bash_login or ~/.profile),
         // with ~/.bashrc as the final fallback when no login profile exists.
-        let (files, _) = cwd_wrapper_files("/bin/bash", "t").expect("bash wrapper");
+        let (files, _) = cwd_wrapper_files("/bin/bash", "t", None).expect("bash wrapper");
         let rc = String::from_utf8_lossy(&files[0].1);
         let etc_pos = rc
             .find("[ -f /etc/profile ] && . /etc/profile\n")
@@ -14134,9 +14251,288 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sanitize_ssh_start_dir_enforces_absolute_control_free_length_bound() {
+        assert_eq!(sanitize_ssh_start_dir(None), None);
+        assert_eq!(sanitize_ssh_start_dir(Some("")), None);
+        assert_eq!(sanitize_ssh_start_dir(Some("/")), Some("/"));
+        assert_eq!(sanitize_ssh_start_dir(Some("/var/log")), Some("/var/log"));
+        assert_eq!(
+            sanitize_ssh_start_dir(Some("/opt/my app/中文/v2%20final")),
+            Some("/opt/my app/中文/v2%20final")
+        );
+        assert_eq!(
+            sanitize_ssh_start_dir(Some("/srv/项目/café")),
+            Some("/srv/项目/café")
+        );
+
+        // Relative paths must be rejected.
+        for relative in ["var/log", "./work", "../etc", "~", "~/proj"] {
+            assert_eq!(
+                sanitize_ssh_start_dir(Some(relative)),
+                None,
+                "must reject relative path {relative:?}"
+            );
+        }
+
+        // Every C0/DEL control byte (0x00..=0x1f and 0x7f) and C1 control
+        // character (U+0080..=U+009F, including NEL/CSI/OSC) must be rejected.
+        for code in (0x00u32..=0x1f).chain(0x7fu32..=0x9f) {
+            let ch = char::from_u32(code).unwrap();
+            let candidate = format!("/tmp/a{ch}b");
+            assert_eq!(
+                sanitize_ssh_start_dir(Some(&candidate)),
+                None,
+                "must reject control character U+{code:04X}"
+            );
+        }
+        for c1_path in [
+            "/tmp/a\u{0085}b",
+            "/tmp/a\u{009b}31m",
+            "/tmp/a\u{009d}7;file://h/x",
+        ] {
+            assert_eq!(
+                sanitize_ssh_start_dir(Some(c1_path)),
+                None,
+                "must reject C1 control path {c1_path:?}"
+            );
+        }
+
+        // Exact length boundary (4096 bytes accepted, 4097 bytes rejected).
+        let max_len_path = format!("/{}", "a".repeat(MAX_SSH_START_DIR_BYTES - 1));
+        assert_eq!(max_len_path.len(), MAX_SSH_START_DIR_BYTES);
+        assert_eq!(
+            sanitize_ssh_start_dir(Some(&max_len_path)),
+            Some(max_len_path.as_str())
+        );
+        let over_len_path = format!("/{}", "a".repeat(MAX_SSH_START_DIR_BYTES));
+        assert_eq!(over_len_path.len(), MAX_SSH_START_DIR_BYTES + 1);
+        assert_eq!(sanitize_ssh_start_dir(Some(&over_len_path)), None);
+    }
+
+    #[test]
+    fn shell_single_quote_escapes_single_quotes_and_preserves_literals() {
+        assert_eq!(shell_single_quote("/var/log"), "'/var/log'");
+        assert_eq!(shell_single_quote("/tmp/x';id"), "'/tmp/x'\\'';id'");
+        assert_eq!(shell_single_quote("/tmp/$(id)"), "'/tmp/$(id)'");
+        assert_eq!(shell_single_quote("/tmp/`id`"), "'/tmp/`id`'");
+        assert_eq!(shell_single_quote("/tmp/a;b|c&d"), "'/tmp/a;b|c&d'");
+        assert_eq!(shell_single_quote("/a'b'c"), "'/a'\\''b'\\''c'");
+    }
+
+    #[test]
+    fn cwd_wrapper_files_start_dir_rejects_unsafe_and_single_quotes_metacharacters() {
+        // Malicious control/relative/oversized paths must produce zero `cd --` lines.
+        let oversized = format!("/{}", "x".repeat(MAX_SSH_START_DIR_BYTES));
+        let rejected_inputs = [
+            "",
+            "relative/dir",
+            "../escape",
+            "/tmp/a\nid",
+            "/tmp/a\rid",
+            "/tmp/a\0id",
+            "/tmp/a\x1b[31m",
+            "/tmp/a\x7fb",
+            "/tmp/a\u{0085}id",
+            "/tmp/a\u{009b}31m",
+            "/tmp/a\u{009d}0;x",
+            oversized.as_str(),
+        ];
+        for shell in ["/bin/bash", "/bin/zsh"] {
+            let (baseline_files, _) =
+                cwd_wrapper_files(shell, "t1", None).expect("baseline wrapper");
+            let baseline = String::from_utf8_lossy(&baseline_files[0].1).into_owned();
+            assert!(
+                !baseline.contains("cd -- "),
+                "baseline {shell} wrapper without startDir must not contain cd: {baseline}"
+            );
+            for bad in rejected_inputs {
+                let (files, _) = cwd_wrapper_files(shell, "t1", Some(bad))
+                    .expect("invalid startDir still builds followCwd wrapper");
+                let text = String::from_utf8_lossy(&files[0].1);
+                assert_eq!(
+                    text, baseline,
+                    "invalid startDir {bad:?} must be ignored for {shell}: {text}"
+                );
+                assert!(
+                    !text.contains("cd -- "),
+                    "invalid startDir {bad:?} must not emit cd for {shell}: {text}"
+                );
+            }
+        }
+
+        // Metacharacter paths (including the acceptance vector `/tmp/x';id`) must
+        // emit ONLY a single literal single-quoted `builtin cd -- '<escaped>' 2>/dev/null` line.
+        let metachar_cases = [
+            ("/tmp/x';id", "'/tmp/x'\\'';id'"),
+            ("/tmp/$(id)", "'/tmp/$(id)'"),
+            ("/tmp/`id`", "'/tmp/`id`'"),
+            ("/tmp/a;rm -rf /", "'/tmp/a;rm -rf /'"),
+            ("/opt/my app/v2%20final", "'/opt/my app/v2%20final'"),
+        ];
+        for (shell, suffix) in [("/bin/bash", "|| :"), ("/bin/zsh", "|| _zt_cwd")] {
+            for (input, expected_quoted) in metachar_cases {
+                let (files, _) =
+                    cwd_wrapper_files(shell, "t2", Some(input)).expect("wrapper with startDir");
+                let text = String::from_utf8_lossy(&files[0].1);
+                let expected_cmd = format!("builtin cd -- {expected_quoted} 2>/dev/null {suffix}");
+                let cd_lines: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| line.starts_with("builtin cd ") || line.starts_with("cd "))
+                    .collect();
+                assert_eq!(
+                    cd_lines,
+                    vec![expected_cmd.as_str()],
+                    "{shell} must emit exactly one literal single-quoted builtin cd line for {input:?}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cwd_wrapper_files_bash_places_start_dir_cd_after_profile_load() {
+        let (files, _) =
+            cwd_wrapper_files("/bin/bash", "t3", Some("/srv/app/releases")).expect("bash wrapper");
+        let rc = String::from_utf8_lossy(&files[0].1);
+        let profile_end = rc.find("\nfi\n").expect("end of profile if/elif chain");
+        let cwd_def = rc.find("_zt_cwd()").expect("_zt_cwd definition");
+        let prompt_cmd = rc
+            .find("PROMPT_COMMAND=\"_zt_cwd;${PROMPT_COMMAND}\"\n")
+            .expect("PROMPT_COMMAND setup");
+        let cd_line = "builtin cd -- '/srv/app/releases' 2>/dev/null || :\n";
+        let cd_pos = rc.find(cd_line).expect("startDir builtin cd command");
+        let rm_pos = rc.find("rm -f /tmp/.zterm-t3/w/rc\n").expect("rc cleanup");
+        let rmdir_pos = rc
+            .find("rmdir /tmp/.zterm-t3/w /tmp/.zterm-t3 2>/dev/null || :\n")
+            .expect("dir cleanup");
+
+        assert!(
+            profile_end < cd_pos,
+            "bash startDir cd must run AFTER loading user profiles/rc: {rc}"
+        );
+        assert!(
+            cwd_def < prompt_cmd && prompt_cmd < cd_pos,
+            "bash startDir cd must run after _zt_cwd/PROMPT_COMMAND setup: {rc}"
+        );
+        assert!(
+            cd_pos < rm_pos && rm_pos < rmdir_pos,
+            "bash cleanup (and exit-status reset) must follow startDir cd: {rc}"
+        );
+    }
+
+    #[test]
+    fn cwd_wrapper_files_zsh_places_start_dir_cd_in_interactive_zshenv_after_zt_cwd_not_precmd() {
+        let (files, _) =
+            cwd_wrapper_files("/bin/zsh", "t4", Some("/srv/app/releases")).expect("zsh wrapper");
+        assert_eq!(files.len(), 1);
+        let text = String::from_utf8_lossy(&files[0].1);
+
+        let interactive_pos = text
+            .find("if [[ -o interactive ]]; then\n")
+            .expect("interactive guard");
+        let def_pos = text.find("_zt_cwd() {").expect("_zt_cwd definition");
+        let precmd_pos = text
+            .find("precmd_functions+=(_zt_cwd)\n")
+            .expect("precmd_functions registration");
+        let chpwd_pos = text
+            .find("chpwd_functions+=(_zt_cwd)\n")
+            .expect("chpwd_functions registration");
+        let cd_line = "  builtin cd -- '/srv/app/releases' 2>/dev/null || _zt_cwd\n";
+        let cd_pos = text
+            .find(cd_line)
+            .expect("startDir builtin cd inside interactive branch");
+        let fi_pos = text.find("\nfi\n").expect("closing fi");
+        let user_zshenv_pos = text
+            .find("[ -f ~/.zshenv ] && . ~/.zshenv\n")
+            .expect("forward ~/.zshenv");
+
+        assert!(
+            interactive_pos < def_pos && def_pos < precmd_pos && precmd_pos < chpwd_pos,
+            "_zt_cwd hooks must register inside interactive guard: {text}"
+        );
+        assert!(
+            chpwd_pos < cd_pos && cd_pos < fi_pos,
+            "zsh startDir cd must run in .zshenv interactive branch AFTER registering _zt_cwd: {text}"
+        );
+        assert!(
+            fi_pos < user_zshenv_pos,
+            "interactive block must finish before forwarding ~/.zshenv: {text}"
+        );
+        // Never register a precmd hook for cd (a user's ~/.zshrc overwriting
+        // precmd_functions would drop it).
+        let precmd_refs: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("precmd"))
+            .collect();
+        assert_eq!(
+            precmd_refs,
+            vec!["  precmd_functions+=(_zt_cwd)"],
+            "startDir cd must NOT be placed in precmd: {text}"
+        );
+    }
+
+    #[test]
+    fn ssh_start_dir_applied_reflects_wrapper_deployment_and_rejection() {
+        // Applied only when followCwd is on, startDir is valid, wrapper deployed, and not rejected.
+        assert!(ssh_start_dir_applied(true, Some("/var/log"), true, false));
+        // Off when followCwd is disabled.
+        assert!(!ssh_start_dir_applied(false, Some("/var/log"), true, false));
+        // Off when startDir is absent or rejected by sanitizer.
+        assert!(!ssh_start_dir_applied(true, None, true, false));
+        assert!(!ssh_start_dir_applied(true, Some("relative"), true, false));
+        assert!(!ssh_start_dir_applied(
+            true,
+            Some("/tmp/x\nid"),
+            true,
+            false
+        ));
+        // Off when wrapper did not deploy (fish, unsupported shell, SFTP failed, timeout).
+        assert!(!ssh_start_dir_applied(true, Some("/var/log"), false, false));
+        // Off when server rejected the wrapper exec and fell back to plain shell.
+        assert!(!ssh_start_dir_applied(true, Some("/var/log"), true, true));
+    }
+
+    #[tokio::test]
+    async fn prepare_cwd_wrapper_embeds_sanitized_start_dir_in_uploaded_wrapper() {
+        let root = wrapper_test_root("wrapper-prep-start-dir");
+        let (sftp, _failures) = test_sftp_session(root.clone()).await;
+
+        let mut deployed = prepare_cwd_wrapper(
+            Arc::new(sftp),
+            "tester",
+            Some("/tmp/x';id"),
+            fresh_wrapper_slot(),
+        )
+        .await
+        .expect("wrapper deployment with startDir");
+        let on_disk =
+            std::fs::read_to_string(root_path(&root, &deployed.cleanup.files[0])).unwrap();
+        assert!(
+            on_disk.contains("builtin cd -- '/tmp/x'\\'';id' 2>/dev/null || :\n"),
+            "uploaded wrapper must contain single-quoted builtin cd: {on_disk}"
+        );
+        deployed.disarm();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    enum BashFixtureStartDir<'a> {
+        None,
+        ExistingSubdir(&'a str),
+        LiteralMissing(&'a str),
+    }
+
     fn run_bash_rc_wrapper_fixture(
         tag: &str,
         home_files: &[(&str, &str)],
+    ) -> Option<(String, String)> {
+        run_bash_rc_wrapper_fixture_with_start_dir(tag, home_files, BashFixtureStartDir::None)
+    }
+
+    fn run_bash_rc_wrapper_fixture_with_start_dir(
+        tag: &str,
+        home_files: &[(&str, &str)],
+        start_dir_mode: BashFixtureStartDir<'_>,
     ) -> Option<(String, String)> {
         use std::io::Write;
         use std::path::{Path, PathBuf};
@@ -14239,9 +14635,24 @@ mod tests {
         std::fs::create_dir_all(&wrapper_inner).expect("create isolated wrapper dirs");
         let rcfile = wrapper_inner.join("rc");
 
+        let expected_home = shell_path(&home);
+        let (start_dir_arg, expected_cwd) = match start_dir_mode {
+            BashFixtureStartDir::None => (None, expected_home.clone()),
+            BashFixtureStartDir::ExistingSubdir(name) => {
+                let target = dir.join(name);
+                std::fs::create_dir_all(&target).expect("create startDir fixture subdir");
+                let target_posix = shell_path(&target.canonicalize().unwrap());
+                (Some(target_posix.clone()), target_posix)
+            }
+            BashFixtureStartDir::LiteralMissing(raw) => {
+                (Some(raw.to_string()), expected_home.clone())
+            }
+        };
+
         // Relocate external paths into the isolated fixture so the generated
         // wrapper executes end-to-end without touching real /etc or /tmp.
-        let (files, exec) = cwd_wrapper_files("/bin/bash", "e2e-test").expect("bash wrapper");
+        let (files, exec) = cwd_wrapper_files("/bin/bash", "e2e-test", start_dir_arg.as_deref())
+            .expect("bash wrapper");
         assert_eq!(files.len(), 1);
         let (remote_path, rc_content) = &files[0];
         let remote_outer = "/tmp/.zterm-e2e-test";
@@ -14349,11 +14760,14 @@ mod tests {
             text.contains("__ZT_COLOR__truecolor"),
             "wrapper environment was not applied"
         );
-        let expected_home = shell_path(&home);
         let cwd = parse_osc7_cwd(&text).expect("wrapper did not emit a parseable OSC 7 cwd");
         assert_eq!(
-            cwd, expected_home,
-            "wrapper must report the isolated cwd; output={text}"
+            cwd, expected_cwd,
+            "wrapper must report the expected landed cwd; output={text}"
+        );
+        assert!(
+            text.contains(&format!("__ZT_PWD__{expected_cwd}")),
+            "bash PWD must match expected landed cwd; expected={expected_cwd}, output={text}"
         );
         assert!(!rcfile.exists(), "wrapper must remove its own fixture file");
         assert!(
@@ -14364,7 +14778,7 @@ mod tests {
             !wrapper_outer.exists(),
             "wrapper must remove its outer fixture directory"
         );
-        Some((text, expected_home))
+        Some((text, expected_cwd))
     }
 
     #[test]
@@ -14442,6 +14856,89 @@ mod tests {
         };
         assert!(text.contains("__ZT_USER_PROFILE__"));
         assert!(!text.contains("__ZT_BASHRC__"));
+    }
+
+    #[test]
+    fn bash_rc_wrapper_start_dir_end_to_end() {
+        // 1. Existing directory (with space and apostrophe) lands there and reports it via OSC 7.
+        let Some((text, expected)) = run_bash_rc_wrapper_fixture_with_start_dir(
+            "start-dir-existing",
+            &[(".bashrc", "printf '__ZT_BASHRC__\\n'\n")],
+            BashFixtureStartDir::ExistingSubdir("work's dir"),
+        ) else {
+            return;
+        };
+        assert!(text.contains("__ZT_BASHRC__"));
+        assert!(expected.ends_with("/work's dir"));
+
+        // 2. Deleted/nonexistent directory fails silently and lands in $HOME.
+        let Some((text, expected_home)) = run_bash_rc_wrapper_fixture_with_start_dir(
+            "start-dir-missing",
+            &[],
+            BashFixtureStartDir::LiteralMissing("/nonexistent-zterm-issue47-dir"),
+        ) else {
+            return;
+        };
+        assert!(text.contains(&format!("__ZT_PWD__{expected_home}")));
+
+        // 3. Injection payload `/tmp/x';printf __ZT_INJECTED__` must never execute
+        // the injected command and must fall back cleanly to $HOME.
+        let Some((text, expected_home)) = run_bash_rc_wrapper_fixture_with_start_dir(
+            "start-dir-injection",
+            &[],
+            BashFixtureStartDir::LiteralMissing("/tmp/x';printf __ZT_INJECTED__"),
+        ) else {
+            return;
+        };
+        assert!(
+            !text.contains("__ZT_INJECTED__"),
+            "injection payload must never execute: {text}"
+        );
+        assert!(text.contains(&format!("__ZT_PWD__{expected_home}")));
+
+        // 4. Hostile ~/.bashrc defining a cd() function, a cd alias, and `set -e`:
+        // `builtin cd -- '...' 2>/dev/null || :` must bypass the custom cd
+        // function/alias on an existing startDir, and must not abort cleanup
+        // under `set -e` on a nonexistent startDir.
+        let hostile_bashrc = concat!(
+            "shopt -s expand_aliases\n",
+            "cd() { printf '__ZT_HOSTILE_CD_FN__\\n'; }\n",
+            "alias cd='printf __ZT_HOSTILE_CD_ALIAS__\\\\n'\n",
+            "set -e\n",
+        );
+        let Some((text, expected)) = run_bash_rc_wrapper_fixture_with_start_dir(
+            "start-dir-hostile-cd-existing",
+            &[(".bashrc", hostile_bashrc)],
+            BashFixtureStartDir::ExistingSubdir("safe-target"),
+        ) else {
+            return;
+        };
+        assert!(expected.ends_with("/safe-target"));
+        assert!(
+            !text.contains("__ZT_HOSTILE_CD_FN__"),
+            "wrapper must bypass user cd() function: {text}"
+        );
+        assert!(
+            !text.contains("__ZT_HOSTILE_CD_ALIAS__"),
+            "wrapper must bypass user cd alias: {text}"
+        );
+
+        let Some((text, expected_home)) = run_bash_rc_wrapper_fixture_with_start_dir(
+            "start-dir-hostile-cd-missing-errexit",
+            &[(".bashrc", hostile_bashrc)],
+            BashFixtureStartDir::LiteralMissing("/nonexistent-zterm-errexit-dir"),
+        ) else {
+            return;
+        };
+        assert!(
+            !text.contains("__ZT_HOSTILE_CD_FN__"),
+            "wrapper must bypass user cd() function on missing target: {text}"
+        );
+        assert!(
+            !text.contains("__ZT_HOSTILE_CD_ALIAS__"),
+            "wrapper must bypass user cd alias on missing target: {text}"
+        );
+        assert!(text.contains(&format!("__ZT_PWD__{expected_home}")));
     }
 
     #[test]
