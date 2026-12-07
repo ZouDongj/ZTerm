@@ -110,7 +110,7 @@ function _wireViewportVisibilitySync() {
 }
 
 function _isTermDisposed(term) {
-    return !term || term._isDisposed === true || term._core?._isDisposed === true || term.disposed === true;
+    return !term || term._isDisposed === true || term._core?._isDisposed === true || term.disposed === true || term._ztermDisposed === true;
 }
 
 // Recover a visible post-replay fit that was suppressed by an active layout,
@@ -142,7 +142,7 @@ function _schedulePostReplayFit(term, attemptsLeft = 40) {
 
 // ── Shared: fit terminal + preserve scroll-to-bottom ──
 function _fitWithScroll(term, fitAddon, parentEl) {
-    if (!term || !fitAddon || !parentEl) return;
+    if (!term || !fitAddon || !parentEl || _isTermDisposed(term)) return;
     // Defer fitting while restored scrollback is still queued in xterm's async
     // write buffer so narrowing cols mid-replay cannot wrap CR-redrawn lines.
     if (term._ztermReplayPending) return;
@@ -284,23 +284,39 @@ function _clearTerminalTimers(term) {
 
 // Single authoritative teardown for a terminal instance (tab close, pane close,
 // reconnect clear, split exit). Releases global search strong references,
-// cancels all pending fit/resize timers, detaches WebGL + smooth-cursor +
-// cursor-style listeners, and disposes the xterm instance.
+// clears owner ink-observer refs, cancels all pending fit/resize timers,
+// detaches WebGL + smooth-cursor + cursor-style listeners, and disposes the
+// xterm instance. Each step is isolated so an earlier error cannot skip
+// term.dispose().
 function _disposeTerminal(owner, explicitTerm) {
     const term = explicitTerm || (owner && owner.term) || (owner && typeof owner.dispose === 'function' ? owner : null);
+    if (owner && typeof owner === 'object') {
+        owner._inkObserver = null;
+        owner._inkObserverAdapter = null;
+        owner._inkObserverTerm = null;
+        owner._inkWrites = null;
+        delete owner._caretFilter;
+    }
     if (!term) return;
+    term._ztermDisposed = true;
     _releaseSearchOwner(term);
     _clearTerminalTimers(term);
     try {
         if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(term);
+    } catch (e) {}
+    try {
         if (owner && owner._smoothCursor) {
             owner._smoothCursor.dispose();
             owner._smoothCursor = null;
         }
+    } catch (e) {}
+    try {
         if (term._cursorStyleDefaults) {
             term._cursorStyleDefaults.dispose?.();
             term._cursorStyleDefaults = null;
         }
+    } catch (e) {}
+    try {
         if (typeof term.dispose === 'function') term.dispose();
     } catch (e) {}
 }
@@ -353,7 +369,7 @@ function setupWrapResizeObserver(wrap, tab) {
             // after the drag stops, split.js's resize settlement fits everything
             // at once (avoids the jitter of a full-viewport repaint every frame)
             // _sftpAnimating: same suppression while the SFTP dock animates its width
-            if (!_spannerDrag && !TabManager._maximizing && !_windowResizing && !_sftpAnimating) _fitWithScroll(tab.term, tab.fitAddon, inner);
+            if (!_spannerDrag && !TabManager._maximizing && !_windowResizing && !_sftpAnimating && !_isTermDisposed(tab.term)) _fitWithScroll(tab.term, tab.fitAddon, inner);
             rafPending = false;
         });
     });

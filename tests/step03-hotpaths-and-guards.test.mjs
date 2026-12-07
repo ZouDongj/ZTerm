@@ -430,27 +430,49 @@ test('main.js MutationObserver skips xterm render subtrees while still guarding 
     ctx.globalThis = ctx;
     vm.runInContext(mainSrc, ctx, { filename: 'main.js' });
 
-    const xterm = makeClassEl('div', ['xterm']);
-    const rows = makeClassEl('div', ['xterm-rows']);
-    const rowDiv = makeClassEl('div');
+    // Construct the REAL vendored xterm.js:687-689 DOM hierarchy:
+    // div.xterm > [div.xterm-viewport, div.xterm-screen > [div.xterm-helpers > textarea.xterm-helper-textarea, div.xterm-rows, canvas]]
+    const xterm = makeClassEl('div', ['terminal', 'xterm']);
+    const viewport = makeClassEl('div', ['xterm-viewport']);
+    const screen = makeClassEl('div', ['xterm-screen']);
+    const helpers = makeClassEl('div', ['xterm-helpers']);
     const helperTa = makeClassEl('textarea', ['xterm-helper-textarea']);
+    const rows = makeClassEl('div', ['xterm-rows']);
+    const canvas = makeClassEl('canvas');
+    helpers.appendChild(helperTa);
+    screen.appendChild(helpers);
+    screen.appendChild(rows);
+    screen.appendChild(canvas);
     body.appendChild(xterm);
-    xterm.appendChild(rows);
-    xterm.appendChild(helperTa);
-    rows.appendChild(rowDiv);
+    xterm.appendChild(viewport);
+    xterm.appendChild(screen);
 
+    // 1. Terminal.open() appends [viewport, screen] to .xterm -> must guard helperTa inside .xterm-screen > .xterm-helpers
+    observers[0]._cb([
+        { target: xterm, addedNodes: [viewport, screen] },
+    ]);
+    assert.equal(helperTa.getAttribute('autocomplete'), 'off', 'xterm-helper-textarea inside .xterm-screen > .xterm-helpers gets autocomplete="off"');
+
+    // 2. High-frequency runtime churn inside .xterm-rows, .xterm-viewport, and <canvas> must skip querySelectorAll
+    const rowDiv = makeClassEl('div');
+    rows.appendChild(rowDiv);
+    const scrollArea = makeClassEl('div', ['xterm-scroll-area']);
+    viewport.appendChild(scrollArea);
+    const addedCanvas = makeClassEl('canvas');
+    screen.appendChild(addedCanvas);
     const normalInput = makeClassEl('input');
     body.appendChild(normalInput);
 
-    // Fire mutations for xterm-rows subtree -> must NOT call querySelectorAll on rowDiv
     observers[0]._cb([
         { target: rows, addedNodes: [rowDiv] },
-        { target: xterm, addedNodes: [helperTa] },
+        { target: viewport, addedNodes: [scrollArea] },
+        { target: screen, addedNodes: [addedCanvas] },
         { target: body, addedNodes: [normalInput] },
     ]);
 
     assert.equal(rowDiv.getQsaCalls(), 0, 'xterm-rows mutation skips querySelectorAll scan');
-    assert.equal(helperTa.getAttribute('autocomplete'), 'off', 'xterm-helper-textarea still gets guarded');
+    assert.equal(scrollArea.getQsaCalls(), 0, 'xterm-viewport mutation skips querySelectorAll scan');
+    assert.equal(addedCanvas.getQsaCalls(), 0, 'canvas mutation skips querySelectorAll scan');
     assert.equal(normalInput.getAttribute('autocomplete'), 'off', 'regular dynamic input still gets guarded');
 });
 
@@ -563,6 +585,73 @@ test('main.js saveConfig skips unchanged snapshots, retries after failures, and 
     assert.equal(calls.length, 4, 'retry success updates fingerprint so subsequent idle tick skips');
 });
 
+test('main.js saveConfig handles async A -> B (in-flight) -> A without losing A, and _doApplyUpdate forces persistence', async () => {
+    const mainSrc = readRenderer('main.js');
+    const shortcutsSrc = readRenderer('shortcuts.js');
+    const saveSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)[0];
+    const applySrc = shortcutsSrc.match(/async function _doApplyUpdate\(\) \{[\s\S]*?\n\}/)[0];
+
+    const dispatched = [];
+    let failNextSave = false;
+    const tabs = [{ id: 't1', name: 'A', type: 'local', command: 'powershell.exe', args: [] }];
+    const ctx = vm.createContext({
+        console: { error() {} },
+        TabManager: { _restored: true, tabs },
+        _settingsConfig: {},
+        serializeSplitNode: () => ({}),
+        document: { getElementById: () => null },
+        _setUpdateDesc() {},
+        showToast() {},
+        ipcRenderer: {
+            invoke: (cmd, payload) => {
+                if (cmd === 'save-last-tabs') {
+                    let resolve, reject;
+                    const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+                    const entry = { cmd, names: payload.map(t => t.name), resolve, reject, promise: p };
+                    dispatched.push(entry);
+                    if (failNextSave) {
+                        failNextSave = false;
+                        reject(new Error('disk readonly'));
+                    }
+                    return p;
+                }
+                dispatched.push({ cmd });
+                return Promise.resolve();
+            },
+        },
+    });
+    vm.runInContext(`${saveSrc}\n${applySrc}`, ctx);
+
+    // Save A and settle it.
+    const pA1 = ctx.saveConfig();
+    assert.equal(dispatched.length, 1);
+    dispatched[0].resolve();
+    await pA1;
+
+    // Transition to B (in-flight), test coalescing for duplicate B, then revert to A while B is STILL in-flight.
+    tabs[0].name = 'B';
+    const pB1 = ctx.saveConfig();
+    const pB2 = ctx.saveConfig();
+    assert.strictEqual(pB1, pB2, 'identical concurrent in-flight save coalesces to same promise');
+    assert.equal(dispatched.length, 2);
+
+    tabs[0].name = 'A';
+    const pA2 = ctx.saveConfig();
+    assert.equal(dispatched.length, 3, 'A -> B(in-flight) -> A must still dispatch A so disk does not stay at stale B');
+    assert.deepEqual(dispatched[2].names, ['A']);
+
+    // Settle B then A -> final state matches A.
+    dispatched[1].resolve();
+    dispatched[2].resolve();
+    await Promise.all([pB1, pA2]);
+
+    // Now _doApplyUpdate runs when snapshot A is already saved, and disk fails -> must still invoke save-last-tabs (force) and abort apply-update.
+    failNextSave = true;
+    await ctx._doApplyUpdate();
+    assert.equal(dispatched.length, 4, '_doApplyUpdate forces save-last-tabs even when snapshot matches lastSavedJson');
+    assert.equal(dispatched.some(d => d.cmd === 'apply-update'), false, 'failed forced save aborts apply-update');
+});
+
 // ── 5. ConPTY Windows platform pre-guard ────────────────────────────────────
 
 test('conpty-caret caretRepairAllowed gates repair to Windows local PTYs only', () => {
@@ -579,6 +668,8 @@ test('conpty-caret caretRepairAllowed gates repair to Windows local PTYs only', 
     const src = readRenderer('conpty-caret.js');
     for (const [label, nav, expected] of [
         ['macOS WKWebView', { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X)' }, false],
+        ['Darwin platform string (must not false-match /win/)', { platform: 'Darwin', userAgent: '' }, false],
+        ['Darwin userAgentData', { userAgentData: { platform: 'Darwin' }, platform: '' }, false],
         ['Linux WebKitGTK', { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' }, false],
         ['Windows WebView2', { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }, true],
     ]) {

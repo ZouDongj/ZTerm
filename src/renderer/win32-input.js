@@ -51,8 +51,8 @@
     // win32-input-mode. Keyed by backend id — not by a flag on the tab/pane
     // wrapper — because split/drag migration moves a terminal between wrapper
     // objects while the backend session id travels with it. Ids are
-    // process-unique (zterm.rs `local_<AtomicU64>`), so a stale entry can
-    // never collide with a future session and needs no cleanup.
+    // process-unique (zterm.rs `local_<AtomicU64>`), and clearGated(tabId)
+    // removes entries on session close/reconnect/exit so the Set stays bounded.
     const gatedSessions = new Set();
     function markGated(tabId) { if (tabId) gatedSessions.add(tabId); }
     function isGated(tabId) { return gatedSessions.has(tabId); }

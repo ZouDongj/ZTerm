@@ -240,7 +240,7 @@ const MAX_HIGHLIGHT_SEQ_CACHE = 256;
 const _highlightBeginSeqCache = new Map();
 
 function _getHighlightBeginSeq(rule) {
-    const key = `${rule.foreground ? (rule.foregroundColor || '') : ''}|${rule.background ? (rule.backgroundColor || '') : ''}|${rule.bold ? 1 : 0}${rule.italic ? 1 : 0}${rule.underline ? 1 : 0}`;
+    const key = `${rule.foreground ? (rule.foregroundColor || '') : ''}\0${rule.background ? (rule.backgroundColor || '') : ''}\0${rule.bold ? 1 : 0}${rule.italic ? 1 : 0}${rule.underline ? 1 : 0}`;
     if (_highlightBeginSeqCache.has(key)) return _highlightBeginSeqCache.get(key);
     let seq = '';
     if (rule.foreground && rule.foregroundColor) {

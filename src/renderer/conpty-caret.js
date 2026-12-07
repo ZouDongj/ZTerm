@@ -74,9 +74,11 @@
       const navPlatform = (navigator.userAgentData && navigator.userAgentData.platform)
         || navigator.platform
         || '';
-      if (navPlatform) return /win/i.test(navPlatform);
+      // Anchored `^win`: matches Win32/Win64/Windows without false-matching
+      // "Darwin" or "Cygwin".
+      if (navPlatform) return /^win/i.test(navPlatform);
       const ua = navigator.userAgent || '';
-      if (ua && !/^Node\.js\b/i.test(ua)) return /windows|win32|win64/i.test(ua);
+      if (ua && !/^Node\.js\b/i.test(ua)) return /\bwindows\b|\bwin32\b|\bwin64\b/i.test(ua);
     }
     if (typeof process !== 'undefined' && process && typeof process.platform === 'string') {
       return process.platform === 'win32';

@@ -48,25 +48,31 @@ static CONFIG_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static KNOWN_HOSTS_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Dedicated single-thread FIFO queue for off-UI-thread config writes.
-/// Enqueuing happens synchronously before awaiting so rapid fire-and-forget
-/// `ipcRenderer.send` saves (`save_highlight_rules`, `save_quick_commands`,
-/// `save_shortcuts`) preserve strict arrival order without blocking the window
-/// UI thread on `CONFIG_WRITE_LOCK` / `sync_all()`.
+/// Fire-and-forget `ipcRenderer.send` saves (`save_highlight_rules`,
+/// `save_quick_commands`, `save_shortcuts`) run as sync commands that only
+/// call `enqueue_detached`, guaranteeing strict IPC arrival order with zero
+/// UI-thread disk I/O. Process exit paths (`quit_ready`, `apply_update`) call
+/// `drain()` before `std::process::exit(0)` so every queued write hits disk.
 struct ConfigWriteQueue {
-    tx: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
+    tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ConfigWriteQueue {
     fn spawn(name: &str) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        let _ = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
                 while let Ok(task) = rx.recv() {
-                    task();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
                 }
-            });
-        Self { tx }
+            }) {
+            Ok(_) => Self { tx: Some(tx) },
+            Err(e) => {
+                eprintln!("[config-write] failed to spawn worker thread ({name}): {e}; falling back to inline writes");
+                Self { tx: None }
+            }
+        }
     }
 
     fn enqueue<T, F>(&self, job: F) -> impl std::future::Future<Output = Result<T, String>>
@@ -75,31 +81,89 @@ impl ConfigWriteQueue {
         F: FnOnce() -> Result<T, String> + Send + 'static,
     {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let send_res = self.tx.send(Box::new(move || {
-            let _ = reply_tx.send(job());
-        }));
+        let send_err = match &self.tx {
+            Some(tx) => tx
+                .send(Box::new(move || {
+                    let _ = reply_tx.send(job());
+                }))
+                .is_err(),
+            None => {
+                let _ = reply_tx.send(job());
+                false
+            }
+        };
         async move {
-            send_res.map_err(|_| "config writer unavailable".to_string())?;
+            if send_err {
+                return Err("config writer unavailable".to_string());
+            }
             reply_rx
                 .await
                 .map_err(|_| "config writer task dropped".to_string())?
+        }
+    }
+
+    fn enqueue_detached<F>(&self, label: &'static str, job: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<(), String> + Send + 'static,
+    {
+        match &self.tx {
+            Some(tx) => tx
+                .send(Box::new(move || {
+                    if let Err(e) = job() {
+                        eprintln!("[config-write] {label} failed: {e}");
+                    }
+                }))
+                .map_err(|_| "config writer unavailable".to_string()),
+            None => job(),
+        }
+    }
+
+    /// Block until every task enqueued before this call has finished running.
+    fn drain(&self) {
+        let Some(tx) = &self.tx else { return };
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if tx
+            .send(Box::new(move || {
+                let _ = done_tx.send(());
+            }))
+            .is_ok()
+        {
+            let _ = done_rx.recv();
         }
     }
 }
 
 static CONFIG_WRITE_QUEUE: std::sync::OnceLock<ConfigWriteQueue> = std::sync::OnceLock::new();
 
+fn config_write_queue() -> &'static ConfigWriteQueue {
+    CONFIG_WRITE_QUEUE.get_or_init(|| ConfigWriteQueue::spawn("zterm-config-writer"))
+}
+
 fn enqueue_config_write<T, F>(job: F) -> impl std::future::Future<Output = Result<T, String>>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    CONFIG_WRITE_QUEUE
-        .get_or_init(|| ConfigWriteQueue::spawn("zterm-config-writer"))
-        .enqueue(move || {
-            let _config_guard = CONFIG_WRITE_LOCK.lock();
-            job()
-        })
+    config_write_queue().enqueue(move || {
+        let _config_guard = CONFIG_WRITE_LOCK.lock();
+        job()
+    })
+}
+
+fn enqueue_config_write_detached<F>(label: &'static str, job: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    config_write_queue().enqueue_detached(label, move || {
+        let _config_guard = CONFIG_WRITE_LOCK.lock();
+        job()
+    })
+}
+
+fn drain_config_writes() {
+    if let Some(queue) = CONFIG_WRITE_QUEUE.get() {
+        queue.drain();
+    }
 }
 
 pub fn init_app_handle(app: &AppHandle) {
@@ -2432,7 +2496,13 @@ pub async fn pty_create(
     // Use dedicated OS threads (not Tokio's bounded blocking pool) for the
     // session lifetime: the flusher parks on a condvar while idle (zero CPU
     // wakeups) and wakes immediately on output bursts or EOF.
-    let _ = std::thread::Builder::new()
+    struct FinishOnDrop(Arc<LocalPtyOutbox>);
+    impl Drop for FinishOnDrop {
+        fn drop(&mut self) {
+            self.0.finish();
+        }
+    }
+    if let Err(e) = std::thread::Builder::new()
         .name(format!("zterm-pty-flush-{tid}"))
         .spawn(move || {
             let outbox = Arc::new(LocalPtyOutbox::new(
@@ -2441,11 +2511,12 @@ pub async fn pty_create(
                 PTY_OUTBOX_HIGH_WATER_BYTES,
             ));
             {
-                let outbox = Arc::clone(&outbox);
+                let outbox_for_reader = Arc::clone(&outbox);
                 let read_tab_id = tid.clone();
-                let _ = std::thread::Builder::new()
+                if let Err(e) = std::thread::Builder::new()
                     .name(format!("zterm-pty-read-{read_tab_id}"))
                     .spawn(move || {
+                        let _finish_guard = FinishOnDrop(Arc::clone(&outbox_for_reader));
                         let mut buf = [0u8; 8192];
                         loop {
                             use std::io::Read;
@@ -2460,13 +2531,16 @@ pub async fn pty_create(
                                         None,
                                         None,
                                     );
-                                    outbox.push(&buf[..n]);
+                                    outbox_for_reader.push(&buf[..n]);
                                 }
                                 Err(_) => break,
                             }
                         }
-                        outbox.finish();
-                    });
+                    })
+                {
+                    eprintln!("[pty] failed to spawn reader thread for {tid}: {e}");
+                    outbox.finish();
+                }
             }
 
             // Flusher thread: the only emitter. Coalesces micro-blocks on demand
@@ -2488,7 +2562,11 @@ pub async fn pty_create(
                 }
             }
             let _ = app2.emit("pty-exit", json!({ "tabId": tid }));
-        });
+        })
+    {
+        eprintln!("[pty] failed to spawn flusher thread for {tab_id}: {e}");
+        let _ = app.emit("pty-exit", json!({ "tabId": tab_id }));
+    }
 
     Ok(json!({ "tabId": tab_id, "requestId": request_id }))
 }
@@ -5358,17 +5436,16 @@ pub fn get_quick_commands(app: AppHandle, args: Vec<Value>) -> Result<Value, Str
 }
 
 #[tauri::command]
-pub async fn save_quick_commands(args: Vec<Value>) -> Result<Value, String> {
+pub fn save_quick_commands(args: Vec<Value>) -> Result<Value, String> {
     let commands = args.into_iter().next().unwrap_or(json!([]));
-    enqueue_config_write(move || {
+    enqueue_config_write_detached("save-quick-commands", move || {
         let mut config = load_config();
         if let Value::Object(ref mut c) = config {
             c.insert("quickCommands".into(), commands);
         }
-        save_config(&config)?;
-        Ok(json!({ "ok": true }))
-    })
-    .await
+        save_config(&config)
+    })?;
+    Ok(json!({ "ok": true }))
 }
 
 // ── Highlight Rules ──
@@ -5400,9 +5477,9 @@ fn highlight_rules_payload(config: &Value) -> Value {
 }
 
 #[tauri::command]
-pub async fn save_highlight_rules(args: Vec<Value>) -> Result<Value, String> {
+pub fn save_highlight_rules(args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write(move || {
+    enqueue_config_write_detached("save-highlight-rules", move || {
         let mut config = load_config();
         if let Value::Object(ref mut c) = config {
             if let Some(rules) = params.get("rules") {
@@ -5417,10 +5494,9 @@ pub async fn save_highlight_rules(args: Vec<Value>) -> Result<Value, String> {
                 }
             }
         }
-        save_config(&config)?;
-        Ok(json!({ "ok": true }))
-    })
-    .await
+        save_config(&config)
+    })?;
+    Ok(json!({ "ok": true }))
 }
 
 // ── Terminal Settings ──
@@ -5480,17 +5556,16 @@ fn save_ssh_profiles_in(
 // ── Shortcuts ──
 
 #[tauri::command]
-pub async fn save_shortcuts(args: Vec<Value>) -> Result<Value, String> {
+pub fn save_shortcuts(args: Vec<Value>) -> Result<Value, String> {
     let shortcuts = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write(move || {
+    enqueue_config_write_detached("save-shortcuts", move || {
         let mut config = load_config();
         if let Value::Object(ref mut c) = config {
             c.insert("shortcuts".into(), shortcuts);
         }
-        save_config(&config)?;
-        Ok(json!({ "ok": true }))
-    })
-    .await
+        save_config(&config)
+    })?;
+    Ok(json!({ "ok": true }))
 }
 
 // ── Settings persistence (load at startup) ──
@@ -6903,6 +6978,8 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
             .await
             .map_err(|e| format!("apply-update: launch task: {e}"))?;
     launched.map_err(|e| format!("apply-update: {e}"))?;
+    // Ensure any queued fire-and-forget config saves hit disk before exiting.
+    let _ = tokio::task::spawn_blocking(drain_config_writes).await;
     // Keep `_handle` open across the brief startup grace so the installer
     // reads the exact verified bytes before we exit (the OS closes it on exit).
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -8146,7 +8223,7 @@ async fn finalize_upload_rename(
 fn check_transfer_init_cancelled(
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(), SftpOpFailure> {
-    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err(SftpOpFailure::other("Transfer cancelled".to_string()));
     }
     Ok(())
@@ -8524,6 +8601,8 @@ pub fn quit_force_exit_pending(generation: u64) -> bool {
 
 #[tauri::command]
 pub fn quit_ready() -> Value {
+    // Drain any queued off-UI-thread config saves before terminating.
+    drain_config_writes();
     std::process::exit(0);
 }
 
@@ -8545,7 +8624,13 @@ fn with_system_clipboard<T>(
     }
     match op(slot.as_mut().expect("clipboard initialized")) {
         Ok(v) => Ok(v),
+        // Non-transient data errors (empty/non-text clipboard or conversion
+        // failure): do not recreate the handle (which would drop X11 ownership
+        // or double retry latency).
+        Err(e @ arboard::Error::ContentNotAvailable)
+        | Err(e @ arboard::Error::ConversionFailure) => Err(format!("clipboard: {e}")),
         Err(_) => {
+            *slot = None;
             let mut fresh = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
             let res = op(&mut fresh).map_err(|e| format!("clipboard: {e}"));
             *slot = Some(fresh);
@@ -18810,12 +18895,14 @@ mod tests {
     #[test]
     fn local_pty_outbox_flushes_at_threshold_and_drains_on_finish() {
         // Large flush_ms proves threshold and finish both wake immediately
-        // instead of waiting out the coalescing timer.
+        // instead of waiting out the coalescing timer. Use a rendezvous channel
+        // so producer/consumer ordering is deterministic under CI load.
         let outbox = Arc::new(LocalPtyOutbox::new(500, 16, 64));
+        let (first_done_tx, first_done_rx) = std::sync::mpsc::sync_channel::<()>(0);
         let producer = Arc::clone(&outbox);
         let handle = std::thread::spawn(move || {
             producer.push(b"0123456789abcdef"); // hits 16-byte threshold immediately
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            first_done_rx.recv().unwrap();
             producer.push(b"tail");
             producer.finish();
         });
@@ -18823,6 +18910,7 @@ mod tests {
         let start = std::time::Instant::now();
         let first = outbox.next_batch().expect("first threshold batch");
         assert_eq!(first, b"0123456789abcdef");
+        first_done_tx.send(()).unwrap();
         let second = outbox.next_batch().expect("finish tail batch");
         assert_eq!(second, b"tail");
         assert!(outbox.next_batch().is_none(), "EOF returns None after tail");
@@ -18837,13 +18925,20 @@ mod tests {
     #[test]
     fn local_pty_outbox_backpressures_without_dropping_bytes() {
         let outbox = Arc::new(LocalPtyOutbox::new(0, 8, 16));
+        // Fill past high_water before starting the consumer so the producer
+        // deterministically blocks on space_ready until the consumer drains.
+        outbox.push(&[0u8; 8]);
+        outbox.push(&[1u8; 8]);
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let producer = Arc::clone(&outbox);
         let handle = std::thread::spawn(move || {
-            for i in 0u8..8 {
+            blocked_tx.send(()).unwrap();
+            for i in 2u8..8 {
                 producer.push(&[i; 8]);
             }
             producer.finish();
         });
+        blocked_rx.recv().unwrap();
         let mut received = Vec::new();
         while let Some(chunk) = outbox.next_batch() {
             received.extend_from_slice(&chunk);
@@ -18953,5 +19048,34 @@ mod tests {
         }
         assert_eq!(results, vec![1, 2, 3, 4, 5]);
         assert_eq!(*order.lock(), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn config_write_queue_drain_flushes_detached_fifo_and_recovers_from_panic() {
+        let queue = ConfigWriteQueue::spawn("zterm-test-config-drain");
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let o1 = Arc::clone(&order);
+        queue
+            .enqueue_detached("step-1", move || {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                o1.lock().push(1);
+                Ok(())
+            })
+            .unwrap();
+        // A panic inside one task must not kill the writer thread for subsequent tasks.
+        queue
+            .enqueue_detached("step-panic", move || -> Result<(), String> {
+                panic!("synthetic panic");
+            })
+            .unwrap();
+        let o2 = Arc::clone(&order);
+        queue
+            .enqueue_detached("step-2", move || {
+                o2.lock().push(2);
+                Ok(())
+            })
+            .unwrap();
+        queue.drain();
+        assert_eq!(*order.lock(), vec![1, 2]);
     }
 }

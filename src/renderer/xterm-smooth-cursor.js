@@ -1257,7 +1257,9 @@
       // restores the full ~13, one draw per vsync. Fallbacks keep
       // non-browser (test) environments on a microtask path, where synthetic
       // clocks cannot pump real timers.
+      let fired = false;
       const run = function () {
+        fired = true;
         continuationQueued = false;
         continuationHandle = null;
         continuationKind = null;
@@ -1290,14 +1292,16 @@
       };
       if (typeof root.requestAnimationFrame === 'function') {
         continuationKind = 'raf';
-        continuationHandle = root.requestAnimationFrame(run);
+        const handle = root.requestAnimationFrame(run);
+        if (!fired && continuationQueued) continuationHandle = handle;
       } else if (typeof root.queueMicrotask === 'function') {
         continuationKind = 'microtask';
         continuationHandle = null;
         root.queueMicrotask(run);
       } else {
         continuationKind = 'timeout';
-        continuationHandle = root.setTimeout(run, 16);
+        const handle = root.setTimeout(run, 16);
+        if (!fired && continuationQueued) continuationHandle = handle;
       }
     }
 

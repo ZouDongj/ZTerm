@@ -364,9 +364,13 @@ function _resetCaretState(owner) {
     owner._inkSessionEpoch = (owner._inkSessionEpoch || 0) + 1;
     if (globalThis.ZTermDiagnostics?.enabled) globalThis.ZTermDiagnostics.reset(owner);
     delete owner._caretFilter;
-    // Session reset: the ink observer's candidates belong to the dead
-    // session's coordinate space — drop them and invalidate the descriptor.
+    // Session reset: the ink observer's candidates and terminal/adapter refs
+    // belong to the dead session's coordinate space — drop them and invalidate
+    // the descriptor so disposed terminals are never retained on the wrapper.
     owner._inkObserver = null;
+    owner._inkObserverAdapter = null;
+    owner._inkObserverTerm = null;
+    owner._inkWrites = null;
     owner._smoothCursor?._adapter?.softwareCaretPort?.invalidate('session-reset');
 }
 
@@ -946,7 +950,12 @@ ipcRenderer.on('ssh-error', (event, { tabId, rendererId, attemptId, error }) => 
                 // attempt by identity (backend id + token) — never a display
                 // address — and release its queue slot.
                 _cancelSshAttemptOf(pane, pane.tabId, 'ssh-disconnect');
-                delete ptyBuffers[pane.tabId];
+                if (typeof _cleanupBackendSessionState === 'function') _cleanupBackendSessionState(pane.tabId);
+                else {
+                    delete ptyBuffers[pane.tabId];
+                    if (typeof clearAlternateScreen === 'function') clearAlternateScreen(pane.tabId);
+                    globalThis.__win32Input?.clearGated?.(pane.tabId);
+                }
                 // Reset the caret filter explicitly: the ssh-disconnected
                 // event lookup happens after pane.tabId is nulled and would
                 // miss, leaving a filter stuck mid-sync-block on the KEPT
@@ -964,7 +973,12 @@ ipcRenderer.on('ssh-error', (event, { tabId, rendererId, attemptId, error }) => 
         } else {
             if (tab.tabId) {
                 _cancelSshAttemptOf(tab, tab.tabId, 'ssh-disconnect'); // same identity-exact discard
-                delete ptyBuffers[tab.tabId];
+                if (typeof _cleanupBackendSessionState === 'function') _cleanupBackendSessionState(tab.tabId);
+                else {
+                    delete ptyBuffers[tab.tabId];
+                    if (typeof clearAlternateScreen === 'function') clearAlternateScreen(tab.tabId);
+                    globalThis.__win32Input?.clearGated?.(tab.tabId);
+                }
                 delete tab._caretFilter; // same as the pane branch above
                 // The retry keeps the terminal, including its screen capture gate.
             }

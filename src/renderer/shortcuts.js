@@ -622,6 +622,9 @@ async function loadDataDirInfo() {
     try {
         const info = await ipcRenderer.invoke('get-data-dir-info');
         if (!info) return;
+        if (info.current && typeof path !== 'undefined' && typeof path.join === 'function') {
+            CONFIG_FILE = path.join(info.current, 'config.json');
+        }
         el.textContent = info.current + (info.isCustom ? '（自定义）' : '（默认）');
         document.getElementById('data-dir-reset').style.display = info.isCustom ? '' : 'none';
     } catch (e) {
@@ -969,7 +972,7 @@ async function _doApplyUpdate() {
     // Drain queued settings with a fresh snapshot before the final tab save.
     try {
         if (typeof persistSettings === 'function') await persistSettings();
-        if (typeof saveConfig === 'function') await saveConfig();
+        if (typeof saveConfig === 'function') await saveConfig({ force: true });
     } catch (e) {
         if (apply) { apply.disabled = false; apply.textContent = '重启并安装'; }
         const raw = e && e.message ? e.message : String(e);
@@ -1003,12 +1006,14 @@ async function _applyDataDirChange(dir, okMsg, failMsg) {
         showConfirm('目标目录已有配置文件，切换将覆盖其中现有的配置（含 SSH 配置与已存密码）。确定继续？', async () => {
             const retry = await ipcRenderer.invoke('set-data-dir', { dir, force: true });
             if (retry && retry.error) { showToast(failMsg + retry.error, true); return; }
+            if (typeof saveConfig === 'function') saveConfig._lastSavedJson = null;
             showToast(okMsg);
             loadDataDirInfo();
         }, '覆盖并切换');
         return;
     }
     if (r && r.error) { showToast(failMsg + r.error, true); return; }
+    if (typeof saveConfig === 'function') saveConfig._lastSavedJson = null;
     showToast(okMsg);
     loadDataDirInfo();
 }

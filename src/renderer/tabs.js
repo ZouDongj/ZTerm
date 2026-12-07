@@ -63,24 +63,45 @@ function _cleanupBackendSessionState(backendId) {
     globalThis.__win32Input?.clearGated?.(backendId);
 }
 
+// Disconnect ResizeObservers on an element and any descendant `.pane-body`
+// before detaching from the DOM (Blink retains observed nodes and their
+// subtrees + closures if observers are not disconnected). Leaves the
+// `_resizeObserver` reference intact on detached nodes for existing leak tests
+// that inspect `.disconnected === true`.
+function _disconnectObserversIn(el) {
+    if (!el) return;
+    if (el._resizeObserver) el._resizeObserver.disconnect();
+    if (typeof el.querySelectorAll === 'function') {
+        el.querySelectorAll('.pane-body').forEach(b => {
+            if (b._resizeObserver) b._resizeObserver.disconnect();
+        });
+    }
+}
+
 // Unified teardown for an owner's terminal (delegates to terminal.js's
 // _disposeTerminal when loaded; keeps a safe inline fallback for minimal
 // test harnesses that load tabs.js alone).
 function _disposeOwnerTerminal(owner, explicitTerm) {
     const term = explicitTerm || (owner && owner.term);
-    if (!term) return;
     if (typeof _disposeTerminal === 'function') {
         _disposeTerminal(owner, term);
         return;
     }
-    try {
-        if (typeof _releaseSearchOwner === 'function') _releaseSearchOwner(term);
-        if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(term);
-        if (owner && owner._smoothCursor) { owner._smoothCursor.dispose(); owner._smoothCursor = null; }
-        term._cursorStyleDefaults?.dispose?.();
-        term._cursorStyleDefaults = null;
-        term.dispose();
-    } catch (e) {}
+    if (owner && typeof owner === 'object') {
+        owner._inkObserver = null;
+        owner._inkObserverAdapter = null;
+        owner._inkObserverTerm = null;
+        owner._inkWrites = null;
+        delete owner._caretFilter;
+    }
+    if (!term) return;
+    term._ztermDisposed = true;
+    try { if (typeof _releaseSearchOwner === 'function') _releaseSearchOwner(term); } catch (e) {}
+    try { if (typeof _clearTerminalTimers === 'function') _clearTerminalTimers(term); } catch (e) {}
+    try { if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(term); } catch (e) {}
+    try { if (owner && owner._smoothCursor) { owner._smoothCursor.dispose(); owner._smoothCursor = null; } } catch (e) {}
+    try { term._cursorStyleDefaults?.dispose?.(); term._cursorStyleDefaults = null; } catch (e) {}
+    try { term.dispose(); } catch (e) {}
 }
 
 // Look up loginScripts from the SSH profile
@@ -1640,17 +1661,22 @@ const TabManager = {
                     // tab does not fire N GPU teardowns in one task.
                     if (p.term) {
                         const closingTerm = p.term;
+                        closingTerm._ztermDisposed = true;
+                        p.fitAddon = null;
+                        p.tabId = null;
                         if (typeof _releaseSearchOwner === 'function') _releaseSearchOwner(closingTerm);
                         if (typeof _clearTerminalTimers === 'function') _clearTerminalTimers(closingTerm);
                         setTimeout(() => { _disposeOwnerTerminal(p, closingTerm); }, i * 80);
+                    } else {
+                        p.tabId = null;
                     }
                 });
                 const split = document.getElementById('split_' + id);
-                if (split) split.remove();
+                if (split) { _disconnectObserversIn(split); split.remove(); }
                 tab.splitRoot = null; // prevent a stale reference from being treated as a live split by later code
             } else {
                 const el = document.getElementById('wrap_' + id);
-                if (el) { if (el._resizeObserver) el._resizeObserver.disconnect(); el.remove(); }
+                if (el) { _disconnectObserversIn(el); el.remove(); }
                 // Claimed-session teardown stays at the deferred removal (the
                 // fade contract); the attempt identity and queue slot go with
                 // the destroy — see the split branch above.
@@ -1660,6 +1686,8 @@ const TabManager = {
                     _cleanupBackendSessionState(tab.tabId);
                 }
                 if (tab.term) _disposeOwnerTerminal(tab);
+                tab.fitAddon = null;
+                tab.tabId = null;
             }
             this.render();
             // Correct activeId regardless of wasActive: a BACKGROUND tab
@@ -1726,6 +1754,8 @@ const TabManager = {
         // fires, the created attempt owns supersede semantics again (a later
         // trigger cancels it by identity below as before).
         if (tab._reconnectPending) return;
+        if (typeof _clearTabResizeTimers === 'function') _clearTabResizeTimers(tab);
+        else if (tab._resizeSettleTimer) { clearTimeout(tab._resizeSettleTimer); tab._resizeSettleTimer = null; }
         tab._reconnectPending = true;
         tab._sshConnecting = true;
         tab._sshErrored = false;
@@ -2342,7 +2372,7 @@ const TabManager = {
         if (!tab.splitRoot) {
             if (!tab.term && !tab.tabId) return;
             const ew = document.getElementById('wrap_' + tab.id);
-            if (ew) ew.remove();
+            if (ew) { _disconnectObserversIn(ew); ew.remove(); }
             const existing = this._newPaneData(tab);
             existing.term = tab.term;
             existing.fitAddon = tab.fitAddon;
@@ -2485,13 +2515,14 @@ const TabManager = {
         let rootEl = document.getElementById('split_' + tab.id);
         // splitRoot already torn down (split exited etc.): remove leftover DOM
         if (!tab.splitRoot) {
-            if (rootEl) rootEl.remove();
+            if (rootEl) { _disconnectObserversIn(rootEl); rootEl.remove(); }
             return;
         }
         // Reuse the existing root: keep pane DOM on tree changes and only update coordinates, so
         // CSS transitions animate smoothly from the old coordinates to the new (reorder animation)
         if (!rootEl) {
-            document.getElementById('wrap_' + tab.id)?.remove();
+            const oldWrap = document.getElementById('wrap_' + tab.id);
+            if (oldWrap) { _disconnectObserversIn(oldWrap); oldWrap.remove(); }
             rootEl = document.createElement('div');
             rootEl.id = 'split_' + tab.id;
             rootEl.className = 'split-root' + (tab.syncInput ? ' sync-input' : '');
@@ -2572,7 +2603,7 @@ const TabManager = {
                         // _windowResizing: suppress fit during window-drag resize (per-frame full repaints + pty-resize
                         // storm); after the drag stops, split.js's resize settle performs one unified fit
                         // _sftpAnimating: same suppression while the SFTP dock's width animation runs
-                        if (!_spannerDrag && !TabManager._maximizing && !_windowResizing && !_sftpAnimating) _fitWithScroll(p.term, p.fitAddon, body);
+                        if (!_spannerDrag && !TabManager._maximizing && !_windowResizing && !_sftpAnimating && !(typeof _isTermDisposed === 'function' && _isTermDisposed(p.term))) _fitWithScroll(p.term, p.fitAddon, body);
                         raf = false;
                     });
                 });
@@ -2583,6 +2614,7 @@ const TabManager = {
         });
         // Panes removed from the tree: fade out, then remove (only present when nodes were reused)
         existing.forEach((el) => {
+            _disconnectObserversIn(el);
             el.classList.add('pane-exit');
             setTimeout(() => { if (el.isConnected) el.remove(); }, 200);
         });
@@ -2607,7 +2639,7 @@ const TabManager = {
         setTimeout(() => { this._layoutAnimating = false; }, 300);
         setTimeout(() => {
             allPanes.forEach(p => {
-                if (!p.term || !p.fitAddon) return;
+                if (!p.term || !p.fitAddon || (typeof _isTermDisposed === 'function' && _isTermDisposed(p.term))) return;
                 const body = document.getElementById('pane-body_' + p.id);
                 // Same-frame flush variant: a settle that still corrects the
                 // grid repaints without a cleared-canvas frame (see switchTo).
@@ -3105,6 +3137,7 @@ const TabManager = {
                 const focused = rem.find(p => p.focused);
                 if (focused && focused.term) {
                     setTimeout(() => {
+                        if (!focused.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(focused.term))) return;
                         _fitWithScroll(focused.term, focused.fitAddon, document.getElementById('pane-body_' + focused.id));
                         // Fire-time validated PASSIVE focus only: the survivor
                         // may itself be closed or the tab switched away inside
@@ -3176,6 +3209,7 @@ const TabManager = {
             const priorFocus = document.activeElement || null;
             setTimeout(() => {
                 this._maximizing = false;
+                if (this._closingTabs?.has(tab.id) || !pane.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(pane.term))) return;
                 const body = document.getElementById('pane-body_' + pane.id);
                 if (body) _fitWithScroll(pane.term, pane.fitAddon, body);
                 // onResize/applyFit are fully suppressed during _maximizing, so after fit the final size must be
@@ -3187,7 +3221,7 @@ const TabManager = {
                 // returned from display:none.
                 if (!tab._maximizedPaneId && tab.splitRoot) {
                     getAllPanes(tab).forEach(p => {
-                        if (p === pane || !p.term) return;
+                        if (p === pane || !p.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(p.term))) return;
                         const sb = document.getElementById('pane-body_' + p.id);
                         if (sb && p.fitAddon) {
                             if (typeof _fitTermSync === 'function') _fitTermSync(p.term, p.fitAddon, sb);
@@ -3266,10 +3300,12 @@ const TabManager = {
         normalize(st.splitRoot);
         const rem = getAllPanes(st);
         if (rem.length === 0) {
+            if (typeof _clearTabResizeTimers === 'function') _clearTabResizeTimers(st);
+            else if (st._resizeSettleTimer) { clearTimeout(st._resizeSettleTimer); st._resizeSettleTimer = null; }
             const idx = this.tabs.indexOf(st);
             if (idx >= 0) this.tabs.splice(idx, 1);
             const sp = document.getElementById('split_' + st.id);
-            if (sp) sp.remove();
+            if (sp) { _disconnectObserversIn(sp); sp.remove(); }
         } else if (rem.length === 1) {
             const rp = rem[0];
             st.splitRoot = null;
@@ -3322,6 +3358,7 @@ const TabManager = {
                 if (typeof _syncTerminalViewport === 'function') _syncTerminalViewport(st.term);
                 setupWrapResizeObserver(w, st);
                 if (st.fitAddon) setTimeout(() => {
+                    if (!st.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(st.term))) return;
                     _fitWithScroll(st.term, st.fitAddon, wInner);
                     // Report the final size explicitly: an unchanged fit fires
                     // no onResize, and the backend would keep the pre-collapse
@@ -3340,6 +3377,7 @@ const TabManager = {
             if (typeof _syncTerminalViewport === 'function') _syncTerminalViewport(nt.term);
             setupWrapResizeObserver(nw, nt);
             if (nt.fitAddon) setTimeout(() => {
+                if (!nt.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(nt.term))) return;
                 _fitWithScroll(nt.term, nt.fitAddon, nInner);
                 if (nt.term?.cols) _sendResizeForTerm(nt.term, nt.term.cols, nt.term.rows);
             }, 50);
@@ -3482,6 +3520,7 @@ const TabManager = {
                             if (typeof _syncTerminalViewport === 'function') _syncTerminalViewport(sourceTab.term);
                             setupWrapResizeObserver(w, sourceTab);
                             if (sourceTab.fitAddon) setTimeout(() => {
+                                if (!sourceTab.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(sourceTab.term))) return;
                                 _fitWithScroll(sourceTab.term, sourceTab.fitAddon, wInner);
                                 // Explicit final-size report: an unchanged fit
                                 // fires no onResize and the backend would keep
@@ -3493,10 +3532,12 @@ const TabManager = {
                     };
                 } else if (rem.length === 0) {
                     sc = () => {
+                        if (typeof _clearTabResizeTimers === 'function') _clearTabResizeTimers(sourceTab);
+                        else if (sourceTab._resizeSettleTimer) { clearTimeout(sourceTab._resizeSettleTimer); sourceTab._resizeSettleTimer = null; }
                         const i2 = this.tabs.indexOf(sourceTab);
                         if (i2 >= 0) this.tabs.splice(i2, 1);
                         const s2 = document.getElementById('split_' + sourceTab.id);
-                        if (s2) s2.remove();
+                        if (s2) { _disconnectObserversIn(s2); s2.remove(); }
                     };
                 } else {
                     sc = () => { this._renderSplit(sourceTab); this._updateTabName(sourceTab); };
@@ -3514,9 +3555,11 @@ const TabManager = {
             merrored = sourceTab._sshErrored === true;
             const idx = this.tabs.indexOf(sourceTab);
             sc = () => {
+                if (typeof _clearTabResizeTimers === 'function') _clearTabResizeTimers(sourceTab);
+                else if (sourceTab._resizeSettleTimer) { clearTimeout(sourceTab._resizeSettleTimer); sourceTab._resizeSettleTimer = null; }
                 this.tabs.splice(idx, 1);
                 const el = document.getElementById('wrap_' + sourceTab.id);
-                if (el) el.remove();
+                if (el) { _disconnectObserversIn(el); el.remove(); }
             };
         }
         if (!mt || !mid) return;
@@ -3529,7 +3572,7 @@ const TabManager = {
         }
         if (!targetTab.splitRoot) {
             const ew = document.getElementById('wrap_' + targetTab.id);
-            if (ew) ew.remove();
+            if (ew) { _disconnectObserversIn(ew); ew.remove(); }
             const fp = this._newPaneData(targetTab);
             fp.term = targetTab.term;
             fp.fitAddon = targetTab.fitAddon;
@@ -3641,7 +3684,7 @@ const TabManager = {
             ss.remove();
         }
         const sw = document.getElementById('wrap_' + sourceTabId);
-        if (sw && sourceTabId !== targetTabId) sw.remove();
+        if (sw && sourceTabId !== targetTabId) { _disconnectObserversIn(sw); sw.remove(); }
         if (sc) sc();
         // Structural moves changed both tabs' pane sets: re-aggregate the
         // tab-level connected flags from the panes (B-P2-09). Removed or
@@ -3671,11 +3714,11 @@ const TabManager = {
         const fp = all[0];
         all.forEach((p, i) => {
             if (i > 0 && typeof ZTermExecutionTrust !== 'undefined') ZTermExecutionTrust.cancelOwner(p);
-            if (i > 0 && p.tabId) {
-                this._markClosed(p.tabId);
+            if (i > 0) {
+                if (p.tabId) this._markClosed(p.tabId);
                 // Attempt identity carries the pending cancel — see _closePane.
-                _cancelSshAttemptOf(p, p.tabId);
-                _cleanupBackendSessionState(p.tabId);
+                _cancelSshAttemptOf(p, p.tabId || null);
+                if (p.tabId) _cleanupBackendSessionState(p.tabId);
             }
             if (i > 0 && p.term) _disposeOwnerTerminal(p);
         });
@@ -3735,6 +3778,7 @@ const TabManager = {
             if (typeof _syncTerminalViewport === 'function') _syncTerminalViewport(tab.term);
             setupWrapResizeObserver(w, tab);
             if (tab.fitAddon) setTimeout(() => {
+                if (!tab.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(tab.term))) return;
                 _fitWithScroll(tab.term, tab.fitAddon, wInner);
                 // Explicit final-size report to the CURRENT owner: an
                 // unchanged fit fires no onResize, and the backend would keep

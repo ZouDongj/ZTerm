@@ -146,15 +146,19 @@ test('closeTab cancels pending resize/fit timers and cleans highlight & win32 ca
     assert.ok(tab.term._ztermResizeDebounceTimer, 'resize debounce timer armed');
     assert.ok(tab.term._ztermPostReplayFitTimer, 'post-replay timer armed');
 
+    const closedTerm = tab.term;
     const sentBefore = ctx.__sends.length;
     ctx.TabManager.closeTab(tab.id);
     ctx.__tq.advance(2000);
 
+    assert.equal(tab.tabId, null, 'tab.tabId nulled on close');
+    assert.equal(tab.fitAddon, null, 'tab.fitAddon nulled on close');
+    assert.equal(closedTerm._ztermDisposed, true, 'closed term marked disposed');
     assert.equal(tab._resizeSettleTimer, null, 'settle timer cleared on close');
-    assert.equal(tab.term._ztermResizeDebounceTimer, null, 'resize debounce timer cleared');
-    assert.equal(tab.term._ztermPostReplayFitTimer, null, 'post-replay fit timer cleared');
-    assert.equal(tab.term._ztermInitFitTimer, null, 'init fit timer cleared');
-    assert.equal(tab.term._ztermFallbackResizeTimer, null, 'fallback resize timer cleared');
+    assert.equal(closedTerm._ztermResizeDebounceTimer, null, 'resize debounce timer cleared');
+    assert.equal(closedTerm._ztermPostReplayFitTimer, null, 'post-replay fit timer cleared');
+    assert.equal(closedTerm._ztermInitFitTimer, null, 'init fit timer cleared');
+    assert.equal(closedTerm._ztermFallbackResizeTimer, null, 'fallback resize timer cleared');
     assert.ok(clearedAlt.includes('local_t'), 'highlight stream cleared on closeTab');
     assert.equal(win32Input.isGated('local_t'), false, 'win32 gate cleared on closeTab');
     assert.equal(ctx.ptyBuffers['local_t'], undefined, 'ptyBuffers cleared on closeTab');
@@ -226,4 +230,75 @@ test('xterm-smooth-cursor dispose cancels a pending requestAnimationFrame contin
         globalThis.requestAnimationFrame = origRaf;
         globalThis.cancelAnimationFrame = origCancel;
     }
+});
+
+test('addPaneRelativeTo and _moveTerminalToTab disconnect single-wrap ResizeObservers before DOM removal', () => {
+    const ctx = loadVm();
+    class TrackRO {
+        constructor() { this.disconnected = false; }
+        observe() {}
+        disconnect() { this.disconnected = true; }
+    }
+    ctx.ResizeObserver = TrackRO;
+
+    const tab = wiredTab(ctx, 'tab_split_ro', 'local_ro1', 'hi\n');
+    const oldWrap = ctx.document.getElementById('wrap_' + tab.id);
+    assert.ok(oldWrap && oldWrap._resizeObserver, 'single tab wrap has ResizeObserver');
+    assert.equal(oldWrap._resizeObserver.disconnected, false);
+
+    ctx.TabManager.addPaneRelativeTo(tab, 'r');
+    assert.equal(oldWrap._resizeObserver.disconnected, true, 'addPaneRelativeTo disconnects wrap ResizeObserver before removing wrap');
+
+    // Cross-tab drag of single tab onto another single tab disconnects both wraps.
+    const src = wiredTab(ctx, 'tab_drag_src', 'local_src', 's\n');
+    const tgt = wiredTab(ctx, 'tab_drag_tgt', 'local_tgt', 't\n');
+    const srcWrap = ctx.document.getElementById('wrap_' + src.id);
+    const tgtWrap = ctx.document.getElementById('wrap_' + tgt.id);
+    assert.ok(srcWrap._resizeObserver && tgtWrap._resizeObserver);
+    ctx.TabManager._moveTerminalToTab(src.id, tgt.id, 'r', null);
+    assert.equal(srcWrap._resizeObserver.disconnected, true, 'source wrap ResizeObserver disconnected on drag');
+    assert.equal(tgtWrap._resizeObserver.disconnected, true, 'target wrap ResizeObserver disconnected on drag');
+});
+
+test('reconnectTab with clearOnConnect clears _inkObserverTerm and _inkObserverAdapter so disposed Terminal is not retained', () => {
+    const ctx = loadVm();
+    const tab = wiredTab(ctx, 'tab_ink_rec', 'ssh_ink_1', 'hi\n', {
+        type: 'ssh', host: '10.0.0.2', port: 22, user: 'root', sshProfileId: 'p_ink',
+    });
+    ctx.TabManager.sshProfiles = [{ id: 'p_ink', clearOnConnect: true }];
+    const oldTerm = tab.term;
+    tab._inkObserver = { feed() {} };
+    tab._inkObserverAdapter = { id: 'old-adapter' };
+    tab._inkObserverTerm = oldTerm;
+    tab._inkWrites = [];
+
+    ctx.TabManager.reconnectTab(tab.id);
+    assert.equal(oldTerm.disposed, true);
+    assert.equal(tab.term, null);
+    assert.equal(tab._inkObserver, null, '_inkObserver cleared on dispose');
+    assert.equal(tab._inkObserverAdapter, null, '_inkObserverAdapter cleared on dispose');
+    assert.equal(tab._inkObserverTerm, null, '_inkObserverTerm cleared so disposed Terminal is not retained');
+    assert.equal(tab._inkWrites, null, '_inkWrites cleared on dispose');
+});
+
+test('closing a split tab right after _maximizePane suppresses disposed fit and stray pty-resize', () => {
+    const ctx = loadVm();
+    const { tab, p1 } = wiredSplitTab(ctx, 'tab_max_close', 'local_m1', 'a\n', 'local_m2', 'b\n');
+    const keep = wiredTab(ctx, 'tab_keep_max', 'local_km', 'k\n');
+    ctx.__tq.advance(500);
+
+    // Arm _maximizePane's 220ms timer, then close the split tab immediately.
+    ctx.TabManager._maximizePane(tab.id, p1.id);
+    const p1Term = p1.term;
+    const sentBefore = ctx.__sends.length;
+    ctx.TabManager.closeTab(tab.id);
+    ctx.__tq.advance(2000);
+
+    assert.equal(p1.fitAddon, null, 'split pane fitAddon nulled on closeTab');
+    assert.equal(p1.tabId, null, 'split pane tabId nulled on closeTab');
+    assert.equal(p1Term._ztermDisposed, true, 'split pane term marked disposed');
+    assert.equal(p1Term.disposed, true, 'split pane term disposed');
+    const stray = ctx.__sends.slice(sentBefore).filter(s => s.cmd === 'pty-resize' && (s.payload?.tabId === 'local_m1' || s.payload?.tabId === 'local_m2'));
+    assert.equal(stray.length, 0, 'closed split tab emits no stray pty-resize from _maximizePane timer');
+    assert.equal(keep.term.disposed, false);
 });

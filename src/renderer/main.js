@@ -51,8 +51,13 @@ function _applyMaximizeState(maximized) {
 // Update the maximize/restore icon when the window state changes
 ipcRenderer.on('window-state-changed', (event, { maximized }) => {
     // The button path states the post-toggle fact: retire any in-flight
-    // native-state query so a stale pre-toggle answer cannot overwrite it.
+    // native-state query and cancel any pending trailing resize probe so a
+    // stale answer cannot overwrite or redundantly re-query it.
     _maxSyncSeq++;
+    if (typeof _syncMaximizeStateFromWindow === 'function' && _syncMaximizeStateFromWindow._timer) {
+        if (typeof clearTimeout === 'function') clearTimeout(_syncMaximizeStateFromWindow._timer);
+        _syncMaximizeStateFromWindow._timer = null;
+    }
     _applyMaximizeState(maximized);
 });
 
@@ -86,8 +91,8 @@ function _syncMaximizeStateFromWindow() {
     const THROTTLE_MS = 100;
     const now = Date.now();
     const last = _syncMaximizeStateFromWindow._lastRunAt || 0;
-    const remaining = THROTTLE_MS - (now - last);
-    if (remaining <= 0) {
+    const elapsed = now - last;
+    if (elapsed < 0 || elapsed >= THROTTLE_MS) {
         if (_syncMaximizeStateFromWindow._timer) {
             clearTimeout(_syncMaximizeStateFromWindow._timer);
             _syncMaximizeStateFromWindow._timer = null;
@@ -95,6 +100,7 @@ function _syncMaximizeStateFromWindow() {
         _syncMaximizeStateFromWindow._lastRunAt = now;
         runQuery();
     } else if (!_syncMaximizeStateFromWindow._timer) {
+        const remaining = THROTTLE_MS - elapsed;
         _syncMaximizeStateFromWindow._timer = setTimeout(() => {
             _syncMaximizeStateFromWindow._timer = null;
             _syncMaximizeStateFromWindow._lastRunAt = Date.now();
@@ -111,13 +117,17 @@ ipcRenderer.on('window-shown', () => _syncMaximizeStateFromWindow());
 // so dynamically created inputs (login script rows, rename fields, etc.) cannot trigger browser-style suggestion popups
 function _isTerminalRenderSubtree(node) {
     // Walk parentElement (fake DOMs in unit tests may not implement .closest()).
-    // xterm's helper textarea sits directly inside .xterm (sibling of these
-    // render subtrees), so skipping them avoids O(N) querySelectorAll scans on
-    // terminal DOM/canvas churn without missing .xterm-helper-textarea.
+    // Vendored xterm.js mounts `.xterm-helpers > textarea.xterm-helper-textarea`
+    // INSIDE `.xterm-screen`, so `.xterm-screen` MUST NOT be skipped here —
+    // scanning it once at Terminal.open() applies autocomplete="off" to the
+    // helper textarea, while skipping `.xterm-rows`, `.xterm-viewport`,
+    // `.xterm-decoration-container`, and `<canvas>` nodes still eliminates all
+    // per-frame DOM/canvas churn.
     for (let cur = node; cur; cur = cur.parentElement) {
+        if (cur.tagName === 'CANVAS') return true;
         const cl = cur.classList;
         if (cl && typeof cl.contains === 'function'
-            && (cl.contains('xterm-rows') || cl.contains('xterm-screen') || cl.contains('xterm-viewport'))) {
+            && (cl.contains('xterm-rows') || cl.contains('xterm-viewport') || cl.contains('xterm-decoration-container'))) {
             return true;
         }
     }
@@ -204,13 +214,19 @@ function saveConfig() {
         sig = cfgPrefix + JSON.stringify(tabs);
     } catch (e) {}
     if (!force && sig !== null) {
-        if (sig === saveConfig._lastSavedJson) return Promise.resolve();
         if (sig === saveConfig._inflightSig && saveConfig._inflight) return saveConfig._inflight;
+        // Only short-circuit against _lastSavedJson when NO write is in flight;
+        // otherwise an A -> B (in-flight) -> A sequence would skip saving A and
+        // let the older in-flight B overwrite disk.
+        if ((saveConfig._inflightCount || 0) === 0 && sig === saveConfig._lastSavedJson) {
+            return Promise.resolve();
+        }
     }
     const seq = (saveConfig._seq || 0) + 1;
     saveConfig._seq = seq;
     // Save the current state even when there is no content / all tabs are closed, otherwise stale lastTabs would resurrect closed tabs
     // invoke waits until the Rust side has written to disk (save_last_tabs flushes synchronously), so calling it before quit guarantees persistence
+    saveConfig._inflightCount = (saveConfig._inflightCount || 0) + 1;
     const saving = ipcRenderer.invoke('save-last-tabs', tabs);
     if (sig !== null) {
         saveConfig._inflightSig = sig;
@@ -219,6 +235,7 @@ function saveConfig() {
     // Observe background failures without converting the promise returned to
     // quit/update callers into a successful save.
     saving.then(() => {
+        saveConfig._inflightCount = Math.max(0, (saveConfig._inflightCount || 1) - 1);
         if (sig !== null && seq >= (saveConfig._lastSavedSeq || 0)) {
             saveConfig._lastSavedSeq = seq;
             saveConfig._lastSavedJson = sig;
@@ -228,6 +245,7 @@ function saveConfig() {
             saveConfig._inflightSig = null;
         }
     }, e => {
+        saveConfig._inflightCount = Math.max(0, (saveConfig._inflightCount || 1) - 1);
         if (saveConfig._inflight === saving) {
             saveConfig._inflight = null;
             saveConfig._inflightSig = null;
