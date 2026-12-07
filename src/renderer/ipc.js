@@ -1112,6 +1112,7 @@ ipcRenderer.on('sftp-cwd-follow-unavailable', (event, { tabId, rendererId, reaso
 ipcRenderer.on('pty-exit', (event, { tabId }) => {
     _resetCaretFilterById(tabId);
     clearAlternateScreen(tabId);
+    globalThis.__win32Input?.clearGated?.(tabId);
     if (TabManager._consumeClosed(tabId)) {
         return;
     }

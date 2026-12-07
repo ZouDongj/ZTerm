@@ -54,6 +54,35 @@ function _slideStripTab(el, delta, fill) {
     } catch (e) {}
 }
 
+// Clean up per-backend-session renderer caches when a session is torn down or
+// replaced (closeTab, _closePane, _exitSplit, reconnectTab, _reconnectPane).
+function _cleanupBackendSessionState(backendId) {
+    if (!backendId) return;
+    delete ptyBuffers[backendId];
+    if (typeof clearAlternateScreen === 'function') clearAlternateScreen(backendId);
+    globalThis.__win32Input?.clearGated?.(backendId);
+}
+
+// Unified teardown for an owner's terminal (delegates to terminal.js's
+// _disposeTerminal when loaded; keeps a safe inline fallback for minimal
+// test harnesses that load tabs.js alone).
+function _disposeOwnerTerminal(owner, explicitTerm) {
+    const term = explicitTerm || (owner && owner.term);
+    if (!term) return;
+    if (typeof _disposeTerminal === 'function') {
+        _disposeTerminal(owner, term);
+        return;
+    }
+    try {
+        if (typeof _releaseSearchOwner === 'function') _releaseSearchOwner(term);
+        if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(term);
+        if (owner && owner._smoothCursor) { owner._smoothCursor.dispose(); owner._smoothCursor = null; }
+        term._cursorStyleDefaults?.dispose?.();
+        term._cursorStyleDefaults = null;
+        term.dispose();
+    } catch (e) {}
+}
+
 // Look up loginScripts from the SSH profile
 function _getLoginScripts(tab, pane) {
     const profileId = (pane && pane._sshProfileId) || tab.sshProfileId;
@@ -1595,6 +1624,8 @@ const TabManager = {
                     }
                 }
             }
+            if (typeof _clearTabResizeTimers === 'function') _clearTabResizeTimers(tab);
+            else if (tab._resizeSettleTimer) { clearTimeout(tab._resizeSettleTimer); tab._resizeSettleTimer = null; }
             if (tab.splitRoot) {
                 getAllPanes(tab).forEach((p, i) => {
                     // Claimed-session teardown at the deferred removal (the
@@ -1604,17 +1635,22 @@ const TabManager = {
                     if (p.tabId) {
                         this._markClosed(p.tabId);
                         _cancelSshAttemptOf(p, p.tabId);
-                        delete ptyBuffers[p.tabId];
+                        _cleanupBackendSessionState(p.tabId);
                     }
                     // Disconnect pane-body resize observers before dropping
                     // the split subtree — Blink keeps observed nodes (and
                     // their whole DOM subtrees, canvases included) alive.
                     const body = document.getElementById('pane-body_' + p.id);
                     if (body && body._resizeObserver) body._resizeObserver.disconnect();
-                    // Stagger per-pane term.dispose like the tab-level
-                    // stagger: a split tab closing must not fire N WebGL
-                    // context teardowns in one task.
-                    if (p.term) setTimeout(() => { try { if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(p.term); p._smoothCursor?.dispose(); p._smoothCursor = null; p.term._cursorStyleDefaults?.dispose?.(); p.term._cursorStyleDefaults = null; p.term.dispose(); } catch(e) {} }, i * 80);
+                    // Release search references and fit/resize timers at once,
+                    // while staggering WebGL + term.dispose so closing a split
+                    // tab does not fire N GPU teardowns in one task.
+                    if (p.term) {
+                        const closingTerm = p.term;
+                        if (typeof _releaseSearchOwner === 'function') _releaseSearchOwner(closingTerm);
+                        if (typeof _clearTerminalTimers === 'function') _clearTerminalTimers(closingTerm);
+                        setTimeout(() => { _disposeOwnerTerminal(p, closingTerm); }, i * 80);
+                    }
                 });
                 const split = document.getElementById('split_' + id);
                 if (split) split.remove();
@@ -1628,9 +1664,9 @@ const TabManager = {
                 if (tab.tabId) {
                     this._markClosed(tab.tabId);
                     _cancelSshAttemptOf(tab, tab.tabId);
-                    delete ptyBuffers[tab.tabId];
+                    _cleanupBackendSessionState(tab.tabId);
                 }
-                if (tab.term) try { if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(tab.term); tab._smoothCursor?.dispose(); tab._smoothCursor = null; tab.term._cursorStyleDefaults?.dispose?.(); tab.term._cursorStyleDefaults = null; tab.term.dispose(); } catch(e) {}
+                if (tab.term) _disposeOwnerTerminal(tab);
             }
             this.render();
             // Correct activeId regardless of wasActive: a BACKGROUND tab
@@ -1726,19 +1762,22 @@ const TabManager = {
                     if (!tab._contentCols && Number.isInteger(tab.term.cols) && tab.term.cols >= 2) tab._contentCols = tab.term.cols;
                     if (!tab._contentRows && Number.isInteger(tab.term.rows) && tab.term.rows >= 1) tab._contentRows = tab.term.rows;
                 }
-                try { if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(tab.term); tab._smoothCursor?.dispose(); tab._smoothCursor = null; tab.term._cursorStyleDefaults?.dispose?.(); tab.term._cursorStyleDefaults = null; tab.term.dispose(); } catch(e) {}; tab.term = null; tab.fitAddon = null;
+                _disposeOwnerTerminal(tab);
+                tab.term = null;
+                tab.fitAddon = null;
             }
             // Reset at display teardown, before any new-session output arrives.
             tab._altScreen = false;
             const wrap = document.getElementById('wrap_' + id);
             if (wrap) { if (wrap._resizeObserver) wrap._resizeObserver.disconnect(); wrap.remove(); }
-            // Explicitly release ptyBuffers (the old tabId is never reused by a new connection; otherwise buffers pile up 1MB+)
-            if (tab.tabId) delete ptyBuffers[tab.tabId];
         } else if (tab.term) {
             // Keep content: write a separator line and scroll to bottom so the user sees the notice
             tab.term.write('\r\n\x1b[2m─────── 重新连接中… ───────\x1b[0m\r\n');
             try { tab.term.scrollToBottom(); } catch(e) {}
         }
+        // Release caches for the retired backend id regardless of clearOnConnect
+        // (the old tabId is discarded below and can never be reused).
+        _cleanupBackendSessionState(tab.tabId);
         tab.tabId = null;
         tab.connected = false;
         this.render();
@@ -1814,18 +1853,20 @@ const TabManager = {
         // display address.
         _cancelSshAttemptOf(pane, pane.tabId, 'ssh-disconnect');
         if (_clearOnConnect(tab, pane)) {
-            if (pane.term) { try { if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(pane.term); pane._smoothCursor?.dispose(); pane._smoothCursor = null; pane.term._cursorStyleDefaults?.dispose?.(); pane.term._cursorStyleDefaults = null; pane.term.dispose(); } catch(e) {}; pane.term = null; pane.fitAddon = null; }
+            if (pane.term) { _disposeOwnerTerminal(pane); pane.term = null; pane.fitAddon = null; }
             // A kept terminal retains its gate; a cleared terminal starts normal.
             pane._altScreen = false;
             const body = document.getElementById('pane-body_' + pane.id);
-            if (body) body.innerHTML = '';
-            // Explicitly release ptyBuffers
-            if (pane.tabId) delete ptyBuffers[pane.tabId];
+            if (body) {
+                if (body._resizeObserver) { body._resizeObserver.disconnect(); body._resizeObserver = null; }
+                body.innerHTML = '';
+            }
         } else if (pane.term) {
             // Keep content: write a separator line and scroll to bottom
             pane.term.write('\r\n\x1b[2m─────── 重新连接中… ───────\x1b[0m\r\n');
             try { pane.term.scrollToBottom(); } catch(e) {}
         }
+        _cleanupBackendSessionState(pane.tabId);
         pane.tabId = null;
         // Aggregated connected state (same semantic as the ipc.js pane
         // branches): reconnecting ONE pane must not mark the whole split tab
@@ -2948,7 +2989,7 @@ const TabManager = {
         if (pane.tabId) {
             this._markClosed(pane.tabId);
             _cancelSshAttemptOf(pane, pane.tabId);
-            delete ptyBuffers[pane.tabId]; // prevent permanent buffer leaks (a closed pane is never wired again)
+            _cleanupBackendSessionState(pane.tabId);
         } else {
             // Pending-creation cancellation at initiation: a pane without a
             // backend yet may still have its SSH attempt in flight. Cancel it
@@ -2958,7 +2999,7 @@ const TabManager = {
             // by the pty-created handler.)
             _cancelSshAttemptOf(pane, null);
         }
-        if (pane.term) try { if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(pane.term); pane._smoothCursor?.dispose(); pane._smoothCursor = null; pane.term._cursorStyleDefaults?.dispose?.(); pane.term._cursorStyleDefaults = null; pane.term.dispose(); } catch(e) {}
+        if (pane.term) _disposeOwnerTerminal(pane);
         // Disconnect the dying pane's body observer NOW: every path the
         // deferred removal fans into (survivors re-render, collapse via
         // _exitSplit, whole-tab closeTab) iterates only SURVIVING panes, so
@@ -3631,6 +3672,8 @@ const TabManager = {
     },
 
     _exitSplit(tab) {
+        if (typeof _clearTabResizeTimers === 'function') _clearTabResizeTimers(tab);
+        else if (tab._resizeSettleTimer) { clearTimeout(tab._resizeSettleTimer); tab._resizeSettleTimer = null; }
         const all = getAllPanes(tab);
         const fp = all[0];
         all.forEach((p, i) => {
@@ -3639,8 +3682,9 @@ const TabManager = {
                 this._markClosed(p.tabId);
                 // Attempt identity carries the pending cancel — see _closePane.
                 _cancelSshAttemptOf(p, p.tabId);
+                _cleanupBackendSessionState(p.tabId);
             }
-            if (i > 0 && p.term) try { if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(p.term); p._smoothCursor?.dispose(); p._smoothCursor = null; p.term._cursorStyleDefaults?.dispose?.(); p.term._cursorStyleDefaults = null; p.term.dispose(); } catch(e) {}
+            if (i > 0 && p.term) _disposeOwnerTerminal(p);
         });
         // Sync all tab fields from the surviving pane — otherwise tab.type/host/user etc. keep the old tab's type
         // (e.g. an SSH tab exits split leaving a local pane but stays marked SSH: after restart it would really connect via SSH with a mismatched pane name)

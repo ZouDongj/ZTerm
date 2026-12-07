@@ -266,9 +266,50 @@ function _fitActiveTabSync() {
 // backend stuck at the old size (nvim UI garbled after splitting). Re-fit and explicitly
 // report the size once after 320ms. The fit goes through _fitTermSync so a settle that
 // still corrects the grid (dock open/close ±1 column) repaints in the same frame too.
-function _scheduleSettleResize(tab) {
+function _clearTabResizeTimers(tab) {
+    if (!tab || !tab._resizeSettleTimer) return;
     clearTimeout(tab._resizeSettleTimer);
+    tab._resizeSettleTimer = null;
+}
+
+function _clearTerminalTimers(term) {
+    if (!term) return;
+    for (const key of ['_ztermPostReplayFitTimer', '_ztermInitFitTimer', '_ztermFallbackResizeTimer', '_ztermResizeDebounceTimer']) {
+        if (term[key]) {
+            clearTimeout(term[key]);
+            term[key] = null;
+        }
+    }
+}
+
+// Single authoritative teardown for a terminal instance (tab close, pane close,
+// reconnect clear, split exit). Releases global search strong references,
+// cancels all pending fit/resize timers, detaches WebGL + smooth-cursor +
+// cursor-style listeners, and disposes the xterm instance.
+function _disposeTerminal(owner, explicitTerm) {
+    const term = explicitTerm || (owner && owner.term) || (owner && typeof owner.dispose === 'function' ? owner : null);
+    if (!term) return;
+    _releaseSearchOwner(term);
+    _clearTerminalTimers(term);
+    try {
+        if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(term);
+        if (owner && owner._smoothCursor) {
+            owner._smoothCursor.dispose();
+            owner._smoothCursor = null;
+        }
+        if (term._cursorStyleDefaults) {
+            term._cursorStyleDefaults.dispose?.();
+            term._cursorStyleDefaults = null;
+        }
+        if (typeof term.dispose === 'function') term.dispose();
+    } catch (e) {}
+}
+
+function _scheduleSettleResize(tab) {
+    _clearTabResizeTimers(tab);
     tab._resizeSettleTimer = setTimeout(() => {
+        tab._resizeSettleTimer = null;
+        if (typeof TabManager !== 'undefined' && TabManager._closingTabs?.has(tab.id)) return;
         if (tab.splitRoot) {
             getAllPanes(tab).forEach(p => {
                 if (p.term && p.fitAddon) {
@@ -1632,21 +1673,27 @@ function wireTerminal(tab, tabId) {
     _wireViewportVisibilitySync();
 
     function applyFit() {
+        if (_isTermDisposed(term) || tab.term !== term) return;
         if (_spannerDrag || TabManager._maximizing) return;
         _fitWithScroll(tab.term, fitAddon, inner);
     }
 
     // First fit: wait for DOM layout to settle; later size changes are covered by setupWrapResizeObserver
-    setTimeout(applyFit, 50);
+    term._ztermInitFitTimer = setTimeout(() => {
+        term._ztermInitFitTimer = null;
+        applyFit();
+    }, 50);
 
     setupWrapResizeObserver(wrap, tab);
 
-    let _resizeDebounce = null;
     term.onResize(({ cols, rows }) => {
+        if (_isTermDisposed(term)) return;
         if (TabManager._maximizing) return;
         if (TabManager._layoutTime && (Date.now() - TabManager._layoutTime) < 300) return;
-        clearTimeout(_resizeDebounce);
-        _resizeDebounce = setTimeout(() => {
+        clearTimeout(term._ztermResizeDebounceTimer);
+        term._ztermResizeDebounceTimer = setTimeout(() => {
+            term._ztermResizeDebounceTimer = null;
+            if (_isTermDisposed(term)) return;
             // Owner resolved at FIRE time: the terminal may have migrated to
             // another wrapper during the debounce window, and a closure-captured
             // tabId would send the size to a dead or foreign session
@@ -1655,7 +1702,8 @@ function wireTerminal(tab, tabId) {
     });
 
     // Fallback resize after 1s — covers slow-starting shells that missed the initial resize
-    setTimeout(() => {
+    term._ztermFallbackResizeTimer = setTimeout(() => {
+        term._ztermFallbackResizeTimer = null;
         if (term && !_isTermDisposed(term) && !term._ztermReplayPending && !term._ztermNeedsPostReplayFit && term.cols && term.rows) {
             _sendResizeForTerm(term, term.cols, term.rows);
         }
@@ -1892,6 +1940,7 @@ function wireTerminalToPane(tab, pane) {
     _wireViewportVisibilitySync();
 
     function applyFit(retries = 10) {
+        if (_isTermDisposed(term) || pane.term !== term) return;
         // _windowResizing: suppress fit (and the immediate resize report)
         // while the window is being drag-resized — this observer replaced the
         // guarded one _renderSplit installed, so it must honor the same
@@ -1903,7 +1952,11 @@ function wireTerminalToPane(tab, pane) {
         if (_spannerDrag || TabManager._maximizing || _windowResizing || _sftpAnimating) return;
         if (retries <= 0) return;
         if (bodyEl.clientWidth === 0 || bodyEl.clientHeight === 0) {
-            setTimeout(() => applyFit(retries - 1), 50);
+            clearTimeout(term._ztermInitFitTimer);
+            term._ztermInitFitTimer = setTimeout(() => {
+                term._ztermInitFitTimer = null;
+                applyFit(retries - 1);
+            }, 50);
             return;
         }
         _fitWithScroll(pane.term, fitAddon, bodyEl);
@@ -1919,7 +1972,10 @@ function wireTerminalToPane(tab, pane) {
     }
 
     // Wait for the CSS transition (200ms) to finish before the initial fit, to avoid measuring an intermediate size
-    setTimeout(() => applyFit(), 300);
+    term._ztermInitFitTimer = setTimeout(() => {
+        term._ztermInitFitTimer = null;
+        applyFit();
+    }, 300);
 
     // Disconnect any previous ResizeObserver on this body to avoid double-fit
     if (bodyEl._resizeObserver) { bodyEl._resizeObserver.disconnect(); }
@@ -1935,13 +1991,15 @@ function wireTerminalToPane(tab, pane) {
     observer.observe(bodyEl);
     bodyEl._resizeObserver = observer;
 
-    let _resizeDebounce = null;
     term.onResize(({ cols, rows }) => {
+        if (_isTermDisposed(term)) return;
         if (TabManager._maximizing) return;
         // Intermediate sizes during the split layout animation (200ms) are not sent; send once the animation has settled
         if (TabManager._layoutTime && (Date.now() - TabManager._layoutTime) < 300) return;
-        clearTimeout(_resizeDebounce);
-        _resizeDebounce = setTimeout(() => {
+        clearTimeout(term._ztermResizeDebounceTimer);
+        term._ztermResizeDebounceTimer = setTimeout(() => {
+            term._ztermResizeDebounceTimer = null;
+            if (_isTermDisposed(term)) return;
             // Owner resolved at FIRE time: extract/drag migration may have moved
             // this terminal onto another wrapper during the debounce window
             _sendResizeForTerm(term, cols, rows);
@@ -2176,6 +2234,21 @@ function _searchOptions() {
 // a bogus "0/N".
 function _formatSearchCount(r) {
     return (r && r.resultCount > 0 && r.resultIndex >= 0) ? `${r.resultIndex + 1}/${r.resultCount}` : '';
+}
+// Releases global search strong references when `term` is being disposed so a
+// closed or reconnected Terminal (scrollback, addons, detached DOM) is not
+// retained until a later search runs.
+function _releaseSearchOwner(term) {
+    if (!term) return;
+    if (_searchSelection && _searchSelection.term === term) {
+        _searchSelection = null;
+    }
+    if (_searchOwnerTerm === term) {
+        _searchOwnerTerm = null;
+        _searchLastQuery = '';
+        const countEl = typeof document !== 'undefined' ? document.getElementById('search-count') : null;
+        if (countEl) countEl.textContent = '';
+    }
 }
 // Clears every trace of the current query: the counter, the decorations and
 // the SEARCH-OWNED selection on the OWNING terminal (which may no longer be

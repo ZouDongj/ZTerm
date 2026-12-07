@@ -56,8 +56,9 @@
     const gatedSessions = new Set();
     function markGated(tabId) { if (tabId) gatedSessions.add(tabId); }
     function isGated(tabId) { return gatedSessions.has(tabId); }
+    function clearGated(tabId) { if (tabId) gatedSessions.delete(tabId); }
 
-    const api = { encodeWin32Key, ctrlJSequence, isCtrlJ, markGated, isGated };
+    const api = { encodeWin32Key, ctrlJSequence, isCtrlJ, markGated, isGated, clearGated };
     root.__win32Input = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
 }(typeof globalThis !== 'undefined' ? globalThis : this));

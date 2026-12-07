@@ -1208,6 +1208,23 @@
       scheduleContinuation();
     }
 
+    let continuationHandle = null;
+    let continuationKind = null;
+
+    function cancelContinuation() {
+      if (continuationHandle === null) return;
+      const handle = continuationHandle;
+      const kind = continuationKind;
+      continuationHandle = null;
+      continuationKind = null;
+      continuationQueued = false;
+      if (kind === 'raf' && typeof root.cancelAnimationFrame === 'function') {
+        try { root.cancelAnimationFrame(handle); } catch (e) {}
+      } else if (kind === 'timeout' && typeof root.clearTimeout === 'function') {
+        try { root.clearTimeout(handle); } catch (e) {}
+      }
+    }
+
     function scheduleContinuation() {
       if (disposed || continuationQueued || diagnostic.held) return;
       continuationQueued = true;
@@ -1218,13 +1235,10 @@
       // restores the full ~13, one draw per vsync. Fallbacks keep
       // non-browser (test) environments on a microtask path, where synthetic
       // clocks cannot pump real timers.
-      const raf = typeof root.requestAnimationFrame === 'function'
-        ? root.requestAnimationFrame.bind(root)
-        : typeof root.queueMicrotask === 'function'
-          ? function (callback) { root.queueMicrotask(callback); }
-          : function (callback) { root.setTimeout(callback, 16); };
-      raf(function () {
+      const run = function () {
         continuationQueued = false;
+        continuationHandle = null;
+        continuationKind = null;
         if (disposed || diagnostic.held) return;
         instrumentation.continuationRequests += 1;
         if (typeof root.requestAnimationFrame === 'function') {
@@ -1251,7 +1265,18 @@
           }
         }
         renderer._requestRedrawViewport();
-      });
+      };
+      if (typeof root.requestAnimationFrame === 'function') {
+        continuationKind = 'raf';
+        continuationHandle = root.requestAnimationFrame(run);
+      } else if (typeof root.queueMicrotask === 'function') {
+        continuationKind = 'microtask';
+        continuationHandle = null;
+        root.queueMicrotask(run);
+      } else {
+        continuationKind = 'timeout';
+        continuationHandle = root.setTimeout(run, 16);
+      }
     }
 
     function readCursor() {
@@ -1862,6 +1887,7 @@
       dispose() {
         if (disposed) return;
         disposed = true;
+        cancelContinuation();
         postParse?.reset('dispose');
         diagnostic.held = false;
         diagnostic.remaining = 0;
