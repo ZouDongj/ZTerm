@@ -34,7 +34,7 @@ window.electronAPI = {
         // took within the window (search bar, rename input, ...).
         _scheduleTerminalFocus(_activeTerminalTerm, 200, true);
     },
-    close: () => { saveConfig(); ipcRenderer.send('window-close'); },
+    close: () => { saveConfig({ force: true }); ipcRenderer.send('window-close'); },
 };
 
 // Shared applier for the maximize/restore presentation (button glyph + window
@@ -65,15 +65,42 @@ ipcRenderer.on('window-state-changed', (event, { maximized }) => {
 // presentation is synced here; window management behavior is untouched.
 let _maxSyncSeq = 0;
 function _syncMaximizeStateFromWindow() {
-    const tauriWindow = (window.__TAURI__ && window.__TAURI__.window) || null;
-    if (!tauriWindow || typeof tauriWindow.getCurrentWindow !== 'function') return;
-    let win = null;
-    try { win = tauriWindow.getCurrentWindow(); } catch (e) { return; }
-    if (!win || typeof win.isMaximized !== 'function') return;
-    const seq = ++_maxSyncSeq; // only the latest query may apply its answer
-    Promise.resolve(win.isMaximized())
-        .then(m => { if (seq === _maxSyncSeq) _applyMaximizeState(!!m); })
-        .catch(() => {});
+    const runQuery = () => {
+        const tauriWindow = (window.__TAURI__ && window.__TAURI__.window) || null;
+        if (!tauriWindow || typeof tauriWindow.getCurrentWindow !== 'function') return;
+        let win = null;
+        try { win = tauriWindow.getCurrentWindow(); } catch (e) { return; }
+        if (!win || typeof win.isMaximized !== 'function') return;
+        const seq = ++_maxSyncSeq; // only the latest query may apply its answer
+        Promise.resolve(win.isMaximized())
+            .then(m => { if (seq === _maxSyncSeq) _applyMaximizeState(!!m); })
+            .catch(() => {});
+    };
+    // Leading + trailing 100ms throttle collapses 144Hz drag-resize floods into
+    // bounded IPC while keeping Win+Up / double-click / window-shown instant on
+    // the leading edge. Falls back to direct execution in timer-less test VMs.
+    if (typeof setTimeout !== 'function') {
+        runQuery();
+        return;
+    }
+    const THROTTLE_MS = 100;
+    const now = Date.now();
+    const last = _syncMaximizeStateFromWindow._lastRunAt || 0;
+    const remaining = THROTTLE_MS - (now - last);
+    if (remaining <= 0) {
+        if (_syncMaximizeStateFromWindow._timer) {
+            clearTimeout(_syncMaximizeStateFromWindow._timer);
+            _syncMaximizeStateFromWindow._timer = null;
+        }
+        _syncMaximizeStateFromWindow._lastRunAt = now;
+        runQuery();
+    } else if (!_syncMaximizeStateFromWindow._timer) {
+        _syncMaximizeStateFromWindow._timer = setTimeout(() => {
+            _syncMaximizeStateFromWindow._timer = null;
+            _syncMaximizeStateFromWindow._lastRunAt = Date.now();
+            runQuery();
+        }, remaining);
+    }
 }
 window.addEventListener('resize', _syncMaximizeStateFromWindow);
 ipcRenderer.on('window-shown', () => _syncMaximizeStateFromWindow());
@@ -82,6 +109,20 @@ ipcRenderer.on('window-shown', () => _syncMaximizeStateFromWindow());
 // WebView2 autofill is already disabled in the main process (general_autofill_enabled(false));
 // this adds a second layer: turn off autocomplete/autocorrect/spellcheck on all inputs,
 // so dynamically created inputs (login script rows, rename fields, etc.) cannot trigger browser-style suggestion popups
+function _isTerminalRenderSubtree(node) {
+    // Walk parentElement (fake DOMs in unit tests may not implement .closest()).
+    // xterm's helper textarea sits directly inside .xterm (sibling of these
+    // render subtrees), so skipping them avoids O(N) querySelectorAll scans on
+    // terminal DOM/canvas churn without missing .xterm-helper-textarea.
+    for (let cur = node; cur; cur = cur.parentElement) {
+        const cl = cur.classList;
+        if (cl && typeof cl.contains === 'function'
+            && (cl.contains('xterm-rows') || cl.contains('xterm-screen') || cl.contains('xterm-viewport'))) {
+            return true;
+        }
+    }
+    return false;
+}
 function _disableFormEnhancements(root) {
     // The guard must reach the ROOT itself too: a MutationObserver record can
     // hand over the input/textarea node DIRECTLY (no descendants), and a
@@ -99,8 +140,9 @@ function _disableFormEnhancements(root) {
 }
 new MutationObserver(muts => {
     for (const m of muts) {
+        if (m.target && _isTerminalRenderSubtree(m.target)) continue;
         for (const n of m.addedNodes) {
-            if (n.nodeType === 1) _disableFormEnhancements(n);
+            if (n.nodeType === 1 && !_isTerminalRenderSubtree(n)) _disableFormEnhancements(n);
         }
     }
 }).observe(document.documentElement, { childList: true, subtree: true });
@@ -152,12 +194,49 @@ function saveConfig() {
             }
             return entry;
         });
+    // Skip redundant disk writes when the serialized snapshot has not changed
+    // since the last successful save (or matches an in-flight write). Quit /
+    // close callers pass `{ force: true }` to guarantee an explicit flush.
+    const force = Boolean(arguments[0] && arguments[0].force);
+    let sig = null;
+    try {
+        const cfgPrefix = typeof CONFIG_FILE === 'string' ? CONFIG_FILE + '\0' : '';
+        sig = cfgPrefix + JSON.stringify(tabs);
+    } catch (e) {}
+    if (!force && sig !== null) {
+        if (sig === saveConfig._lastSavedJson) return Promise.resolve();
+        if (sig === saveConfig._inflightSig && saveConfig._inflight) return saveConfig._inflight;
+    }
+    const seq = (saveConfig._seq || 0) + 1;
+    saveConfig._seq = seq;
     // Save the current state even when there is no content / all tabs are closed, otherwise stale lastTabs would resurrect closed tabs
     // invoke waits until the Rust side has written to disk (save_last_tabs flushes synchronously), so calling it before quit guarantees persistence
     const saving = ipcRenderer.invoke('save-last-tabs', tabs);
+    if (sig !== null) {
+        saveConfig._inflightSig = sig;
+        saveConfig._inflight = saving;
+    }
     // Observe background failures without converting the promise returned to
     // quit/update callers into a successful save.
-    saving.catch(e => console.error('[saveConfig]', e));
+    saving.then(() => {
+        if (sig !== null && seq >= (saveConfig._lastSavedSeq || 0)) {
+            saveConfig._lastSavedSeq = seq;
+            saveConfig._lastSavedJson = sig;
+        }
+        if (saveConfig._inflight === saving) {
+            saveConfig._inflight = null;
+            saveConfig._inflightSig = null;
+        }
+    }, e => {
+        if (saveConfig._inflight === saving) {
+            saveConfig._inflight = null;
+            saveConfig._inflightSig = null;
+        }
+        if (sig !== null && saveConfig._lastSavedJson === sig) {
+            saveConfig._lastSavedJson = null;
+        }
+        console.error('[saveConfig]', e);
+    });
     return saving;
 }
 
@@ -167,7 +246,7 @@ setInterval(() => { saveConfig(); }, 15000);
 // save aborts the native quit attempt; only the explicit discard action may
 // bypass persistence after that failure.
 async function _handleBeforeQuit() {
-    try { await saveConfig(); } catch(e) {
+    try { await saveConfig({ force: true }); } catch(e) {
         const raw = e && e.message ? e.message : String(e);
         try { await ipcRenderer.invoke('cancel-quit'); } catch (cancelError) {
             console.error('[cancel-quit]', cancelError);

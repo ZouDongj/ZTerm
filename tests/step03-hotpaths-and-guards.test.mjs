@@ -1,0 +1,591 @@
+// Regression & verification tests for Phase 0 Step 0.3:
+// frontend hot-path optimizations (highlight trackOnly + zero-match fast path,
+// smooth cursor normal-buffer skip & reusable scratch vertex buffers,
+// zero-allocation split-pane backend-id lookup, main.js MutationObserver xterm
+// subtree skip, resize maximize-state throttle, saveConfig fingerprint skip)
+// and ConPTY Windows-only platform pre-guard.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const readRenderer = (name) => fs.readFileSync(new URL(`../src/renderer/${name}`, import.meta.url), 'utf8');
+
+// ── 1. Highlight trackOnly & multiline zero-match fast path ──────────────────
+
+test('scanHighlightLine trackOnly advances SGR and alternate-screen state identically without building ranges/changes', () => {
+    const utils = require('../src/renderer/highlight-utils.js');
+    const chunks = [
+        'plain ascii line without escapes 12345',
+        '\x1b[1;38;2;255;0;0mred bold',
+        '\x1b[?1049halt screen chunk\x1b[4',
+        'mstill underline\x1b[?1049l\x1b[0mreset',
+    ];
+    const fullState = utils.createHighlightStreamState();
+    const trackState = utils.createHighlightStreamState();
+    for (const chunk of chunks) {
+        utils.scanHighlightLine(chunk, fullState, true, false);
+        const res = utils.scanHighlightLine(chunk, trackState, true, true);
+        assert.deepEqual(res.ranges, [], 'trackOnly returns empty ranges');
+        assert.deepEqual(res.changes, [], 'trackOnly returns empty changes');
+        assert.deepEqual(trackState, fullState, `stream state matches after chunk ${JSON.stringify(chunk)}`);
+    }
+});
+
+test('applyHighlight returns unchanged multiline chunk on 0 matches and highlights matching lines accurately', () => {
+    const utilsSrc = readRenderer('highlight-utils.js');
+    const hlSrc = readRenderer('highlight.js');
+    const ctx = vm.createContext({
+        console,
+        document: { getElementById: () => null, querySelectorAll: () => [] },
+        window: {},
+        ipcRenderer: { invoke: () => Promise.resolve(null), on() {}, send() {} },
+        _settingsConfig: {},
+    });
+    ctx.window = ctx;
+    ctx.globalThis = ctx;
+    vm.runInContext(utilsSrc, ctx, { filename: 'highlight-utils.js' });
+    vm.runInContext(hlSrc, ctx, { filename: 'highlight.js' });
+
+    // Enable one active rule
+    vm.runInContext(`
+        _highlightSettings.highlightEnabled = true;
+        _highlightSettings.highlightAlternateDisable = true;
+        _highlightRules = [{
+            id: 'r1',
+            text: 'ERROR',
+            enabled: true,
+            isRegExp: false,
+            isCaseSensitive: true,
+            foreground: true,
+            foregroundColor: '#ff0000',
+            background: false,
+            backgroundColor: '',
+            bold: true,
+            italic: false,
+            underline: false,
+        }];
+    `, ctx);
+
+    const noMatch = 'line 1 ok\nline 2 ok\nline 3 ok';
+    assert.strictEqual(ctx.applyHighlight(noMatch, 'tab1'), noMatch, '0-match multiline returns exact original string');
+
+    const withMatch = 'line 1 ok\nline 2 ERROR here\nline 3 ok';
+    const out = ctx.applyHighlight(withMatch, 'tab1');
+    assert.notEqual(out, withMatch);
+    assert.ok(out.includes('\x1b[38;2;255;0;0m\x1b[1mERROR'), 'matching line is decorated');
+    assert.ok(out.startsWith('line 1 ok\n') && out.endsWith('\nline 3 ok'), 'non-matching lines remain untouched');
+});
+
+test('_getHighlightBeginSeq caches by rule attributes without key collisions', () => {
+    const utils = require('../src/renderer/highlight-utils.js');
+    const r1 = { foreground: true, foregroundColor: '#112233', background: false, bold: true, italic: false, underline: false };
+    const r2 = { foreground: true, foregroundColor: '#112233', background: false, bold: false, italic: true, underline: false };
+    const s1a = utils._getHighlightBeginSeq(r1);
+    const s1b = utils._getHighlightBeginSeq({ ...r1 });
+    const s2 = utils._getHighlightBeginSeq(r2);
+    assert.equal(s1a, '\x1b[38;2;17;34;51m\x1b[1m');
+    assert.equal(s1b, s1a);
+    assert.equal(s2, '\x1b[38;2;17;34;51m\x1b[3m');
+    assert.notEqual(s1a, s2);
+});
+
+// ── 2. Smooth cursor normal-buffer skip & reusable scratch vertex buffers ──
+
+function createSmoothCursorFixture(bufferType = 'normal', cursorStyle = 'bar') {
+    const { SmoothCursorMotion } = require('../src/renderer/smooth-cursor-overlay.js');
+    const { createXtermWebglSmoothCursor } = require('../src/renderer/xterm-smooth-cursor.js');
+
+    let now = 100;
+    let loadCellCalls = 0;
+    const seenRectVertexObjects = [];
+    const seenGlyphVertexObjects = [];
+
+    const canvas = { width: 100, height: 100 };
+    const gl = { canvas, SCISSOR_TEST: 0x0c11, enable() {}, disable() {}, scissor() {} };
+    const origRectVertices = { attributes: new Float32Array(32), count: 0 };
+    const origGlyphVertices = { attributes: new Float32Array(11), attributesBuffers: [new Float32Array(11), new Float32Array(11)], count: 0 };
+
+    const rectangle = {
+        _gl: gl,
+        _cursorFloat: new Float32Array([1, 1, 1, 1]),
+        _verticesCursor: origRectVertices,
+        _colorToFloat32Array: () => new Float32Array([0, 0, 0, 1]),
+        _addRectangleFloat(attrs, offset, x, y, w, h) {
+            attrs[offset] = x;
+            attrs[offset + 1] = y;
+            attrs[offset + 2] = w;
+            attrs[offset + 3] = h;
+        },
+        renderCursor() {
+            seenRectVertexObjects.push(this._verticesCursor);
+        },
+    };
+    const glyph = {
+        _gl: gl,
+        _vertices: origGlyphVertices,
+        _activeBuffer: 0,
+        _updateCell(attrs) { attrs[0] = 42; },
+        render() {
+            seenGlyphVertexObjects.push(this._vertices);
+        },
+    };
+
+    const rowData = Array.from({ length: 10 }, (_, c) => ({ chars: String.fromCharCode(65 + c), width: 1, code: 65 + c }));
+    const makeLine = () => ({
+        loadCell(col, workCell) {
+            loadCellCalls += 1;
+            const d = rowData[col] || { chars: '', width: 1, code: 0 };
+            workCell._chars = d.chars;
+            workCell._width = d.width;
+            workCell._code = d.code;
+        },
+    });
+    const workCell = {
+        bg: 0,
+        fg: 0,
+        extended: { ext: 0 },
+        getChars() { return this._chars || ''; },
+        getWidth() { return this._width ?? 1; },
+        getCode() { return this._code ?? 0; },
+    };
+
+    const coreService = { isCursorInitialized: true, isCursorHidden: false };
+    const lines = { get: () => makeLine() };
+    const activeBuffer = {
+        type: bufferType,
+        cursorX: 0,
+        cursorY: 0,
+        viewportY: 0,
+        baseY: 0,
+        getLine: () => ({ getCell: () => ({ getWidth: () => 1 }) }),
+    };
+    const renderer = {
+        _gl: gl,
+        _canvas: canvas,
+        _coreService: coreService,
+        _coreBrowserService: { isFocused: true },
+        _devicePixelRatio: 1,
+        _workCell: workCell,
+        _themeService: {
+            colors: {
+                cursor: { rgba: 0xffffffff },
+                cursorAccent: { rgba: 0x000000ff },
+                background: { rgba: 0x101010ff },
+                foreground: { rgba: 0xeeeeeeff },
+            },
+        },
+        _rectangleRenderer: { value: rectangle },
+        _glyphRenderer: { value: glyph },
+        dimensions: { device: { cell: { width: 10, height: 20 }, canvas } },
+        renderRows() {},
+        _requestRedrawViewport() {},
+    };
+    const screen = {
+        contains: (v) => v === canvas,
+        querySelectorAll: () => [canvas],
+    };
+    const element = {
+        addEventListener() {},
+        removeEventListener() {},
+        querySelector: (sel) => (sel === '.xterm-screen' ? screen : null),
+        querySelectorAll: () => [],
+    };
+    const styleListeners = new Set();
+    const optionsService = {
+        options: { cursorStyle },
+        onSpecificOptionChange(name, cb) {
+            if (name !== 'cursorStyle') return { dispose() {} };
+            styleListeners.add(cb);
+            return { dispose() { styleListeners.delete(cb); } };
+        },
+    };
+    const terminal = {
+        cols: 10,
+        rows: 5,
+        options: { cursorStyle, cursorWidth: 2 },
+        optionsService,
+        buffer: { active: activeBuffer },
+        element,
+        _core: {
+            optionsService,
+            coreService,
+            _renderService: { _renderer: { value: renderer } },
+            buffer: { lines, ydisp: 0, ybase: 0 },
+        },
+        onResize: () => ({ dispose() {} }),
+        onScroll: () => ({ dispose() {} }),
+        onRender: () => ({ dispose() {} }),
+    };
+
+    const adapter = createXtermWebglSmoothCursor({
+        terminal,
+        addon: { _renderer: renderer },
+        MotionClass: SmoothCursorMotion,
+        reducedMotionQuery: { matches: false, addEventListener() {}, removeEventListener() {} },
+        now: () => now,
+        duration: 80,
+        enabled: true,
+    });
+
+    return {
+        adapter,
+        terminal,
+        renderer,
+        rectangle,
+        glyph,
+        activeBuffer,
+        seenRectVertexObjects,
+        seenGlyphVertexObjects,
+        setCursorStyle(next) {
+            terminal.options.cursorStyle = next;
+            optionsService.options.cursorStyle = next;
+            for (const cb of styleListeners) cb(next);
+        },
+        setNow: (t) => { now = t; },
+        getLoadCellCalls: () => loadCellCalls,
+        resetLoadCellCalls: () => { loadCellCalls = 0; },
+    };
+}
+
+test('xterm-smooth-cursor skips protocolRowText row scans on normal buffer and reuses scratch Float32Arrays across frames', () => {
+    const f = createSmoothCursorFixture('normal', 'bar');
+
+    // Frame 1: initial snap on normal buffer with bar cursor -> zero loadCell scans
+    f.renderer.renderRows(0, 4);
+    assert.equal(f.getLoadCellCalls(), 0, 'normal buffer renderRows must not scan full row via protocolRowText');
+
+    // Frame 2 & 3: move cursor and animate -> still zero loadCell scans on normal buffer
+    f.activeBuffer.cursorX = 4;
+    f.setNow(120);
+    f.renderer.renderRows(0, 4);
+    f.activeBuffer.cursorX = 7;
+    f.setNow(140);
+    f.renderer.renderRows(0, 4);
+    assert.equal(f.getLoadCellCalls(), 0, 'normal buffer retargets must not scan row text');
+
+    // Verify scratch rectangle vertex buffer is reused (same object & Float32Array across frames)
+    assert.equal(f.seenRectVertexObjects.length, 3);
+    assert.strictEqual(f.seenRectVertexObjects[0], f.seenRectVertexObjects[1]);
+    assert.strictEqual(f.seenRectVertexObjects[1], f.seenRectVertexObjects[2]);
+
+    // Switch to block cursor and render two settled frames -> glyph scratch buffer reused too
+    f.setCursorStyle('block');
+    f.activeBuffer.cursorX = 2;
+    f.setNow(300);
+    f.renderer.renderRows(0, 4);
+    f.setNow(450);
+    f.renderer.renderRows(0, 4);
+    const snapA = f.adapter.snapshot();
+    f.activeBuffer.cursorX = 5;
+    f.setNow(500);
+    f.renderer.renderRows(0, 4);
+    f.setNow(700);
+    f.renderer.renderRows(0, 4);
+    const snapB = f.adapter.snapshot();
+
+    assert.ok(f.seenGlyphVertexObjects.length >= 2, 'block cursor drew glyph passes');
+    assert.strictEqual(f.seenGlyphVertexObjects[0], f.seenGlyphVertexObjects[1], 'glyph scratch buffer reused');
+    assert.ok(Array.isArray(snapA.lastRectangle.attributes), 'lastRectangle.attributes is a plain array');
+    assert.notDeepEqual(snapA.lastRectangle.attributes, snapB.lastRectangle.attributes, 'snapshots are independent copies');
+
+    f.adapter.dispose();
+});
+
+test('xterm-smooth-cursor still captures row fingerprint on alternate buffer', () => {
+    const f = createSmoothCursorFixture('alternate', 'bar');
+    f.renderer.renderRows(0, 4);
+    assert.equal(f.getLoadCellCalls(), f.terminal.cols, 'alternate buffer captures full row fingerprint for rich echo detection');
+    f.adapter.dispose();
+});
+
+// ── 3. Zero-allocation split-pane backend-id lookup in ipc.js ──────────────
+
+test('ipc.js _findPaneByBackendId traverses nested split trees without calling getAllPanes and still supports stubbed splitRoot', () => {
+    const ipcSrc = readRenderer('ipc.js');
+    const start = ipcSrc.indexOf('function _findPaneInNode(');
+    const end = ipcSrc.indexOf('// Drop the caret filter', start);
+    assert.ok(start >= 0 && end > start, '_findPaneInNode / _findPaneByBackendId found in ipc.js');
+
+    let getAllPanesCalls = 0;
+    const ctx = vm.createContext({
+        getAllPanes(tab) {
+            getAllPanesCalls += 1;
+            return tab._stubPanes || [];
+        },
+    });
+    vm.runInContext(ipcSrc.slice(start, end), ctx);
+
+    const p1 = { id: 'p1', tabId: 'local_1' };
+    const p2 = { id: 'p2', tabId: 'ssh_2' };
+    const p3 = { id: 'p3', tabId: 'local_3' };
+    const realTab = {
+        id: 't1',
+        splitRoot: {
+            orientation: 'horizontal',
+            children: [
+                p1,
+                { orientation: 'vertical', children: [p2, p3] },
+            ],
+        },
+    };
+
+    assert.strictEqual(ctx._findPaneByBackendId(realTab, 'ssh_2'), p2);
+    assert.strictEqual(ctx._findPaneByBackendId(realTab, 'local_3'), p3);
+    assert.strictEqual(ctx._findPaneByBackendId(realTab, 'missing'), null);
+    assert.equal(getAllPanesCalls, 0, 'real split tree lookup never allocates via getAllPanes');
+
+    // Compatibility fallback for stubbed test fixtures (splitRoot: true or {})
+    const stubTab = { id: 't2', splitRoot: true, _stubPanes: [p2] };
+    assert.strictEqual(ctx._findPaneByBackendId(stubTab, 'ssh_2'), p2);
+    assert.equal(getAllPanesCalls, 1, 'stubbed splitRoot falls back to getAllPanes');
+});
+
+// ── 4. main.js: MutationObserver xterm skip, resize throttle, saveConfig skip ──
+
+function makeClassEl(tag, classes = []) {
+    const classSet = new Set(classes);
+    const attrs = new Map();
+    let qsaCalls = 0;
+    const el = {
+        tagName: String(tag).toUpperCase(),
+        nodeType: 1,
+        children: [],
+        parentElement: null,
+        classList: {
+            add: (c) => classSet.add(c),
+            remove: (c) => classSet.delete(c),
+            toggle: (c, f) => (f === undefined ? !classSet.has(c) : !!f) ? (classSet.add(c), true) : (classSet.delete(c), false),
+            contains: (c) => classSet.has(c),
+        },
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        hasAttribute: (k) => attrs.has(k),
+        matches: (sel) => sel.split(',').map(s => s.trim().toUpperCase()).includes(el.tagName),
+        appendChild(c) { c.parentElement = el; el.children.push(c); return c; },
+        addEventListener() {},
+        removeEventListener() {},
+        querySelectorAll(sel) {
+            qsaCalls += 1;
+            const names = sel.split(',').map(s => s.trim().toUpperCase());
+            const out = [];
+            const walk = (n) => {
+                for (const c of n.children) {
+                    if (names.includes(c.tagName)) out.push(c);
+                    walk(c);
+                }
+            };
+            walk(el);
+            return out;
+        },
+        querySelector(sel) { return el.querySelectorAll(sel)[0] || null; },
+        getQsaCalls: () => qsaCalls,
+    };
+    return el;
+}
+
+test('main.js MutationObserver skips xterm render subtrees while still guarding xterm-helper-textarea and normal inputs', () => {
+    const mainSrc = readRenderer('main.js');
+    const observers = [];
+    const root = makeClassEl('html');
+    const body = makeClassEl('body');
+    root.appendChild(body);
+    const ctx = vm.createContext({
+        console,
+        setTimeout: () => 0,
+        clearTimeout: () => {},
+        setInterval: () => 0,
+        clearInterval: () => {},
+        requestAnimationFrame: (fn) => { if (typeof fn === 'function') fn(); return 0; },
+        MutationObserver: class {
+            constructor(cb) { this._cb = cb; observers.push(this); }
+            observe() {}
+            disconnect() {}
+        },
+        document: {
+            documentElement: root,
+            body,
+            querySelector: (s) => body.querySelector(s),
+            querySelectorAll: (s) => body.querySelectorAll(s),
+            getElementById: () => null,
+            fonts: { load: () => Promise.resolve() },
+            addEventListener() {},
+        },
+        window: { addEventListener() {}, electronAPI: null },
+        ipcRenderer: { on() {}, send() {}, invoke: () => Promise.resolve(null) },
+        _settingsConfig: {},
+        TabManager: { init() {}, tabs: [] },
+        loadSettings: () => {},
+        loadQuickCommands: () => {},
+        loadHighlightRules: () => {},
+        applyAccentColor: () => {},
+        applyTerminalScheme: () => {},
+        applyUiFont: () => {},
+        showToast: () => {},
+        CONFIG_FILE: null,
+        BUNDLED_NF_MONO_FAMILY: undefined,
+    });
+    ctx.globalThis = ctx;
+    vm.runInContext(mainSrc, ctx, { filename: 'main.js' });
+
+    const xterm = makeClassEl('div', ['xterm']);
+    const rows = makeClassEl('div', ['xterm-rows']);
+    const rowDiv = makeClassEl('div');
+    const helperTa = makeClassEl('textarea', ['xterm-helper-textarea']);
+    body.appendChild(xterm);
+    xterm.appendChild(rows);
+    xterm.appendChild(helperTa);
+    rows.appendChild(rowDiv);
+
+    const normalInput = makeClassEl('input');
+    body.appendChild(normalInput);
+
+    // Fire mutations for xterm-rows subtree -> must NOT call querySelectorAll on rowDiv
+    observers[0]._cb([
+        { target: rows, addedNodes: [rowDiv] },
+        { target: xterm, addedNodes: [helperTa] },
+        { target: body, addedNodes: [normalInput] },
+    ]);
+
+    assert.equal(rowDiv.getQsaCalls(), 0, 'xterm-rows mutation skips querySelectorAll scan');
+    assert.equal(helperTa.getAttribute('autocomplete'), 'off', 'xterm-helper-textarea still gets guarded');
+    assert.equal(normalInput.getAttribute('autocomplete'), 'off', 'regular dynamic input still gets guarded');
+});
+
+test('main.js _syncMaximizeStateFromWindow throttles rapid resize bursts with leading + trailing edge', async () => {
+    const mainSrc = readRenderer('main.js');
+    const seqDecl = mainSrc.match(/let _maxSyncSeq = 0;/)[0];
+    const applySrc = mainSrc.match(/function _applyMaximizeState\(maximized\) \{[\s\S]*?\n\}/)[0];
+    const syncSrc = mainSrc.match(/function _syncMaximizeStateFromWindow\(\) \{[\s\S]*?\n\}/)[0];
+    const { iconSvg } = require('../src/renderer/icons.js');
+
+    let now = 1000;
+    let nextTimerId = 1;
+    const timers = new Map();
+    let maximized = false;
+    let queryCount = 0;
+    const btn = makeClassEl('button');
+    const winEl = makeClassEl('div', ['window']);
+
+    const ctx = vm.createContext({
+        Icons: { iconSvg },
+        Date: { now: () => now },
+        setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timers.set(id, { fn, due: now + ms });
+            return id;
+        },
+        clearTimeout: (id) => timers.delete(id),
+        document: {
+            getElementById: (id) => (id === 'win-maximize' ? btn : null),
+            querySelector: (sel) => (sel === '.window' ? winEl : null),
+        },
+        window: {
+            __TAURI__: {
+                window: {
+                    getCurrentWindow: () => ({
+                        isMaximized: () => {
+                            queryCount += 1;
+                            return Promise.resolve(maximized);
+                        },
+                    }),
+                },
+            },
+        },
+    });
+    vm.runInContext(`${seqDecl}\n${applySrc}\n${syncSrc}`, ctx);
+
+    // 20 rapid resize events across 60ms -> only 1 leading IPC query immediately
+    for (let i = 0; i < 20; i++) {
+        if (i === 19) maximized = true;
+        ctx._syncMaximizeStateFromWindow();
+        now += 3;
+    }
+    await new Promise(r => setImmediate(r));
+    assert.equal(queryCount, 1, 'burst collapses to 1 leading query during throttle window');
+    assert.equal(winEl.classList.contains('is-maximized'), false);
+
+    // Advance past 100ms throttle window -> trailing timer fires and catches final maximized=true state
+    now = 1120;
+    for (const [id, entry] of [...timers.entries()]) {
+        if (entry.due <= now) {
+            timers.delete(id);
+            entry.fn();
+        }
+    }
+    await new Promise(r => setImmediate(r));
+    assert.equal(queryCount, 2, 'trailing query fires once after throttle window');
+    assert.equal(winEl.classList.contains('is-maximized'), true, 'settled maximize state applied');
+});
+
+test('main.js saveConfig skips unchanged snapshots, retries after failures, and honors force', async () => {
+    const mainSrc = readRenderer('main.js');
+    const saveSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)[0];
+
+    const calls = [];
+    let shouldFail = false;
+    const tabs = [{ id: 't1', name: 'Shell', type: 'local', command: 'powershell.exe', args: [] }];
+    const ctx = vm.createContext({
+        console: { error() {} },
+        TabManager: { _restored: true, tabs },
+        _settingsConfig: {},
+        serializeSplitNode: () => ({}),
+        ipcRenderer: {
+            invoke: (cmd, payload) => {
+                calls.push({ cmd, payload });
+                if (shouldFail) return Promise.reject(new Error('disk full'));
+                return Promise.resolve();
+            },
+        },
+    });
+    vm.runInContext(saveSrc, ctx);
+
+    // 1. First call persists; identical 2nd call skips IPC
+    await ctx.saveConfig();
+    await ctx.saveConfig();
+    assert.equal(calls.length, 1, 'unchanged snapshot skips redundant disk write');
+
+    // 2. Force flag persists unconditionally (quit / window-close path)
+    await ctx.saveConfig({ force: true });
+    assert.equal(calls.length, 2, 'force: true bypasses skip');
+
+    // 3. State change triggers a new save; if that save fails, retrying with the same changed state persists again
+    tabs[0].name = 'Renamed';
+    shouldFail = true;
+    await assert.rejects(ctx.saveConfig(), /disk full/);
+    assert.equal(calls.length, 3);
+    shouldFail = false;
+    await ctx.saveConfig();
+    assert.equal(calls.length, 4, 'failed save does not suppress retry');
+    await ctx.saveConfig();
+    assert.equal(calls.length, 4, 'retry success updates fingerprint so subsequent idle tick skips');
+});
+
+// ── 5. ConPTY Windows platform pre-guard ────────────────────────────────────
+
+test('conpty-caret caretRepairAllowed gates repair to Windows local PTYs only', () => {
+    const mod = require('../src/renderer/conpty-caret.js');
+    assert.equal(mod.caretRepairAllowed('local', 'win32'), true);
+    assert.equal(mod.caretRepairAllowed('local', 'Windows'), true);
+    assert.equal(mod.caretRepairAllowed('local', 'darwin'), false);
+    assert.equal(mod.caretRepairAllowed('local', 'linux'), false);
+    assert.equal(mod.caretRepairAllowed('local', 'MacIntel'), false);
+    assert.equal(mod.caretRepairAllowed('ssh', 'win32'), false);
+    assert.equal(mod.caretRepairAllowed('ssh', 'darwin'), false);
+
+    // Verify browser/WebView runtime detection (no Node process global)
+    const src = readRenderer('conpty-caret.js');
+    for (const [label, nav, expected] of [
+        ['macOS WKWebView', { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X)' }, false],
+        ['Linux WebKitGTK', { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64)' }, false],
+        ['Windows WebView2', { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }, true],
+    ]) {
+        const ctx = vm.createContext({ navigator: nav });
+        ctx.globalThis = ctx;
+        vm.runInContext(src, ctx);
+        assert.equal(ctx.__conPtyCaretInternals.caretRepairAllowed('local'), expected, `${label}: local caretRepairAllowed`);
+        assert.equal(ctx.__conPtyCaretInternals.caretRepairAllowed('ssh'), false, `${label}: ssh always false`);
+    }
+});

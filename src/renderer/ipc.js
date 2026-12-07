@@ -320,6 +320,32 @@ function _writeBufferedOutput(tab, owner, data, options) {
     owner.term.write(data, _outputParsed(owner, ink, null, tab, data, options));
 }
 
+function _findPaneInNode(node, tabId) {
+    if (!node || typeof node !== 'object') return null;
+    if (node.orientation) {
+        const children = node.children;
+        if (!Array.isArray(children)) return null;
+        for (let i = 0; i < children.length; i++) {
+            const found = _findPaneInNode(children[i], tabId);
+            if (found) return found;
+        }
+        return null;
+    }
+    return node.tabId === tabId ? node : null;
+}
+
+function _findPaneByBackendId(tab, tabId) {
+    if (!tab || !tab.splitRoot || !tabId) return null;
+    const root = tab.splitRoot;
+    // Fast zero-allocation walk over real split trees (container or leaf node).
+    if (typeof root === 'object' && (root.orientation || 'tabId' in root || 'id' in root)) {
+        return _findPaneInNode(root, tabId);
+    }
+    // Compatibility fallback for unit-test stubs that set a sentinel splitRoot
+    // (e.g. `true` or `{}`) and override `getAllPanes(tab)`.
+    return typeof getAllPanes === 'function' ? (getAllPanes(tab).find(p => p.tabId === tabId) || null) : null;
+}
+
 // Drop the caret filter at session boundaries. If a TUI left the filter in
 // the middle of a synchronized-output block (inSync=true, e.g. the SSH
 // connection died mid-frame), the filter would swallow every byte of the
@@ -328,7 +354,7 @@ function _writeBufferedOutput(tab, owner, data, options) {
 function _resetCaretFilterById(tabId) {
     for (const tab of TabManager.tabs) {
         if (tab.splitRoot) {
-            const pane = getAllPanes(tab).find(p => p.tabId === tabId);
+            const pane = _findPaneByBackendId(tab, tabId);
             if (pane) { _resetCaretState(pane); return; }
         }
         if (tab.tabId === tabId) { _resetCaretState(tab); return; }
@@ -357,7 +383,7 @@ ipcRenderer.on('pty-output', (event, { tabId, data, nativeTrace }) => {
     if (globalThis.__ztStreamBytes) globalThis.__ztStreamBytes[tabId] = (globalThis.__ztStreamBytes[tabId] || 0) + (data ? data.length : 0);
     for (const tab of TabManager.tabs) {
         if (tab.splitRoot) {
-            const pane = getAllPanes(tab).find(p => p.tabId === tabId);
+            const pane = _findPaneByBackendId(tab, tabId);
             if (pane) {
                 diagnostics?.routed(diagnostic, pane, data);
                 if (!tab._contentBuffer) tab._contentBuffer = '';
@@ -571,7 +597,7 @@ function _syncFitAndReportSize(tab, pane) {
 function _findSessionOwner(tabId, attemptId) {
     for (const tab of TabManager.tabs) {
         if (tab.splitRoot) {
-            const pane = getAllPanes(tab).find(p => tabId && p.tabId === tabId);
+            const pane = _findPaneByBackendId(tab, tabId);
             if (pane) return { tab, pane };
         } else if (tabId && tab.tabId === tabId) {
             return { tab, pane: null };
@@ -1069,7 +1095,7 @@ ipcRenderer.on('ssh-disconnect-reason', (event, { tabId, kind, reason, at }) => 
     for (const tab of TabManager.tabs) {
         let term = null, pane = null;
         if (tab.splitRoot) {
-            pane = getAllPanes(tab).find(p => p.tabId === tabId);
+            pane = _findPaneByBackendId(tab, tabId);
             if (pane) term = pane.term;
             else continue;
         } else if (tab.tabId === tabId) {
@@ -1118,7 +1144,7 @@ ipcRenderer.on('pty-exit', (event, { tabId }) => {
     }
     for (const tab of TabManager.tabs) {
         if (tab.splitRoot) {
-            const pane = getAllPanes(tab).find(p => p.tabId === tabId);
+            const pane = _findPaneByBackendId(tab, tabId);
             if (pane && pane.term) {
                 pane.term.write('\r\n\x1b[33m[Process exited]\x1b[0m\r\n');
                 tab.connected = false;
