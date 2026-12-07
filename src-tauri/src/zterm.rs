@@ -47,6 +47,61 @@ static CONFIG_SEED_PENDING: std::sync::atomic::AtomicBool =
 static CONFIG_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static KNOWN_HOSTS_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+/// Dedicated single-thread FIFO queue for off-UI-thread config writes.
+/// Enqueuing happens synchronously before awaiting so rapid fire-and-forget
+/// `ipcRenderer.send` saves (`save_highlight_rules`, `save_quick_commands`,
+/// `save_shortcuts`) preserve strict arrival order without blocking the window
+/// UI thread on `CONFIG_WRITE_LOCK` / `sync_all()`.
+struct ConfigWriteQueue {
+    tx: std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>,
+}
+
+impl ConfigWriteQueue {
+    fn spawn(name: &str) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let _ = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            });
+        Self { tx }
+    }
+
+    fn enqueue<T, F>(&self, job: F) -> impl std::future::Future<Output = Result<T, String>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let send_res = self.tx.send(Box::new(move || {
+            let _ = reply_tx.send(job());
+        }));
+        async move {
+            send_res.map_err(|_| "config writer unavailable".to_string())?;
+            reply_rx
+                .await
+                .map_err(|_| "config writer task dropped".to_string())?
+        }
+    }
+}
+
+static CONFIG_WRITE_QUEUE: std::sync::OnceLock<ConfigWriteQueue> = std::sync::OnceLock::new();
+
+fn enqueue_config_write<T, F>(job: F) -> impl std::future::Future<Output = Result<T, String>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    CONFIG_WRITE_QUEUE
+        .get_or_init(|| ConfigWriteQueue::spawn("zterm-config-writer"))
+        .enqueue(move || {
+            let _config_guard = CONFIG_WRITE_LOCK.lock();
+            job()
+        })
+}
+
 pub fn init_app_handle(app: &AppHandle) {
     let _ = APP_HANDLE.set(app.clone());
 }
@@ -59,6 +114,34 @@ pub struct LoginScript {
     pub send: String,
     pub is_regex: bool,
     pub optional: bool,
+    compiled_regex: Option<regex::Regex>,
+}
+
+impl LoginScript {
+    pub fn new(expect: String, send: String, is_regex: bool, optional: bool) -> Self {
+        let compiled_regex = if is_regex && !expect.is_empty() {
+            regex::Regex::new(&expect).ok()
+        } else {
+            None
+        };
+        Self {
+            expect,
+            send,
+            is_regex,
+            optional,
+            compiled_regex,
+        }
+    }
+
+    fn matches(&self, data: &str) -> bool {
+        if self.is_regex {
+            self.compiled_regex
+                .as_ref()
+                .is_some_and(|re| re.is_match(data))
+        } else {
+            data.contains(&self.expect)
+        }
+    }
 }
 
 fn parse_login_scripts(scripts_val: &Value) -> Vec<LoginScript> {
@@ -81,12 +164,12 @@ fn parse_login_scripts(scripts_val: &Value) -> Vec<LoginScript> {
             if expect.is_empty() && send.is_empty() {
                 return None;
             }
-            Some(LoginScript {
-                expect: unescape(&expect),
-                send: unescape(&send),
-                is_regex: s.get("isRegex").and_then(|v| v.as_bool()).unwrap_or(false),
-                optional: s.get("optional").and_then(|v| v.as_bool()).unwrap_or(false),
-            })
+            Some(LoginScript::new(
+                unescape(&expect),
+                unescape(&send),
+                s.get("isRegex").and_then(|v| v.as_bool()).unwrap_or(false),
+                s.get("optional").and_then(|v| v.as_bool()).unwrap_or(false),
+            ))
         })
         .collect()
 }
@@ -155,13 +238,7 @@ fn feed_login_scripts(data: &str, scripts: &mut Vec<LoginScript>) -> Vec<String>
             if s.expect.is_empty() {
                 break;
             }
-            let is_match = if s.is_regex {
-                regex::Regex::new(&s.expect)
-                    .map(|re| re.is_match(data))
-                    .unwrap_or(false)
-            } else {
-                data.contains(&s.expect)
-            };
+            let is_match = s.matches(data);
             if is_match {
                 matched = Some(i);
                 break;
@@ -944,48 +1021,68 @@ fn execution_auth_source(
 }
 
 #[tauri::command]
-pub fn prepare_execution(
+pub async fn prepare_execution(
     app: AppHandle,
     cred_state: State<'_, CredentialStore>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
     let request = args.first().cloned().unwrap_or(json!({}));
-    let kind = request.get("kind").and_then(Value::as_str).unwrap_or("");
-    let owner = request.get("owner").and_then(Value::as_str).unwrap_or("");
+    let kind = request
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let owner = request
+        .get("owner")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let payload = request.get("payload").cloned().unwrap_or(json!({}));
-    let result = (|| {
-        let auth = if kind == "ssh" {
-            execution_auth_source(&payload, &cred_state)?
-        } else {
-            crate::execution_trust::AuthSource::none()
-        };
-        crate::execution_trust::prepare(kind, owner, &payload, auth)
-    })();
+    let auth = if kind == "ssh" {
+        execution_auth_source(&payload, &cred_state)?
+    } else {
+        crate::execution_trust::AuthSource::none()
+    };
+    let kind_for_task = kind.clone();
+    let owner_for_task = owner.clone();
+    let payload_for_task = payload.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::execution_trust::prepare(&kind_for_task, &owner_for_task, &payload_for_task, auth)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("execution prepare task failed: {e}")));
     if let Err(ref error) = result {
         if kind == "local" {
-            let _ = app.emit("pty-created", json!({ "tabId":"", "requestId":payload.get("requestId"), "executionOwner":owner, "spawnError":error }));
+            let _ = app.emit(
+                "pty-created",
+                json!({ "tabId":"", "requestId":payload.get("requestId"), "executionOwner":owner, "spawnError":error }),
+            );
         }
     }
     result
 }
 
 #[tauri::command]
-pub fn decide_execution(args: Vec<Value>) -> Result<Value, String> {
+pub async fn decide_execution(args: Vec<Value>) -> Result<Value, String> {
     let request = args.first().cloned().unwrap_or(json!({}));
-    crate::execution_trust::decide(
-        request
-            .get("challengeId")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        request
-            .get("allow")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        request
-            .get("remember")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-    )
+    let challenge_id = request
+        .get("challengeId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let allow = request
+        .get("allow")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let remember = request
+        .get("remember")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        crate::execution_trust::decide(&challenge_id, allow, remember)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("execution decide task failed: {e}")))
 }
 
 #[tauri::command]
@@ -1741,15 +1838,29 @@ fn parse_1337_currentdir(text: &str) -> Option<String> {
 /// then trims the history: selection happens before the trim so a complete
 /// report followed by a long burst of output is never silently dropped.
 fn window_cwd_after(window: &mut String, text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    // Fast path: when neither the rolling tail nor the incoming chunk holds an
+    // ESC byte, no OSC 7 or OSC 1337 sequence can start or complete here.
+    if !window.contains('\x1b') && !text.contains('\x1b') {
+        window.clear();
+        return None;
+    }
     window.push_str(text);
     let selected = latest_cwd_report(window);
-    if window.chars().count() > 1024 {
-        let keep = window
-            .char_indices()
-            .nth(window.chars().count() - 512)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        window.drain(..keep);
+    // UTF-8 byte length is an upper bound on char count, so short windows skip
+    // walking chars entirely; long windows count chars only once.
+    if window.len() > 1024 {
+        let char_count = window.chars().count();
+        if char_count > 1024 {
+            let keep = window
+                .char_indices()
+                .nth(char_count - 512)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            window.drain(..keep);
+        }
     }
     selected
 }
@@ -1763,22 +1874,35 @@ fn window_cwd_after(window: &mut String, text: &str) -> Option<String> {
 /// file URI path, while the built-in wrapper escapes each literal % to %25 so
 /// its reports stay lossless. Reports whose path is not absolute are skipped.
 fn latest_cwd_report(window: &str) -> Option<String> {
-    let mut reports: Vec<(usize, String)> = Vec::new();
-    for caps in OSC7_CWD_RE.captures_iter(window) {
-        if let (Some(all), Some(path)) = (caps.get(0), caps.get(1)) {
-            reports.push((all.start(), percent_decode_loose(path.as_str())));
+    if !window.contains("\x1b]") {
+        return None;
+    }
+    let mut best: Option<(usize, String)> = None;
+    if window.contains("\x1b]7;") {
+        for caps in OSC7_CWD_RE.captures_iter(window) {
+            if let (Some(all), Some(path)) = (caps.get(0), caps.get(1)) {
+                let decoded = percent_decode_loose(path.as_str());
+                if decoded.starts_with('/')
+                    && best.as_ref().is_none_or(|(pos, _)| all.start() > *pos)
+                {
+                    best = Some((all.start(), decoded));
+                }
+            }
         }
     }
-    for caps in CURRENTDIR_1337_RE.captures_iter(window) {
-        if let (Some(all), Some(path)) = (caps.get(0), caps.get(1)) {
-            reports.push((all.start(), percent_decode_loose(path.as_str())));
+    if window.contains("\x1b]1337;CurrentDir=") {
+        for caps in CURRENTDIR_1337_RE.captures_iter(window) {
+            if let (Some(all), Some(path)) = (caps.get(0), caps.get(1)) {
+                let decoded = percent_decode_loose(path.as_str());
+                if decoded.starts_with('/')
+                    && best.as_ref().is_none_or(|(pos, _)| all.start() > *pos)
+                {
+                    best = Some((all.start(), decoded));
+                }
+            }
         }
     }
-    reports.sort_by(|a, b| b.0.cmp(&a.0)); // newest sequence first
-    reports
-        .into_iter()
-        .map(|(_, path)| path)
-        .find(|path| path.starts_with('/'))
+    best.map(|(_, path)| path)
 }
 
 /// Lenient %XX decoding: only valid percent escapes are decoded; invalid sequences pass through unchanged (a bare % is common in real paths).
@@ -1911,10 +2035,98 @@ fn flush_ssh_outbox(app: &AppHandle, tid: &str, outbox: &mut SshOutbox, flush_ar
     }
 }
 
+const PTY_OUTBOX_MAX_BYTES: usize = SSH_OUTBOX_MAX_BYTES;
+/// Backpressure cap for local PTY output bursts so sustained floods cannot grow
+/// the outbox unboundedly while the IPC emitter catches up.
+const PTY_OUTBOX_HIGH_WATER_BYTES: usize = 512 * 1024;
+
 // Every tick drains the available bytes. Equal-sized consecutive bursts are
 // unrelated; comparing their lengths can hold the second burst indefinitely.
 fn drain_pty_outbox(outbox: &mut Vec<u8>) -> Vec<u8> {
     std::mem::take(outbox)
+}
+
+struct LocalPtyOutboxState {
+    buf: Vec<u8>,
+    finished: bool,
+}
+
+/// Demand-driven coalescing outbox for a local PTY session. Parks the flusher
+/// thread on a condvar while idle (zero timer wakeups), coalesces bursts over
+/// `flush_ms`, flushes immediately once `flush_threshold` bytes accumulate, and
+/// applies bounded backpressure at `high_water` without dropping bytes.
+struct LocalPtyOutbox {
+    state: Mutex<LocalPtyOutboxState>,
+    data_ready: parking_lot::Condvar,
+    space_ready: parking_lot::Condvar,
+    flush_ms: u64,
+    flush_threshold: usize,
+    high_water: usize,
+}
+
+impl LocalPtyOutbox {
+    fn new(flush_ms: u64, flush_threshold: usize, high_water: usize) -> Self {
+        let flush_threshold = flush_threshold.max(1);
+        let high_water = high_water.max(flush_threshold);
+        Self {
+            state: Mutex::new(LocalPtyOutboxState {
+                buf: Vec::new(),
+                finished: false,
+            }),
+            data_ready: parking_lot::Condvar::new(),
+            space_ready: parking_lot::Condvar::new(),
+            flush_ms,
+            flush_threshold,
+            high_water,
+        }
+    }
+
+    fn push(&self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        while st.buf.len() >= self.high_water && !st.finished {
+            self.space_ready.wait(&mut st);
+        }
+        if st.finished {
+            return;
+        }
+        let was_empty = st.buf.is_empty();
+        st.buf.extend_from_slice(chunk);
+        if was_empty || st.buf.len() >= self.flush_threshold {
+            self.data_ready.notify_one();
+        }
+    }
+
+    fn finish(&self) {
+        let mut st = self.state.lock();
+        st.finished = true;
+        self.data_ready.notify_one();
+        self.space_ready.notify_all();
+    }
+
+    fn next_batch(&self) -> Option<Vec<u8>> {
+        let mut st = self.state.lock();
+        while st.buf.is_empty() && !st.finished {
+            self.data_ready.wait(&mut st);
+        }
+        if st.buf.is_empty() {
+            return None;
+        }
+        if self.flush_ms > 0 && !st.finished && st.buf.len() < self.flush_threshold {
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(self.flush_ms);
+            while !st.finished && st.buf.len() < self.flush_threshold {
+                if self.data_ready.wait_until(&mut st, deadline).timed_out() {
+                    break;
+                }
+            }
+        }
+        let taken = drain_pty_outbox(&mut st.buf);
+        self.space_ready.notify_all();
+        Some(taken)
+    }
 }
 
 #[tauri::command]
@@ -2217,62 +2429,66 @@ pub async fn pty_create(
 
     let app2 = app.clone();
     let tid = tab_id.clone();
-    tokio::task::spawn_blocking(move || {
-        // Reader thread: blocking reads only append to the shared outbox.
-        let outbox: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        {
-            let outbox = Arc::clone(&outbox);
-            let finished = Arc::clone(&finished);
-            let read_tab_id = tid.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    use std::io::Read;
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            native_trace::record(&read_tab_id, "raw-read", n, None, None, None);
-                            outbox.lock().extend_from_slice(&buf[..n]);
+    // Use dedicated OS threads (not Tokio's bounded blocking pool) for the
+    // session lifetime: the flusher parks on a condvar while idle (zero CPU
+    // wakeups) and wakes immediately on output bursts or EOF.
+    let _ = std::thread::Builder::new()
+        .name(format!("zterm-pty-flush-{tid}"))
+        .spawn(move || {
+            let outbox = Arc::new(LocalPtyOutbox::new(
+                flush_ms,
+                PTY_OUTBOX_MAX_BYTES,
+                PTY_OUTBOX_HIGH_WATER_BYTES,
+            ));
+            {
+                let outbox = Arc::clone(&outbox);
+                let read_tab_id = tid.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("zterm-pty-read-{read_tab_id}"))
+                    .spawn(move || {
+                        let mut buf = [0u8; 8192];
+                        loop {
+                            use std::io::Read;
+                            match reader.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    native_trace::record(
+                                        &read_tab_id,
+                                        "raw-read",
+                                        n,
+                                        None,
+                                        None,
+                                        None,
+                                    );
+                                    outbox.push(&buf[..n]);
+                                }
+                                Err(_) => break,
+                            }
                         }
-                        Err(_) => break,
-                    }
-                }
-                finished.store(true, std::sync::atomic::Ordering::Release);
-            });
-        }
-
-        // Flusher thread: the only emitter. Coalesces micro-blocks into one
-        // IPC message per tick and preserves output ordering. The UTF-8 carry
-        // lives here so multi-byte characters split across reads survive.
-        // Cross-chunk character carry: a read boundary can split a UTF-8 multi-byte
-        // sequence, and per-chunk from_utf8_lossy would turn the halves into U+FFFD (the � replacement char)
-        let mut utf8_carry: Vec<u8> = Vec::new();
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(flush_ms));
-            let taken = {
-                let mut guard = outbox.lock();
-                if guard.is_empty() {
-                    if finished.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    continue;
-                }
-                drain_pty_outbox(&mut guard)
-            };
-            if !taken.is_empty() {
-                let text = drain_utf8(&mut utf8_carry, &taken);
-                let stamp =
-                    native_trace::record(&tid, "output-emit", taken.len(), None, None, None);
-                let mut payload = json!({ "tabId": tid, "data": text });
-                if let Some(stamp) = stamp {
-                    payload["nativeTrace"] = stamp;
-                }
-                let _ = app2.emit("pty-output", payload);
+                        outbox.finish();
+                    });
             }
-        }
-        let _ = app2.emit("pty-exit", json!({ "tabId": tid }));
-    });
+
+            // Flusher thread: the only emitter. Coalesces micro-blocks on demand
+            // and preserves output ordering. The UTF-8 carry lives here so
+            // multi-byte characters split across reads survive.
+            // Cross-chunk character carry: a read boundary can split a UTF-8 multi-byte
+            // sequence, and per-chunk from_utf8_lossy would turn the halves into U+FFFD (the � replacement char)
+            let mut utf8_carry: Vec<u8> = Vec::new();
+            while let Some(taken) = outbox.next_batch() {
+                if !taken.is_empty() {
+                    let text = drain_utf8(&mut utf8_carry, &taken);
+                    let stamp =
+                        native_trace::record(&tid, "output-emit", taken.len(), None, None, None);
+                    let mut payload = json!({ "tabId": tid, "data": text });
+                    if let Some(stamp) = stamp {
+                        payload["nativeTrace"] = stamp;
+                    }
+                    let _ = app2.emit("pty-output", payload);
+                }
+            }
+            let _ = app2.emit("pty-exit", json!({ "tabId": tid }));
+        });
 
     Ok(json!({ "tabId": tab_id, "requestId": request_id }))
 }
@@ -2452,13 +2668,7 @@ fn transfer_shares_panel_on(stage: SftpOpenStage) -> bool {
 async fn ensure_sftp_transfer(
     state: &SessionMap,
     tab_id: &str,
-) -> Result<
-    (
-        Arc<russh_sftp::client::SftpSession>,
-        Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
-    ),
-    String,
-> {
+) -> Result<(Arc<russh_sftp::client::SftpSession>, TransferCancels), String> {
     enum Opened {
         Ready(Arc<russh_sftp::client::SftpSession>),
         Refused(String),
@@ -2673,7 +2883,82 @@ where
     .await
 }
 
-type TransferCancels = Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>;
+/// Event-driven cancellation signal for SFTP transfers: wakes `select!` awaits
+/// immediately without registering a 200ms sleep timer on every chunk.
+#[derive(Debug)]
+pub(crate) struct CancelSignal {
+    flag: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelSignal {
+    fn new() -> Self {
+        Self {
+            flag: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Minimum cadence for `sftp-progress` IPC events during high-speed transfers.
+/// First chunk and final completion byte count are always delivered promptly.
+const SFTP_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+struct ProgressThrottle {
+    interval: std::time::Duration,
+    last_emit: Option<std::time::Instant>,
+    last_bytes: u64,
+}
+
+impl ProgressThrottle {
+    fn new(interval: std::time::Duration) -> Self {
+        Self {
+            interval,
+            last_emit: None,
+            last_bytes: 0,
+        }
+    }
+
+    fn should_emit(&mut self, transferred: u64, total: u64, now: std::time::Instant) -> bool {
+        let is_final = total > 0 && transferred >= total;
+        let due = match self.last_emit {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.interval,
+        };
+        if (due || is_final) && (self.last_emit.is_none() || transferred != self.last_bytes) {
+            self.last_emit = Some(now);
+            self.last_bytes = transferred;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn needs_final_emit(&self, transferred: u64) -> bool {
+        self.last_emit.is_none() || self.last_bytes != transferred
+    }
+}
+
+pub(crate) type TransferCancels = Arc<Mutex<HashMap<String, Arc<CancelSignal>>>>;
 
 /// Own one registration from before channel preparation until file cleanup.
 /// Pointer-checked cleanup cannot remove a successor operation with the same id.
@@ -2681,12 +2966,12 @@ type TransferCancels = Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBo
 struct TransferRegistration {
     cancels: TransferCancels,
     key: String,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    cancelled: Arc<CancelSignal>,
 }
 
 impl TransferRegistration {
     fn new(cancels: TransferCancels, key: String) -> Result<Self, String> {
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled = Arc::new(CancelSignal::new());
         {
             let mut map = cancels.lock();
             if map.contains_key(&key) {
@@ -2702,7 +2987,7 @@ impl TransferRegistration {
     }
 
     fn check(&self) -> Result<(), String> {
-        if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.cancelled.is_cancelled() {
             return Err("Transfer cancelled".to_string());
         }
         Ok(())
@@ -2763,8 +3048,8 @@ where
 }
 
 fn cancel_registered_transfer(cancels: &TransferCancels, key: &str) -> bool {
-    if let Some(flag) = cancels.lock().get(key) {
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(signal) = cancels.lock().get(key) {
+        signal.cancel();
         true
     } else {
         false
@@ -4866,12 +5151,8 @@ pub async fn pty_destroy(
 pub async fn save_last_tabs(args: Vec<Value>) -> Result<(), String> {
     let tabs = args.into_iter().next().unwrap_or(json!([]));
     // Runs every 15s carrying full scrollback payloads: keep the config read +
-    // rewrite off the window UI thread, otherwise input stalls until it ends.
-    tokio::task::spawn_blocking(move || {
-        // Hold the lock across the whole load->insert->save: off the main
-        // thread this genuinely interleaves with the other config writers, so
-        // a narrow insert-only scope would lose their updates on disk.
-        let _config_guard = CONFIG_WRITE_LOCK.lock();
+    // rewrite off the window UI thread on the FIFO writer queue.
+    enqueue_config_write(move || {
         let mut config = load_config();
         if let Value::Object(ref mut c) = config {
             c.insert("lastTabs".into(), tabs);
@@ -4879,7 +5160,6 @@ pub async fn save_last_tabs(args: Vec<Value>) -> Result<(), String> {
         save_config(&config)
     })
     .await
-    .map_err(|e| format!("save last tabs task: {e}"))?
 }
 
 fn apply_appearance(config: &mut Value, appearance: Value) {
@@ -4889,12 +5169,14 @@ fn apply_appearance(config: &mut Value, appearance: Value) {
 }
 
 #[tauri::command]
-pub fn save_appearance(args: Vec<Value>) -> Result<(), String> {
-    let _config_guard = CONFIG_WRITE_LOCK.lock();
+pub async fn save_appearance(args: Vec<Value>) -> Result<(), String> {
     let appearance = args.into_iter().next().unwrap_or(json!({}));
-    let mut config = load_config();
-    apply_appearance(&mut config, appearance);
-    save_config(&config)
+    enqueue_config_write(move || {
+        let mut config = load_config();
+        apply_appearance(&mut config, appearance);
+        save_config(&config)
+    })
+    .await
 }
 
 // ── Window state persistence (Tabby-style: remember last position/size/maximized state) ──
@@ -5076,18 +5358,17 @@ pub fn get_quick_commands(app: AppHandle, args: Vec<Value>) -> Result<Value, Str
 }
 
 #[tauri::command]
-pub fn save_quick_commands(args: Vec<Value>) -> Result<Value, String> {
-    // Hold the lock across the whole load->insert->save (like the other save_*
-    // commands): a narrower scope lets a concurrent writer persist a stale
-    // snapshot afterwards, silently rolling the quick commands back on disk.
-    let _config_guard = CONFIG_WRITE_LOCK.lock();
+pub async fn save_quick_commands(args: Vec<Value>) -> Result<Value, String> {
     let commands = args.into_iter().next().unwrap_or(json!([]));
-    let mut config = load_config();
-    if let Value::Object(ref mut c) = config {
-        c.insert("quickCommands".into(), commands);
-    }
-    save_config(&config)?;
-    Ok(json!({ "ok": true }))
+    enqueue_config_write(move || {
+        let mut config = load_config();
+        if let Value::Object(ref mut c) = config {
+            c.insert("quickCommands".into(), commands);
+        }
+        save_config(&config)?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
 }
 
 // ── Highlight Rules ──
@@ -5119,39 +5400,43 @@ fn highlight_rules_payload(config: &Value) -> Value {
 }
 
 #[tauri::command]
-pub fn save_highlight_rules(args: Vec<Value>) -> Result<Value, String> {
-    let _config_guard = CONFIG_WRITE_LOCK.lock();
+pub async fn save_highlight_rules(args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
-    let mut config = load_config();
-    if let Value::Object(ref mut c) = config {
-        if let Some(rules) = params.get("rules") {
-            c.insert("highlightRules".into(), rules.clone());
-        }
-        if let Some(settings) = params.get("settings") {
-            if let Some(enabled) = settings.get("highlightEnabled") {
-                c.insert("highlightEnabled".into(), enabled.clone());
+    enqueue_config_write(move || {
+        let mut config = load_config();
+        if let Value::Object(ref mut c) = config {
+            if let Some(rules) = params.get("rules") {
+                c.insert("highlightRules".into(), rules.clone());
             }
-            if let Some(alt) = settings.get("highlightAlternateDisable") {
-                c.insert("highlightAlternateDisable".into(), alt.clone());
+            if let Some(settings) = params.get("settings") {
+                if let Some(enabled) = settings.get("highlightEnabled") {
+                    c.insert("highlightEnabled".into(), enabled.clone());
+                }
+                if let Some(alt) = settings.get("highlightAlternateDisable") {
+                    c.insert("highlightAlternateDisable".into(), alt.clone());
+                }
             }
         }
-    }
-    save_config(&config)?;
-    Ok(json!({ "ok": true }))
+        save_config(&config)?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
 }
 
 // ── Terminal Settings ──
 
 #[tauri::command]
-pub fn save_terminal_settings(args: Vec<Value>) -> Result<Value, String> {
-    let _config_guard = CONFIG_WRITE_LOCK.lock();
+pub async fn save_terminal_settings(args: Vec<Value>) -> Result<Value, String> {
     let settings = args.into_iter().next().unwrap_or(json!({}));
-    let mut config = load_config();
-    if let Value::Object(ref mut c) = config {
-        c.insert("terminal".into(), settings);
-    }
-    save_config(&config)?;
-    Ok(json!({ "ok": true }))
+    enqueue_config_write(move || {
+        let mut config = load_config();
+        if let Value::Object(ref mut c) = config {
+            c.insert("terminal".into(), settings);
+        }
+        save_config(&config)?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
 }
 
 // ── SSH Profiles ──
@@ -5171,15 +5456,13 @@ pub async fn save_ssh_profiles(app: AppHandle, args: Vec<Value>) -> Result<Value
 /// sync commands run on the window thread: this path reads and rewrites
 /// config.json.
 async fn save_ssh_profiles_with_dirs(dirs: AccountDirs, profiles: Value) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        let _config_guard = CONFIG_WRITE_LOCK.lock();
+    enqueue_config_write(move || {
         // Resolve the paths under the lock: changing the data directory
         // updates the anchor config's `dataDir` pointer, so a path captured
         // earlier could target a directory that is no longer current.
         save_ssh_profiles_in(&dirs.config_path(), &dirs.anchor_config_path(), profiles)
     })
     .await
-    .map_err(|e| format!("ssh profile save task failed: {e}"))?
 }
 
 fn save_ssh_profiles_in(
@@ -5197,15 +5480,17 @@ fn save_ssh_profiles_in(
 // ── Shortcuts ──
 
 #[tauri::command]
-pub fn save_shortcuts(args: Vec<Value>) -> Result<Value, String> {
-    let _config_guard = CONFIG_WRITE_LOCK.lock();
+pub async fn save_shortcuts(args: Vec<Value>) -> Result<Value, String> {
     let shortcuts = args.into_iter().next().unwrap_or(json!({}));
-    let mut config = load_config();
-    if let Value::Object(ref mut c) = config {
-        c.insert("shortcuts".into(), shortcuts);
-    }
-    save_config(&config)?;
-    Ok(json!({ "ok": true }))
+    enqueue_config_write(move || {
+        let mut config = load_config();
+        if let Value::Object(ref mut c) = config {
+            c.insert("shortcuts".into(), shortcuts);
+        }
+        save_config(&config)?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
 }
 
 // ── Settings persistence (load at startup) ──
@@ -5389,8 +5674,7 @@ pub fn get_data_dir_info(args: Vec<Value>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub fn set_data_dir(args: Vec<Value>) -> Result<Value, String> {
-    let _config_guard = CONFIG_WRITE_LOCK.lock();
+pub async fn set_data_dir(args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let dir = params
         .get("dir")
@@ -5403,18 +5687,21 @@ pub fn set_data_dir(args: Vec<Value>) -> Result<Value, String> {
         .get("force")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let dirs = match account_dirs() {
-        Ok(dirs) => dirs,
-        Err(error) => {
-            return Ok(json!({ "error": error, "code": "account-unavailable" }));
-        }
-    };
-    Ok(set_data_dir_from_anchor(
-        &dirs.anchor_config_path(),
-        &dirs.default_data_dir().join("config.json"),
-        &dir,
-        force,
-    ))
+    enqueue_config_write(move || {
+        let dirs = match account_dirs() {
+            Ok(dirs) => dirs,
+            Err(error) => {
+                return Ok(json!({ "error": error, "code": "account-unavailable" }));
+            }
+        };
+        Ok(set_data_dir_from_anchor(
+            &dirs.anchor_config_path(),
+            &dirs.default_data_dir().join("config.json"),
+            &dir,
+            force,
+        ))
+    })
+    .await
 }
 
 fn set_data_dir_from_anchor(
@@ -7266,10 +7553,8 @@ pub async fn upgrade_ssh_profile_auth(args: Vec<Value>) -> Result<Value, String>
         return Ok(json!({ "changed": false, "reason": "nothing-to-upgrade" }));
     }
     let dirs = account_dirs()?;
-    // Disk IO and DPAPI off the async workers; the lock must never be held
-    // across an await, so it lives inside the blocking closure.
-    tokio::task::spawn_blocking(move || {
-        let _config_guard = CONFIG_WRITE_LOCK.lock();
+    // Disk IO and DPAPI off the async workers on the FIFO writer queue.
+    enqueue_config_write(move || {
         upgrade_ssh_profile_auth_in(
             &dirs.config_path(),
             &dirs.anchor_config_path(),
@@ -7278,7 +7563,6 @@ pub async fn upgrade_ssh_profile_auth(args: Vec<Value>) -> Result<Value, String>
         )
     })
     .await
-    .map_err(|e| format!("password upgrade task failed: {e}"))?
 }
 
 // ── SFTP commands ──
@@ -7635,14 +7919,11 @@ const SFTP_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2)
 /// (bounded by `grace`) for the transfer tasks to run their temp-file
 /// cleanup: each task removes its cancel-registry entry only AFTER the
 /// cleanup ran, so an empty registry means every removal had its chance.
-async fn cancel_sftp_transfers_within(
-    cancels: &Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
-    grace: std::time::Duration,
-) {
+async fn cancel_sftp_transfers_within(cancels: &TransferCancels, grace: std::time::Duration) {
     {
         let map = cancels.lock();
         for c in map.values() {
-            c.store(true, std::sync::atomic::Ordering::Relaxed);
+            c.cancel();
         }
         if map.is_empty() {
             return;
@@ -7654,9 +7935,7 @@ async fn cancel_sftp_transfers_within(
     }
 }
 
-async fn cancel_sftp_transfers(
-    cancels: &Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
-) {
+async fn cancel_sftp_transfers(cancels: &TransferCancels) {
     cancel_sftp_transfers_within(cancels, SFTP_CANCEL_GRACE).await;
 }
 
@@ -7701,7 +7980,7 @@ pub async fn sftp_download(
         let cancelled = cancelled.clone();
         async move {
             use russh_sftp::protocol::OpenFlags;
-            check_transfer_init_cancelled(&cancelled)?;
+            check_transfer_init_cancelled(&cancelled.flag)?;
             let file = s
                 .open_with_flags(remote_path, OpenFlags::READ)
                 .await
@@ -7710,7 +7989,7 @@ pub async fn sftp_download(
                 .metadata()
                 .await
                 .map_err(|e| SftpOpFailure::sftp_step("metadata", e))?;
-            check_transfer_init_cancelled(&cancelled)?;
+            check_transfer_init_cancelled(&cancelled.flag)?;
             // Write to a local temp file first and rename on success; errors
             // remove the temp so partial data never masquerades as complete.
             let tmp_local = format!("{}.zterm-tmp-{}", local_path, transfer_id_num);
@@ -7739,11 +8018,12 @@ pub async fn sftp_download(
         let result = async {
             let mut buf = vec![0u8; 262144];
             let mut transferred: u64 = 0;
+            let mut progress = ProgressThrottle::new(SFTP_PROGRESS_INTERVAL);
             loop {
-                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancelled.is_cancelled() {
                     return Err("Transfer cancelled".to_string());
                 }
-                // Race each blocking step against the cancel flag (P3-07): a
+                // Race each blocking step against the cancel signal (P3-07): a
                 // 256 KB chunk over a stalled link — or a server that stops
                 // answering mid-request — otherwise postpones cancel/close
                 // until the syscall returns. Dropping the in-flight SFTP
@@ -7751,7 +8031,7 @@ pub async fn sftp_download(
                 // discards the unclaimed reply.
                 use tokio::io::AsyncReadExt;
                 let n = tokio::select! {
-                    _ = wait_cancelled(&cancelled) => return Err("Transfer cancelled".to_string()),
+                    _ = cancelled.cancelled() => return Err("Transfer cancelled".to_string()),
                     r = file.read(&mut buf) => r.map_err(|e| format!("read: {e}"))?,
                 };
                 if n == 0 {
@@ -7759,10 +8039,21 @@ pub async fn sftp_download(
                 }
                 use tokio::io::AsyncWriteExt;
                 tokio::select! {
-                    _ = wait_cancelled(&cancelled) => return Err("Transfer cancelled".to_string()),
+                    _ = cancelled.cancelled() => return Err("Transfer cancelled".to_string()),
                     r = local.write_all(&buf[..n]) => r.map_err(|e| format!("write: {e}"))?,
                 }
                 transferred += n as u64;
+                if progress.should_emit(transferred, total, std::time::Instant::now()) {
+                    let _ = app2.emit(
+                        "sftp-progress",
+                        json!({
+                            "tabId": tid, "transferId": tid_num,
+                            "transferred": transferred, "total": total
+                        }),
+                    );
+                }
+            }
+            if transferred > 0 && progress.needs_final_emit(transferred) {
                 let _ = app2.emit(
                     "sftp-progress",
                     json!({
@@ -7964,18 +8255,21 @@ pub async fn sftp_upload(
     // uploads of one destination cannot collide on it.
     let remote_backup = format!("{}.zterm-bak-{}", remote_path, transfer_id_num);
     // Clean up the cancel registry when init fails
-    let (sftp, init_result) = transfer_init_with_rebuild(
-        &app,
-        &state,
-        tab_id,
-        &registration,
-        sftp,
-        |s| {
+    let (sftp, init_result) =
+        transfer_init_with_rebuild(&app, &state, tab_id, &registration, sftp, |s| {
             let cancelled = cancelled.clone();
-            async move { prepare_upload(&s, local_path, remote_path, transfer_id_num, &cancelled).await }
-        },
-    )
-    .await?;
+            async move {
+                prepare_upload(
+                    &s,
+                    local_path,
+                    remote_path,
+                    transfer_id_num,
+                    &cancelled.flag,
+                )
+                .await
+            }
+        })
+        .await?;
     let (local_meta, tmp_remote, mut file, mut local) = match init_result {
         Ok(v) => v,
         Err(e) => {
@@ -7994,8 +8288,9 @@ pub async fn sftp_upload(
         let result = async {
             let mut buf = vec![0u8; 262144];
             let mut transferred: u64 = 0;
+            let mut progress = ProgressThrottle::new(SFTP_PROGRESS_INTERVAL);
             loop {
-                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                if cancelled.is_cancelled() {
                     return Err("Transfer cancelled".to_string());
                 }
                 // Cancel-checked IO (P3-07): a stalled link or a wedged server
@@ -8004,17 +8299,28 @@ pub async fn sftp_upload(
                 // session multiplexes by request id and discards the reply.
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let n = tokio::select! {
-                    _ = wait_cancelled(&cancelled) => return Err("Transfer cancelled".to_string()),
+                    _ = cancelled.cancelled() => return Err("Transfer cancelled".to_string()),
                     r = local.read(&mut buf) => r.map_err(|e| format!("read: {e}"))?,
                 };
                 if n == 0 {
                     break;
                 }
                 tokio::select! {
-                    _ = wait_cancelled(&cancelled) => return Err("Transfer cancelled".to_string()),
+                    _ = cancelled.cancelled() => return Err("Transfer cancelled".to_string()),
                     r = file.write_all(&buf[..n]) => r.map_err(|e| format!("write: {e}"))?,
                 }
                 transferred += n as u64;
+                if progress.should_emit(transferred, total, std::time::Instant::now()) {
+                    let _ = app2.emit(
+                        "sftp-progress",
+                        json!({
+                            "tabId": tid, "transferId": tid_num,
+                            "transferred": transferred, "total": total
+                        }),
+                    );
+                }
+            }
+            if transferred > 0 && progress.needs_final_emit(transferred) {
                 let _ = app2.emit(
                     "sftp-progress",
                     json!({
@@ -8225,20 +8531,41 @@ pub fn quit_ready() -> Value {
 // OSC 52 is triggered by terminal output (vim/tmux yank), outside any WebView2 user
 // gesture, so navigator.clipboard throws NotAllowedError — the system clipboard API is required
 
+// Keep one persistent arboard Clipboard instance across calls: on Linux X11
+// the clipboard contents vanish the moment a transient Clipboard is dropped,
+// and reusing the handle avoids repeated OS initialization everywhere.
+static SYSTEM_CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+
+fn with_system_clipboard<T>(
+    op: impl Fn(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+) -> Result<T, String> {
+    let mut slot = SYSTEM_CLIPBOARD.lock();
+    if slot.is_none() {
+        *slot = Some(arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?);
+    }
+    match op(slot.as_mut().expect("clipboard initialized")) {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            let mut fresh = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
+            let res = op(&mut fresh).map_err(|e| format!("clipboard: {e}"));
+            *slot = Some(fresh);
+            res
+        }
+    }
+}
+
 #[tauri::command]
 pub fn clipboard_write_text(args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
-    cb.set_text(text).map_err(|e| format!("clipboard: {e}"))?;
+    with_system_clipboard(|cb| cb.set_text(text))?;
     Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
 pub fn clipboard_read_text(args: Vec<Value>) -> Result<String, String> {
     let _ = args;
-    let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
-    cb.get_text().map_err(|e| format!("clipboard: {e}"))
+    with_system_clipboard(|cb| cb.get_text())
 }
 
 // ── Unit tests ──
@@ -9984,21 +10311,19 @@ mod tests {
     async fn finish_reaped_ssh_session_cancels_transfers_and_disconnects_handle() {
         let fixture = shell_fixture(ShellServerMode::AcceptedExit).await;
         let cancels: TransferCancels = Arc::new(Mutex::new(HashMap::new()));
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        cancels.lock().insert("xfer_1".to_string(), flag.clone());
+        let signal = Arc::new(CancelSignal::new());
+        cancels.lock().insert("xfer_1".to_string(), signal.clone());
         let cancels_bg = Arc::clone(&cancels);
-        let flag_bg = Arc::clone(&flag);
+        let signal_bg = Arc::clone(&signal);
         tokio::spawn(async move {
-            while !flag_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+            signal_bg.cancelled().await;
             cancels_bg.lock().remove("xfer_1");
         });
 
         finish_reaped_ssh_session(&fixture.handle, cancels).await;
 
         assert!(
-            flag.load(std::sync::atomic::Ordering::Relaxed),
+            signal.is_cancelled(),
             "reap teardown must cancel active SFTP transfers"
         );
         let reopened = fixture.handle.channel_open_session().await;
@@ -12409,7 +12734,7 @@ mod tests {
     fn transfer_registration_cleanup_removes_only_its_owned_entry() {
         let registry = Arc::new(Mutex::new(HashMap::new()));
         let registration = TransferRegistration::new(registry.clone(), "1".to_string()).unwrap();
-        let successor = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let successor = Arc::new(CancelSignal::new());
         registry.lock().insert("1".to_string(), successor.clone());
         drop(registration);
         assert!(registry
@@ -12695,12 +13020,7 @@ mod tests {
     }
 
     fn script(expect: &str, send: &str) -> LoginScript {
-        LoginScript {
-            expect: expect.into(),
-            send: send.into(),
-            is_regex: false,
-            optional: false,
-        }
+        LoginScript::new(expect.into(), send.into(), false, false)
     }
 
     // Test helper: build an Electron OSCrypt blob (version header + nonce(12) + AES-GCM ciphertext)
@@ -12727,12 +13047,12 @@ mod tests {
 
     #[test]
     fn feed_login_scripts_regex_match() {
-        let mut scripts = vec![LoginScript {
-            expect: r"(\[sudo\] )?password.*".into(),
-            send: "pw".into(),
-            is_regex: true,
-            optional: false,
-        }];
+        let mut scripts = vec![LoginScript::new(
+            r"(\[sudo\] )?password.*".into(),
+            "pw".into(),
+            true,
+            false,
+        )];
         let sends = feed_login_scripts("[sudo] password for user:", &mut scripts);
         assert_eq!(sends, vec!["pw\n"]);
         assert!(scripts.is_empty());
@@ -12740,12 +13060,12 @@ mod tests {
 
     #[test]
     fn feed_login_scripts_invalid_regex_is_no_match() {
-        let mut scripts = vec![LoginScript {
-            expect: "([unclosed".into(),
-            send: "x".into(),
-            is_regex: true,
-            optional: false,
-        }];
+        let mut scripts = vec![LoginScript::new(
+            "([unclosed".into(),
+            "x".into(),
+            true,
+            false,
+        )];
         // An invalid regex counts as no match: no panic; a non-optional script stays for later output
         let sends = feed_login_scripts("anything", &mut scripts);
         assert!(sends.is_empty());
@@ -12757,12 +13077,12 @@ mod tests {
         // Optional = "answer only if the prompt appears": a single miss must
         // NOT discard the step — SSH banner/MOTD chunking is arbitrary, so the
         // prompt may arrive in any later chunk.
-        let mut scripts = vec![LoginScript {
-            expect: "NotPresent".into(),
-            send: "x".into(),
-            is_regex: false,
-            optional: true,
-        }];
+        let mut scripts = vec![LoginScript::new(
+            "NotPresent".into(),
+            "x".into(),
+            false,
+            true,
+        )];
         let sends = feed_login_scripts("Hello world", &mut scripts);
         assert!(sends.is_empty());
         assert_eq!(scripts.len(), 1, "optional script must survive a miss");
@@ -12778,12 +13098,7 @@ mod tests {
         // matches, the skipped optional is dropped with it (its prompt can no
         // longer appear once a later prompt was answered).
         let mut scripts = vec![
-            LoginScript {
-                expect: "yes/no".into(),
-                send: "yes".into(),
-                is_regex: false,
-                optional: true,
-            },
+            LoginScript::new("yes/no".into(), "yes".into(), false, true),
             script("Password:", "secret"),
         ];
         let sends = feed_login_scripts("Password:", &mut scripts);
@@ -12893,12 +13208,12 @@ mod tests {
     fn windowed_feed_keeps_chunk_start_semantics_for_anchored_regex() {
         // The chunk alone is still fed first: a ^-anchored regex keeps
         // matching at the chunk start exactly as before windowing.
-        let mut scripts = vec![LoginScript {
-            expect: "^Password:".into(),
-            send: "pw".into(),
-            is_regex: true,
-            optional: false,
-        }];
+        let mut scripts = vec![LoginScript::new(
+            "^Password:".into(),
+            "pw".into(),
+            true,
+            false,
+        )];
         let mut window = String::new();
         let sends = feed_login_scripts_windowed(&mut window, "Password: ", &mut scripts);
         assert_eq!(sends, vec!["pw\n"]);
@@ -12920,12 +13235,7 @@ mod tests {
     #[test]
     fn retire_login_scripts_reports_required_and_clears_all() {
         let mut scripts = vec![
-            LoginScript {
-                expect: "maybe".into(),
-                send: "y".into(),
-                is_regex: false,
-                optional: true,
-            },
+            LoginScript::new("maybe".into(), "y".into(), false, true),
             script("Password:", "secret"),
         ];
         let missed = retire_login_scripts(&mut scripts).expect("queue was not empty");
@@ -12939,12 +13249,7 @@ mod tests {
 
     #[test]
     fn retire_login_scripts_optional_only_is_silent() {
-        let mut scripts = vec![LoginScript {
-            expect: "maybe".into(),
-            send: "y".into(),
-            is_regex: false,
-            optional: true,
-        }];
+        let mut scripts = vec![LoginScript::new("maybe".into(), "y".into(), false, true)];
         let missed = retire_login_scripts(&mut scripts).expect("queue was not empty");
         assert!(missed.is_empty(), "no required step: nothing to report");
         assert!(scripts.is_empty());
@@ -16677,22 +16982,19 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_sftp_transfers_within_sets_flags_and_drains_registry() {
-        let cancels: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        cancels.lock().insert("t1".to_string(), flag.clone());
+        let cancels: TransferCancels = Arc::new(Mutex::new(HashMap::new()));
+        let signal = Arc::new(CancelSignal::new());
+        cancels.lock().insert("t1".to_string(), signal.clone());
         // Mirror the real transfer task: on cancel it runs cleanup and only
         // then removes its registry entry.
         let c2 = cancels.clone();
-        let f2 = flag.clone();
+        let s2 = signal.clone();
         tokio::spawn(async move {
-            while !f2.load(std::sync::atomic::Ordering::Relaxed) {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+            s2.cancelled().await;
             c2.lock().remove("t1");
         });
         cancel_sftp_transfers_within(&cancels, std::time::Duration::from_millis(500)).await;
-        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(signal.is_cancelled());
         assert!(
             cancels.lock().is_empty(),
             "registry must drain within the grace"
@@ -16701,10 +17003,9 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_sftp_transfers_within_bails_after_grace_when_wedged() {
-        let cancels: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        cancels.lock().insert("stuck".to_string(), flag.clone());
+        let cancels: TransferCancels = Arc::new(Mutex::new(HashMap::new()));
+        let signal = Arc::new(CancelSignal::new());
+        cancels.lock().insert("stuck".to_string(), signal.clone());
         // Nothing ever removes the entry: the wait must bail at the grace, not hang.
         let start = std::time::Instant::now();
         cancel_sftp_transfers_within(&cancels, std::time::Duration::from_millis(200)).await;
@@ -16714,7 +17015,7 @@ mod tests {
             "wedged transfer blocked the close path: {elapsed:?}"
         );
         assert!(
-            flag.load(std::sync::atomic::Ordering::Relaxed),
+            signal.is_cancelled(),
             "the flag is set even when the entry never drains"
         );
         assert!(!cancels.lock().is_empty());
@@ -18504,5 +18805,153 @@ mod tests {
         // Saved rules pass through untouched.
         let p = highlight_rules_payload(&json!({ "highlightRules": [{ "regex": "error" }] }));
         assert_eq!(p["rules"], json!([{ "regex": "error" }]));
+    }
+
+    #[test]
+    fn local_pty_outbox_flushes_at_threshold_and_drains_on_finish() {
+        // Large flush_ms proves threshold and finish both wake immediately
+        // instead of waiting out the coalescing timer.
+        let outbox = Arc::new(LocalPtyOutbox::new(500, 16, 64));
+        let producer = Arc::clone(&outbox);
+        let handle = std::thread::spawn(move || {
+            producer.push(b"0123456789abcdef"); // hits 16-byte threshold immediately
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            producer.push(b"tail");
+            producer.finish();
+        });
+
+        let start = std::time::Instant::now();
+        let first = outbox.next_batch().expect("first threshold batch");
+        assert_eq!(first, b"0123456789abcdef");
+        let second = outbox.next_batch().expect("finish tail batch");
+        assert_eq!(second, b"tail");
+        assert!(outbox.next_batch().is_none(), "EOF returns None after tail");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(300),
+            "threshold and finish must wake without waiting 500ms: {:?}",
+            start.elapsed()
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn local_pty_outbox_backpressures_without_dropping_bytes() {
+        let outbox = Arc::new(LocalPtyOutbox::new(0, 8, 16));
+        let producer = Arc::clone(&outbox);
+        let handle = std::thread::spawn(move || {
+            for i in 0u8..8 {
+                producer.push(&[i; 8]);
+            }
+            producer.finish();
+        });
+        let mut received = Vec::new();
+        while let Some(chunk) = outbox.next_batch() {
+            received.extend_from_slice(&chunk);
+        }
+        handle.join().unwrap();
+        let expected: Vec<u8> = (0u8..8).flat_map(|i| [i; 8]).collect();
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn login_script_precompiled_regex_matches_and_rejects_invalid() {
+        let mut scripts = parse_login_scripts(&json!([
+            { "expect": r"^Login:\s*$", "send": "root", "isRegex": true, "optional": false },
+            { "expect": "([broken", "send": "nope", "isRegex": true, "optional": true },
+            { "expect": "Password:", "send": "pw", "isRegex": false, "optional": false },
+        ]));
+        assert_eq!(scripts.len(), 3);
+        assert!(scripts[0].compiled_regex.is_some());
+        assert!(scripts[1].compiled_regex.is_none());
+        assert!(scripts[2].compiled_regex.is_none());
+        assert_eq!(feed_login_scripts("Login: ", &mut scripts), vec!["root\n"]);
+        // Invalid optional regex stays unmatched and is skipped once the required step matches.
+        assert_eq!(feed_login_scripts("Password:", &mut scripts), vec!["pw\n"]);
+        assert!(scripts.is_empty());
+    }
+
+    #[test]
+    fn cwd_window_fast_path_skips_plain_text_and_preserves_split_esc() {
+        let mut w = String::new();
+        assert_eq!(window_cwd_after(&mut w, "ordinary log output\r\n"), None);
+        assert!(
+            w.is_empty(),
+            "plain text without ESC should not grow window"
+        );
+        assert_eq!(
+            window_cwd_after(&mut w, "\x1b[32mcolored output\x1b[0m\r\n"),
+            None
+        );
+        // Split right between ESC and `]` across two chunks must still match.
+        let mut split = String::new();
+        assert_eq!(window_cwd_after(&mut split, "prompt\x1b"), None);
+        assert_eq!(
+            window_cwd_after(&mut split, "]7;file://host/var/log\x07$ ").as_deref(),
+            Some("/var/log")
+        );
+    }
+
+    #[test]
+    fn sftp_progress_throttle_delivers_first_throttles_middle_and_guarantees_final() {
+        let interval = std::time::Duration::from_millis(50);
+        let mut t = ProgressThrottle::new(interval);
+        let t0 = std::time::Instant::now();
+        // First chunk always emits.
+        assert!(t.should_emit(100, 1000, t0));
+        // Rapid subsequent chunks within interval are suppressed.
+        assert!(!t.should_emit(200, 1000, t0 + std::time::Duration::from_millis(10)));
+        assert!(!t.should_emit(300, 1000, t0 + std::time::Duration::from_millis(49)));
+        // Once interval elapses, progress emits again.
+        assert!(t.should_emit(400, 1000, t0 + std::time::Duration::from_millis(50)));
+        // Final byte count emits immediately even inside the throttle window.
+        assert!(t.should_emit(1000, 1000, t0 + std::time::Duration::from_millis(60)));
+        assert!(!t.needs_final_emit(1000));
+        // If EOF arrives early before total, needs_final_emit catches the unreported tail.
+        let mut t2 = ProgressThrottle::new(interval);
+        assert!(t2.should_emit(100, 1000, t0));
+        assert!(!t2.should_emit(250, 1000, t0 + std::time::Duration::from_millis(5)));
+        assert!(t2.needs_final_emit(250));
+    }
+
+    #[tokio::test]
+    async fn cancel_signal_wakes_immediately_without_polling() {
+        let signal = Arc::new(CancelSignal::new());
+        let s2 = Arc::clone(&signal);
+        let start = std::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            s2.cancel();
+        });
+        signal.cancelled().await;
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(150),
+            "notify-based cancel must wake far faster than 200ms poll: {:?}",
+            start.elapsed()
+        );
+        // Already-cancelled signal returns immediately without hanging.
+        signal.cancelled().await;
+    }
+
+    #[tokio::test]
+    async fn config_write_queue_preserves_strict_fifo_order() {
+        let queue = ConfigWriteQueue::spawn("zterm-test-config-writer");
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut futs = Vec::new();
+        for idx in 1..=5u32 {
+            let order = Arc::clone(&order);
+            futs.push(queue.enqueue(move || {
+                if idx == 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                order.lock().push(idx);
+                Ok(idx)
+            }));
+        }
+        let mut results = Vec::new();
+        for fut in futs {
+            results.push(fut.await.unwrap());
+        }
+        assert_eq!(results, vec![1, 2, 3, 4, 5]);
+        assert_eq!(*order.lock(), vec![1, 2, 3, 4, 5]);
     }
 }
