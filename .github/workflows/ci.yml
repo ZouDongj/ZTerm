@@ -9,6 +9,8 @@ jobs:
   rust:
     name: Rust (fmt + check + test)
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: -D warnings
     defaults:
       run:
         working-directory: src-tauri
@@ -25,8 +27,8 @@ jobs:
       - name: Format check
         run: cargo fmt -- --check
 
-      - name: Compile check
-        run: cargo check
+      - name: Compile check (all targets)
+        run: cargo check --all-targets
 
       - name: Unit tests
         run: cargo test

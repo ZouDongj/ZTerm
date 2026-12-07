@@ -1097,13 +1097,6 @@ const TabManager = {
             }
         });
         ipcRenderer.send('get-profiles');
-
-        const main = document.getElementById('main-area');
-        if (main) {
-            main.ondragover = (e) => this._onMainDragOver(e);
-            main.ondragleave = (e) => this._onMainDragLeave(e);
-            main.ondrop = (e) => this._onMainDrop(e);
-        }
     },
 
     createTabSilent(name, command, type, sshOpts, args) {
@@ -3999,7 +3992,6 @@ const TabManager = {
             const inMain = !!(mainEl && ev.clientX >= mainEl.getBoundingClientRect().left && ev.clientX <= mainEl.getBoundingClientRect().right && ev.clientY >= mainEl.getBoundingClientRect().top && ev.clientY <= mainEl.getBoundingClientRect().bottom);
             if (inMain) {
                 document.querySelectorAll('.tab').forEach(t => t.classList.remove('drag-over-left', 'drag-over-right'));
-                this._hideDropZone();
                 const targetTab = this.getActive();
                 if (targetTab && targetTab.type !== 'settings' && this._dragTab.sourceTabId !== targetTab.id) {
                     // Hit test keeps the Electron original tolerance
@@ -4221,25 +4213,10 @@ const TabManager = {
         document.addEventListener('pointercancel', cancelDrag);
     },
 
-    _onTabDragStart(e, tabId) {
-        const tab = this.tabs.find(t => t.id === tabId);
-        if (!tab || tab.type === 'settings') { e.preventDefault(); return; }
-        this._cancelPendingTabReveal();
-        this._cancelTabStripScroll();
-        this._dragTab = { sourceTabId: tabId, targetTabId: null, side: null, targetPaneId: null };
-        e.dataTransfer.effectAllowed = 'move';
-        e.dataTransfer.setData('text/plain', tabId);
-        const el = document.querySelector('.tab[data-tab="' + tabId + '"]');
-        if (el) setTimeout(() => el.classList.add('dragging'), 0);
-        const main = document.getElementById('main-area');
-        if (main) main.classList.add('drop-target');
-    },
-
     _onTabDragEnd(e) {
         document.querySelectorAll('.tab').forEach(el => { el.classList.remove('dragging', 'drag-over-left', 'drag-over-right'); });
         const main = document.getElementById('main-area');
         if (main) main.classList.remove('drop-target');
-        this._hideDropZone();
         this._dragTab = null;
     },
 
@@ -4630,27 +4607,6 @@ const TabManager = {
         return tab;
     },
 
-    _showDropZone() {
-        let dz = document.getElementById('drop-zone-overlay');
-        if (!dz) {
-            dz = document.createElement('div');
-            dz.id = 'drop-zone-overlay';
-            dz.className = 'drop-zone';
-            dz.innerHTML = '<div class=zone-left></div><div class=zone-right></div><div class=zone-top></div><div class=zone-bottom></div>';
-            document.getElementById('main-area').appendChild(dz);
-        }
-        dz.classList.add('active');
-    },
-
-    _hideDropZone() {
-        const dz = document.getElementById('drop-zone-overlay');
-        if (dz) {
-            dz.classList.remove('active');
-            dz.querySelectorAll('.zone').forEach(z => z.classList.remove('show'));
-        }
-        document.querySelectorAll('.split-pane.drop-target, .term-wrap.drop-target').forEach(el => { el.classList.remove('drop-target', 'drop-left', 'drop-right', 'drop-top', 'drop-bottom'); });
-    },
-
     _pickDropSide(rx, ry, edge = 0.28) {
         const dL = rx, dR = 1 - rx, dT = ry, dB = 1 - ry;
         const minD = Math.min(dL, dR, dT, dB);
@@ -4660,65 +4616,6 @@ const TabManager = {
         if (Math.abs(minD - dR) < eps) return 'r';
         if (Math.abs(minD - dT) < eps) return 't';
         return 'b';
-    },
-
-    _onMainDragOver(e) {
-        if (!this._dragTab) return;
-        const targetTab = this.getActive();
-        if (!targetTab || targetTab.type === 'settings') return;
-        if (this._dragTab.sourceTabId === targetTab.id) return;
-        e.preventDefault();
-        e.dataTransfer = e.dataTransfer || { dropEffect: 'move' }; // pointer events have no dataTransfer
-        const main = document.getElementById('main-area');
-        if (!main) return;
-        const rect = main.getBoundingClientRect();
-        const x = e.clientX - rect.left, y = e.clientY - rect.top;
-        document.querySelectorAll('.split-pane.drop-target, .term-wrap.drop-target').forEach(el => { el.classList.remove('drop-target', 'drop-left', 'drop-right', 'drop-top', 'drop-bottom'); });
-        const sideToClass = s => s ? { l: 'left', r: 'right', t: 'top', b: 'bottom' }[s] : null;
-        let side = null, targetPaneEl = null;
-        if (targetTab.splitRoot) {
-            this._hideDropZone();
-            const paneEls = main.querySelectorAll('#split_' + targetTab.id + ' .split-pane');
-            const hitPad = GAP_PX / 2;
-            for (const el of paneEls) {
-                const pr = el.getBoundingClientRect();
-                if (x >= pr.left - rect.left - hitPad && x <= pr.right - rect.left + hitPad && y >= pr.top - rect.top - hitPad && y <= pr.bottom - rect.top + hitPad) {
-                    const pid = el.getAttribute('data-pane');
-                    const tp = findPane(targetTab, pid);
-                    if (tp) {
-                        const rx = (x - (pr.left - rect.left)) / pr.width, ry = (y - (pr.top - rect.top)) / pr.height;
-                        side = this._pickDropSide(rx, ry);
-                        if (side) targetPaneEl = el;
-                    }
-                    break;
-                }
-            }
-        } else {
-            this._hideDropZone();
-            const wrap = document.getElementById('wrap_' + targetTab.id);
-            if (wrap) {
-                const wr = wrap.getBoundingClientRect();
-                const rx = (e.clientX - wr.left) / wr.width;
-                const ry = (e.clientY - wr.top) / wr.height;
-                side = this._pickDropSide(rx, ry, 0.30);
-                if (side) wrap.classList.add('drop-target', 'drop-' + sideToClass(side));
-            }
-        }
-        if (targetPaneEl && side) targetPaneEl.classList.add('drop-target', 'drop-' + sideToClass(side));
-        this._dragTab.targetTabId = side ? targetTab.id : null;
-        this._dragTab.side = side;
-        this._dragTab.targetPaneId = (targetPaneEl && side) ? targetPaneEl.getAttribute('data-pane') : null;
-    },
-
-    _onMainDragLeave(e) { const main = document.getElementById('main-area'); if (main && !main.contains(e.relatedTarget)) this._hideDropZone(); },
-
-    _onMainDrop(e) {
-        e.preventDefault();
-        this._hideDropZone();
-        if (!this._dragTab || !this._dragTab.targetTabId || !this._dragTab.side) { this._dragTab = null; return; }
-        const src = this._dragTab.sourceTabId, tgt = this._dragTab.targetTabId, sd = this._dragTab.side, pid = this._dragTab.targetPaneId;
-        this._dragTab = null;
-        this._moveTerminalToTab(src, tgt, sd, pid);
     },
 
 };

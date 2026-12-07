@@ -11880,14 +11880,14 @@ mod tests {
                             )
                             .await;
                         });
-                        session.channel_success(channel_id);
+                        let _ = session.channel_success(channel_id);
                     }
                     None => {
-                        session.channel_failure(channel_id);
+                        let _ = session.channel_failure(channel_id);
                     }
                 }
             } else {
-                session.channel_failure(channel_id);
+                let _ = session.channel_failure(channel_id);
             }
             Ok(())
         }
