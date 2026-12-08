@@ -1,13 +1,13 @@
 # ZTerm
 
-A Windows terminal with SSH management, split panes, SFTP file transfer, and a Material-You-inspired interface. Built with Tauri 2, WebView2, xterm.js, and vanilla HTML/CSS/JavaScript.
+A Windows terminal with SSH management, split panes, SFTP file transfer, and a dark Luminous Ink interface. Built with Tauri 2, WebView2, xterm.js, and vanilla HTML/CSS/JavaScript.
 
 ## Features
 
-- Multi-tab local terminals with PowerShell, CMD, Git Bash, and WSL detection.
-- SSH profiles and groups, password or public-key authentication, reconnect actions, and Expect/Send login scripts.
+- Multi-tab local terminals with PowerShell, CMD, Git Bash, and WSL detection, plus smooth horizontal scrolling on overflowing tab strips.
+- SSH profiles and groups, password or public-key authentication, reconnect actions with working-directory restoration, and Expect/Send login scripts.
 - Horizontal and vertical split panes, resizing, maximizing, and drag reordering.
-- SFTP browsing, upload/download, drag-and-drop, progress, and cancellation. Right-click actions include file downloads, renaming, and deletion, plus directory opening, renaming, and empty-directory removal. Follow CWD uses shell directory reports; availability depends on the remote shell integration.
+- SFTP browsing, upload/download, drag-and-drop, progress, and cancellation, with explicit guidance and guarded SSH reconnect when the remote SFTP subsystem is refused. Right-click actions include file downloads, renaming, and deletion, plus directory opening, renaming, and empty-directory removal. Follow CWD uses shell directory reports; availability depends on the remote shell integration.
 - Terminal color schemes, grouped quick commands, keyword/regex highlights, and editable keyboard shortcuts.
 - Smooth cursors and conservative TUI software-caret recognition.
 
@@ -73,4 +73,4 @@ The Rust backend uses russh for SSH, russh-sftp for file transfer, portable-pty/
 
 ## License
 
-MIT © 2026 zoudongjie. See [LICENSE](LICENSE). Bundled xterm.js and addon notices are in [src/vendor](src/vendor).
+MIT © 2026 zoudongjie. See [LICENSE](LICENSE). Bundled xterm.js and addon notices are in [src/vendor](src/vendor); bundled JetBrainsMonoNL Nerd Font Mono notices (SIL OFL 1.1) are in [src/assets/fonts](src/assets/fonts).
