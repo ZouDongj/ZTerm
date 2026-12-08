@@ -134,24 +134,31 @@ function createHighlightStreamState(sgr) {
         sgr: sgr || createSgrState(), sgrKnown: true, alternate: false };
 }
 
+const _HIGHLIGHT_GROUND_TRIGGER = /[\x1b\x80-\x9f]/;
+
 // A lexer, not a terminal emulator: identify bytes unsafe for decoration and
 // track only the rendition/modes highlighting needs. String payloads are never
 // retained. CSI collection has a fixed cap, even for an unterminated sequence.
-function scanHighlightLine(line, state, disableAlternate = false) {
-    const ranges = [];
-    const changes = [];
+function scanHighlightLine(line, state, disableAlternate = false, trackOnly = false) {
+    // In ground state with trackOnly enabled, only ESC (0x1b) and C1 controls
+    // (0x80-0x9f) can trigger any state transition; plain text/UTF-8 chunks
+    // can skip the per-character JS loop via a single native regex scan.
+    if (trackOnly && state.mode === 'ground' && !_HIGHLIGHT_GROUND_TRIGGER.test(line)) {
+        return { ranges: [], changes: [] };
+    }
+    const ranges = trackOnly ? null : [];
+    const changes = trackOnly ? null : [];
     const enter = mode => {
         state.mode = mode;
         state.params = '';
         state.overflow = false;
         state.intermediate = false;
     };
-    const snapshot = end => changes.push({ end, sgr: { ...state.sgr } });
+    const snapshot = trackOnly ? null : (end => changes.push({ end, sgr: { ...state.sgr } }));
     for (let i = 0; i < line.length; i++) {
         const code = line.charCodeAt(i);
-        const ch = line[i];
         const control = code < 0x20 || (code >= 0x7f && code <= 0x9f);
-        if (state.mode !== 'ground' || control || !state.sgrKnown || (disableAlternate && state.alternate)) {
+        if (!trackOnly && (state.mode !== 'ground' || control || !state.sgrKnown || (disableAlternate && state.alternate))) {
             const last = ranges[ranges.length - 1];
             if (last && last.end === i) last.end++;
             else ranges.push({ start: i, end: i + 1 });
@@ -171,6 +178,7 @@ function scanHighlightLine(line, state, disableAlternate = false) {
         if (state.mode === 'escape' || state.mode === 'escape-intermediate') {
             if (code >= 0x20 && code <= 0x2f) { state.mode = 'escape-intermediate'; continue; }
             if (code < 0x30 || code > 0x7e) continue;
+            const ch = line[i];
             if (state.mode === 'escape') {
                 if (ch === '[') { enter('csi'); continue; }
                 if (ch === ']') { enter('osc'); continue; }
@@ -179,13 +187,14 @@ function scanHighlightLine(line, state, disableAlternate = false) {
                     Object.assign(state.sgr, createSgrState());
                     state.sgrKnown = true;
                     state.alternate = false;
-                    snapshot(i + 1);
+                    if (snapshot) snapshot(i + 1);
                 }
             }
             enter('ground');
             continue;
         }
         if (state.mode !== 'csi') continue;
+        const ch = line[i];
         if (code >= 0x40 && code <= 0x7e) {
             if (!state.intermediate && ch === 'm' && !/^[<=>?]/.test(state.params)) {
                 const values = state.params.split(';');
@@ -203,7 +212,7 @@ function scanHighlightLine(line, state, disableAlternate = false) {
                     // restoring a guessed rendition after an unsupported SGR.
                     state.sgrKnown = false;
                 }
-                snapshot(i + 1);
+                if (snapshot) snapshot(i + 1);
             }
             if (!state.overflow && !state.intermediate && (ch === 'h' || ch === 'l') && /^\?[0-9;]*$/.test(state.params)) {
                 const modes = state.params.slice(1).split(';').slice(0, 32).map(Number);
@@ -220,14 +229,19 @@ function scanHighlightLine(line, state, disableAlternate = false) {
             state.intermediate = true;
         }
     }
-    return { ranges, changes };
+    return trackOnly ? { ranges: [], changes: [] } : { ranges, changes };
 }
 
 function _getEscapeRanges(s) {
     return scanHighlightLine(s, createHighlightStreamState()).ranges;
 }
 
+const MAX_HIGHLIGHT_SEQ_CACHE = 256;
+const _highlightBeginSeqCache = new Map();
+
 function _getHighlightBeginSeq(rule) {
+    const key = `${rule.foreground ? (rule.foregroundColor || '') : ''}\0${rule.background ? (rule.backgroundColor || '') : ''}\0${rule.bold ? 1 : 0}${rule.italic ? 1 : 0}${rule.underline ? 1 : 0}`;
+    if (_highlightBeginSeqCache.has(key)) return _highlightBeginSeqCache.get(key);
     let seq = '';
     if (rule.foreground && rule.foregroundColor) {
         const rgb = _hexToRgb(rule.foregroundColor);
@@ -240,6 +254,10 @@ function _getHighlightBeginSeq(rule) {
     if (rule.bold) seq += '\x1b[1m';
     if (rule.italic) seq += '\x1b[3m';
     if (rule.underline) seq += '\x1b[4m';
+    if (_highlightBeginSeqCache.size >= MAX_HIGHLIGHT_SEQ_CACHE) {
+        _highlightBeginSeqCache.delete(_highlightBeginSeqCache.keys().next().value);
+    }
+    _highlightBeginSeqCache.set(key, seq);
     return seq;
 }
 
@@ -265,9 +283,12 @@ function normalizeHighlightColor(hex) {
 function applyHighlightToLine(line, rules, carriedState, streamState, disableAlternate = false) {
     if (!line) return line;
     const stream = streamState || createHighlightStreamState(carriedState);
+    if (!rules || rules.length === 0) {
+        scanHighlightLine(line, stream, disableAlternate, true);
+        return line;
+    }
     const startState = { ...stream.sgr };
     const { ranges, changes } = scanHighlightLine(line, stream, disableAlternate);
-    if (!rules || rules.length === 0) return line;
     // Skip rule matching when the entire line (and trailing zero-width anchor)
     // is protected, e.g. alternate-screen TUI output with highlightAlternateDisable.
     if (ranges.length === 1 && ranges[0].start === 0 && ranges[0].end === line.length

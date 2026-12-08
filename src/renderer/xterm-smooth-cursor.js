@@ -238,6 +238,17 @@
     const ECHO_INPUT_QUEUE_MAX = 64;
     const ECHO_INPUT_QUEUE_MS = 1500; // same freshness horizon as write evidence
     let echoInputQueue = []; // [{ ch, at }]
+    // Reusable scratch vertex buffers for drawCursor / drawBlockGlyph /
+    // drawRestoreCell. These passes run sequentially inside a single renderRows
+    // frame (never nested on the same renderer slot), so reusing one typed-array
+    // set per adapter eliminates per-frame Float32Array allocations during
+    // 120Hz smooth-cursor animations.
+    const scratchRectVertices = { attributes: new Float32Array(32), count: 1 };
+    const scratchGlyphVertices = {
+      count: 11,
+      attributes: new Float32Array(11),
+      attributesBuffers: [new Float32Array(11), new Float32Array(11)],
+    };
 
     function pruneInputQueue() {
       const now = clock();
@@ -306,6 +317,9 @@
         echoWriteBatches = [];
         pendingWriteEcho = false;
       }
+      // Unit write evidence is only consumed by the alternate-buffer protocol
+      // cursor echo path; skip Set/string allocations on normal-buffer output.
+      if (bufferType !== 'alternate') return;
       const at = clock();
       const last = echoWriteBatches[echoWriteBatches.length - 1];
       const batch = last && last.seq === info.chunkSeq ? last : null;
@@ -341,6 +355,11 @@
         echoChunkCells = new Map();
         echoChunkRowText = new Map();
       }
+      // Rich chunk write evidence is consumed ONLY by the protocol-cursor echo
+      // path on the alternate buffer (see drawCursor / classifyRichEcho). On
+      // the normal buffer the time window owns echo classification, so skip
+      // per-cell Map/string allocations on high-throughput shell log floods.
+      if (bufferType !== 'alternate') return;
       const at = clock();
       // This callback runs before xterm parses the chunk. Preserve the prior
       // text only for small chunks that write column zero: a cross-row echo
@@ -1103,9 +1122,10 @@
         // leaves the verified legacy positives (multiplexer grammars)
         // intact. Computed before the frame-epoch bump below so entries
         // recorded since the previous retarget count as this frame's writes.
-        const richDecision = lastTarget !== null && cursorBeforeBase.software !== true
+        const onAltBuffer = terminal.buffer.active.type === 'alternate';
+        const richDecision = onAltBuffer && lastTarget !== null && cursorBeforeBase.software !== true
           ? classifyRichEcho(cursorBeforeBase) : null;
-        pendingWriteEcho = lastTarget !== null && echoWriteCovers(lastTarget.y, lastTarget.x)
+        pendingWriteEcho = onAltBuffer && lastTarget !== null && echoWriteCovers(lastTarget.y, lastTarget.x)
           && richDecision !== 'nav';
         pendingChunkEcho = richDecision === 'echo';
         // This retarget closes the current frame: later writes belong to the
@@ -1122,10 +1142,12 @@
       lastTarget = { x: cursorBeforeBase.x, y: cursorBeforeBase.y };
       // Vacated-row baseline for the NEXT retarget's row-delta check: the
       // row text as drawn under the target now, captured after every
-      // drawable pass — never at retarget time, which would already include
-      // the new frame's parsing (kept private; the public snapshot target
-      // stays {x,y}).
-      lastTargetRowText = protocolRowText(lastTarget.y);
+      // drawable pass on the alternate buffer (the only buffer where
+      // classifyRichEcho consumes it) — never at retarget time, which would
+      // already include the new frame's parsing (kept private; the public
+      // snapshot target stays {x,y}).
+      lastTargetRowText = terminal.buffer.active.type === 'alternate'
+        ? protocolRowText(lastTarget.y) : null;
       const visual = motion.tick(at);
       lastDrawElapsedMs = motion.animating ? Math.max(0, at - motion.startedAt) : null;
       // Narrow scope: the caret may have been painted on a row that xterm did
@@ -1208,6 +1230,23 @@
       scheduleContinuation();
     }
 
+    let continuationHandle = null;
+    let continuationKind = null;
+
+    function cancelContinuation() {
+      if (continuationHandle === null) return;
+      const handle = continuationHandle;
+      const kind = continuationKind;
+      continuationHandle = null;
+      continuationKind = null;
+      continuationQueued = false;
+      if (kind === 'raf' && typeof root.cancelAnimationFrame === 'function') {
+        try { root.cancelAnimationFrame(handle); } catch (e) {}
+      } else if (kind === 'timeout' && typeof root.clearTimeout === 'function') {
+        try { root.clearTimeout(handle); } catch (e) {}
+      }
+    }
+
     function scheduleContinuation() {
       if (disposed || continuationQueued || diagnostic.held) return;
       continuationQueued = true;
@@ -1218,13 +1257,12 @@
       // restores the full ~13, one draw per vsync. Fallbacks keep
       // non-browser (test) environments on a microtask path, where synthetic
       // clocks cannot pump real timers.
-      const raf = typeof root.requestAnimationFrame === 'function'
-        ? root.requestAnimationFrame.bind(root)
-        : typeof root.queueMicrotask === 'function'
-          ? function (callback) { root.queueMicrotask(callback); }
-          : function (callback) { root.setTimeout(callback, 16); };
-      raf(function () {
+      let fired = false;
+      const run = function () {
+        fired = true;
         continuationQueued = false;
+        continuationHandle = null;
+        continuationKind = null;
         if (disposed || diagnostic.held) return;
         instrumentation.continuationRequests += 1;
         if (typeof root.requestAnimationFrame === 'function') {
@@ -1251,7 +1289,20 @@
           }
         }
         renderer._requestRedrawViewport();
-      });
+      };
+      if (typeof root.requestAnimationFrame === 'function') {
+        continuationKind = 'raf';
+        const handle = root.requestAnimationFrame(run);
+        if (!fired && continuationQueued) continuationHandle = handle;
+      } else if (typeof root.queueMicrotask === 'function') {
+        continuationKind = 'microtask';
+        continuationHandle = null;
+        root.queueMicrotask(run);
+      } else {
+        continuationKind = 'timeout';
+        const handle = root.setTimeout(run, 16);
+        if (!fired && continuationQueued) continuationHandle = handle;
+      }
     }
 
     function readCursor() {
@@ -1372,7 +1423,9 @@
       } else {
         widthPx = renderer._devicePixelRatio * terminal.options.cursorWidth;
       }
-      const temporaryVertices = { attributes: new Float32Array(32), count: 1 };
+      scratchRectVertices.attributes.fill(0);
+      scratchRectVertices.count = 1;
+      const temporaryVertices = scratchRectVertices;
       const previousVertices = rectangle._verticesCursor;
       rectangle._verticesCursor = temporaryVertices;
       try {
@@ -1387,12 +1440,13 @@
         );
         rectangle.renderCursor();
         instrumentation.rectangleDrawPasses += 1;
+        const attrs = temporaryVertices.attributes;
         instrumentation.lastRectangle = {
           x: visual.x,
           y: visual.y,
           widthCells,
           widthPx,
-          attributes: Array.from(temporaryVertices.attributes.slice(0, 8)),
+          attributes: [attrs[0], attrs[1], attrs[2], attrs[3], attrs[4], attrs[5], attrs[6], attrs[7]],
         };
       } finally {
         rectangle._verticesCursor = previousVertices;
@@ -1481,11 +1535,11 @@
       const py1 = Math.ceil((visual.y + 1) * cellHeight);
       const scissor = [px0, renderer._canvas.height - py1, px1 - px0, py1 - py0];
 
-      const temporaryVertices = {
-        count: 11,
-        attributes: new Float32Array(11),
-        attributesBuffers: [new Float32Array(11), new Float32Array(11)],
-      };
+      scratchGlyphVertices.attributes.fill(0);
+      scratchGlyphVertices.attributesBuffers[0].fill(0);
+      scratchGlyphVertices.attributesBuffers[1].fill(0);
+      scratchGlyphVertices.count = 11;
+      const temporaryVertices = scratchGlyphVertices;
       const previousVertices = glyph._vertices;
       const previousActiveBuffer = glyph._activeBuffer;
       glyph._vertices = temporaryVertices;
@@ -1575,7 +1629,9 @@
       const restoreBg = RGB_COLOR_MODE | (colors.background.rgba >>> 8 & 0x00ffffff);
       const restoreFg = RGB_COLOR_MODE | (colors.foreground.rgba >>> 8 & 0x00ffffff);
 
-      const temporaryVertices = { attributes: new Float32Array(32), count: 1 };
+      scratchRectVertices.attributes.fill(0);
+      scratchRectVertices.count = 1;
+      const temporaryVertices = scratchRectVertices;
       const previousVertices = rectangle._verticesCursor;
       const previousColor = rectangle._cursorFloat;
       rectangle._verticesCursor = temporaryVertices;
@@ -1602,11 +1658,11 @@
       const restoreFgWord = restoreFg | (cell.fg & FG_STYLE_MASK);
       const prevGlyphVertices = glyph._vertices;
       const prevGlyphBuffer = glyph._activeBuffer;
-      const glyphVertices = {
-        count: 11,
-        attributes: new Float32Array(11),
-        attributesBuffers: [new Float32Array(11), new Float32Array(11)],
-      };
+      scratchGlyphVertices.attributes.fill(0);
+      scratchGlyphVertices.attributesBuffers[0].fill(0);
+      scratchGlyphVertices.attributesBuffers[1].fill(0);
+      scratchGlyphVertices.count = 11;
+      const glyphVertices = scratchGlyphVertices;
       glyph._vertices = glyphVertices;
       try {
         glyph._updateCell(
@@ -1862,6 +1918,7 @@
       dispose() {
         if (disposed) return;
         disposed = true;
+        cancelContinuation();
         postParse?.reset('dispose');
         diagnostic.held = false;
         diagnostic.remaining = 0;

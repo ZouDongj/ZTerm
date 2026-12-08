@@ -320,6 +320,32 @@ function _writeBufferedOutput(tab, owner, data, options) {
     owner.term.write(data, _outputParsed(owner, ink, null, tab, data, options));
 }
 
+function _findPaneInNode(node, tabId) {
+    if (!node || typeof node !== 'object') return null;
+    if (node.orientation) {
+        const children = node.children;
+        if (!Array.isArray(children)) return null;
+        for (let i = 0; i < children.length; i++) {
+            const found = _findPaneInNode(children[i], tabId);
+            if (found) return found;
+        }
+        return null;
+    }
+    return node.tabId === tabId ? node : null;
+}
+
+function _findPaneByBackendId(tab, tabId) {
+    if (!tab || !tab.splitRoot || !tabId) return null;
+    const root = tab.splitRoot;
+    // Fast zero-allocation walk over real split trees (container or leaf node).
+    if (typeof root === 'object' && (root.orientation || 'tabId' in root || 'id' in root)) {
+        return _findPaneInNode(root, tabId);
+    }
+    // Compatibility fallback for unit-test stubs that set a sentinel splitRoot
+    // (e.g. `true` or `{}`) and override `getAllPanes(tab)`.
+    return typeof getAllPanes === 'function' ? (getAllPanes(tab).find(p => p.tabId === tabId) || null) : null;
+}
+
 // Drop the caret filter at session boundaries. If a TUI left the filter in
 // the middle of a synchronized-output block (inSync=true, e.g. the SSH
 // connection died mid-frame), the filter would swallow every byte of the
@@ -328,7 +354,7 @@ function _writeBufferedOutput(tab, owner, data, options) {
 function _resetCaretFilterById(tabId) {
     for (const tab of TabManager.tabs) {
         if (tab.splitRoot) {
-            const pane = getAllPanes(tab).find(p => p.tabId === tabId);
+            const pane = _findPaneByBackendId(tab, tabId);
             if (pane) { _resetCaretState(pane); return; }
         }
         if (tab.tabId === tabId) { _resetCaretState(tab); return; }
@@ -338,9 +364,13 @@ function _resetCaretState(owner) {
     owner._inkSessionEpoch = (owner._inkSessionEpoch || 0) + 1;
     if (globalThis.ZTermDiagnostics?.enabled) globalThis.ZTermDiagnostics.reset(owner);
     delete owner._caretFilter;
-    // Session reset: the ink observer's candidates belong to the dead
-    // session's coordinate space — drop them and invalidate the descriptor.
+    // Session reset: the ink observer's candidates and terminal/adapter refs
+    // belong to the dead session's coordinate space — drop them and invalidate
+    // the descriptor so disposed terminals are never retained on the wrapper.
     owner._inkObserver = null;
+    owner._inkObserverAdapter = null;
+    owner._inkObserverTerm = null;
+    owner._inkWrites = null;
     owner._smoothCursor?._adapter?.softwareCaretPort?.invalidate('session-reset');
 }
 
@@ -357,7 +387,7 @@ ipcRenderer.on('pty-output', (event, { tabId, data, nativeTrace }) => {
     if (globalThis.__ztStreamBytes) globalThis.__ztStreamBytes[tabId] = (globalThis.__ztStreamBytes[tabId] || 0) + (data ? data.length : 0);
     for (const tab of TabManager.tabs) {
         if (tab.splitRoot) {
-            const pane = getAllPanes(tab).find(p => p.tabId === tabId);
+            const pane = _findPaneByBackendId(tab, tabId);
             if (pane) {
                 diagnostics?.routed(diagnostic, pane, data);
                 if (!tab._contentBuffer) tab._contentBuffer = '';
@@ -533,7 +563,9 @@ function _syncFitAndReportSize(tab, pane) {
     if (!term || !fitAddon || !parentEl) return;
     // Wait one frame for the DOM to settle, then fit + send the size straight to the main process (the PTY is not open yet; the main process caches it as pendingSizes)
     requestAnimationFrame(() => {
-        if (term._isDisposed || term._core?._isDisposed || term.disposed) return;
+        if (typeof _isTermDisposed === 'function'
+            ? _isTermDisposed(term)
+            : (term._isDisposed || term._core?._isDisposed || term.disposed || term._ztermDisposed)) return;
         if (term._ztermReplayPending) {
             // Keep the replay column width intact until xterm finishes parsing
             // restored scrollback; still report the live viewport size when
@@ -571,7 +603,7 @@ function _syncFitAndReportSize(tab, pane) {
 function _findSessionOwner(tabId, attemptId) {
     for (const tab of TabManager.tabs) {
         if (tab.splitRoot) {
-            const pane = getAllPanes(tab).find(p => tabId && p.tabId === tabId);
+            const pane = _findPaneByBackendId(tab, tabId);
             if (pane) return { tab, pane };
         } else if (tabId && tab.tabId === tabId) {
             return { tab, pane: null };
@@ -920,7 +952,12 @@ ipcRenderer.on('ssh-error', (event, { tabId, rendererId, attemptId, error }) => 
                 // attempt by identity (backend id + token) — never a display
                 // address — and release its queue slot.
                 _cancelSshAttemptOf(pane, pane.tabId, 'ssh-disconnect');
-                delete ptyBuffers[pane.tabId];
+                if (typeof _cleanupBackendSessionState === 'function') _cleanupBackendSessionState(pane.tabId);
+                else {
+                    delete ptyBuffers[pane.tabId];
+                    if (typeof clearAlternateScreen === 'function') clearAlternateScreen(pane.tabId);
+                    globalThis.__win32Input?.clearGated?.(pane.tabId);
+                }
                 // Reset the caret filter explicitly: the ssh-disconnected
                 // event lookup happens after pane.tabId is nulled and would
                 // miss, leaving a filter stuck mid-sync-block on the KEPT
@@ -938,7 +975,12 @@ ipcRenderer.on('ssh-error', (event, { tabId, rendererId, attemptId, error }) => 
         } else {
             if (tab.tabId) {
                 _cancelSshAttemptOf(tab, tab.tabId, 'ssh-disconnect'); // same identity-exact discard
-                delete ptyBuffers[tab.tabId];
+                if (typeof _cleanupBackendSessionState === 'function') _cleanupBackendSessionState(tab.tabId);
+                else {
+                    delete ptyBuffers[tab.tabId];
+                    if (typeof clearAlternateScreen === 'function') clearAlternateScreen(tab.tabId);
+                    globalThis.__win32Input?.clearGated?.(tab.tabId);
+                }
                 delete tab._caretFilter; // same as the pane branch above
                 // The retry keeps the terminal, including its screen capture gate.
             }
@@ -1069,7 +1111,7 @@ ipcRenderer.on('ssh-disconnect-reason', (event, { tabId, kind, reason, at }) => 
     for (const tab of TabManager.tabs) {
         let term = null, pane = null;
         if (tab.splitRoot) {
-            pane = getAllPanes(tab).find(p => p.tabId === tabId);
+            pane = _findPaneByBackendId(tab, tabId);
             if (pane) term = pane.term;
             else continue;
         } else if (tab.tabId === tabId) {
@@ -1112,12 +1154,13 @@ ipcRenderer.on('sftp-cwd-follow-unavailable', (event, { tabId, rendererId, reaso
 ipcRenderer.on('pty-exit', (event, { tabId }) => {
     _resetCaretFilterById(tabId);
     clearAlternateScreen(tabId);
+    globalThis.__win32Input?.clearGated?.(tabId);
     if (TabManager._consumeClosed(tabId)) {
         return;
     }
     for (const tab of TabManager.tabs) {
         if (tab.splitRoot) {
-            const pane = getAllPanes(tab).find(p => p.tabId === tabId);
+            const pane = _findPaneByBackendId(tab, tabId);
             if (pane && pane.term) {
                 pane.term.write('\r\n\x1b[33m[Process exited]\x1b[0m\r\n');
                 tab.connected = false;
@@ -1182,7 +1225,24 @@ ipcRenderer.on('window-state-changed', (event, { maximized }) => {
 
 // The main process has backed up and rebuilt the corrupted config file; notify the user
 ipcRenderer.on('config-corrupted', () => {
+    if (typeof resetSaveConfigCache === 'function') resetSaveConfigCache();
+    else if (typeof saveConfig === 'function') {
+        saveConfig._lastSavedJson = null;
+        saveConfig._inflightSig = null;
+        saveConfig._epoch = (saveConfig._epoch || 0) + 1;
+    }
     showToast('配置文件已损坏，已备份并恢复默认设置', true);
+});
+
+// Off-UI-thread detached config saves emit this when disk persistence fails so
+// failures are surfaced even in Windows GUI builds where stderr is detached.
+ipcRenderer.on('config-write-error', (event, payload) => {
+    const op = payload && payload.operation ? payload.operation : 'config';
+    const err = payload && payload.error ? payload.error : '未知错误';
+    console.error('[config-write-error]', op, err);
+    if (typeof showToast === 'function') {
+        showToast('保存配置失败：' + err, true);
+    }
 });
 
 // SSH host key mismatch alert (possible MITM): let the user decide whether to keep connecting.

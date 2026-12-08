@@ -60,8 +60,10 @@ test('B1: the painted-caret takeover mode is gone from the state surface', () =>
 test('B1: transport policy — SSH streams never enter the caret repair', () => {
   const mod = require('../src/renderer/conpty-caret.js');
   assert.equal(typeof mod.caretRepairAllowed, 'function', 'policy helper must be exported');
-  assert.equal(mod.caretRepairAllowed('ssh'), false, 'ssh sessions must pass through raw');
-  assert.equal(mod.caretRepairAllowed('local'), true, 'local ConPTY keeps its visibility repair');
+  assert.equal(mod.caretRepairAllowed('ssh', 'win32'), false, 'ssh sessions must pass through raw');
+  assert.equal(mod.caretRepairAllowed('local', 'win32'), true, 'local ConPTY keeps its visibility repair on Windows');
+  assert.equal(mod.caretRepairAllowed('local', 'darwin'), false, 'Unix local PTYs pass through raw');
+  assert.equal(mod.caretRepairAllowed('local', 'linux'), false, 'Linux local PTYs pass through raw');
 });
 
 test('B1: a genuine SHOW does not unlock SHOW manufacturing for evidence-free frames', () => {
