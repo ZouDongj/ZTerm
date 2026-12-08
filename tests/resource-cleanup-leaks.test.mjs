@@ -281,17 +281,40 @@ test('reconnectTab with clearOnConnect clears _inkObserverTerm and _inkObserverA
     assert.equal(tab._inkWrites, null, '_inkWrites cleared on dispose');
 });
 
-test('closing a split tab right after _maximizePane suppresses disposed fit and stray pty-resize', () => {
+test('closing a split tab right after _maximizePane suppresses disposed fit and stray pty-resize across real 200ms fade window', () => {
     const ctx = loadVm();
     const { tab, p1 } = wiredSplitTab(ctx, 'tab_max_close', 'local_m1', 'a\n', 'local_m2', 'b\n');
     const keep = wiredTab(ctx, 'tab_keep_max', 'local_km', 'k\n');
     ctx.__tq.advance(500);
 
-    // Arm _maximizePane's 220ms timer, then close the split tab immediately.
+    // Mount a real .tab[data-tab] DOM node so closeTab enters the 200ms fade
+    // window (_closingTabs.has(tab.id)) instead of immediate splice.
+    const tabEl = ctx.document.createElement('div');
+    tabEl.classList.add('tab');
+    tabEl.dataset.tab = tab.id;
+    tabEl.setAttribute('data-tab', tab.id);
+    ctx.document.body.appendChild(tabEl);
+
+    // Arm _maximizePane's 220ms timer at t=500 (fires at t=720), then advance
+    // 100ms (t=600) and call closeTab (fade doRemove fires at t=800). That
+    // forces _maximizePane's callback to fire at t=720 strictly INSIDE the
+    // [600, 800) closing fade window while p1.term is still alive, proving the
+    // `_closingTabs.has(tab.id)` guard (not disposal alone) blocks pty-resize.
     ctx.TabManager._maximizePane(tab.id, p1.id);
+    ctx.__tq.advance(100);
     const p1Term = p1.term;
     const sentBefore = ctx.__sends.length;
     ctx.TabManager.closeTab(tab.id);
+    assert.equal(ctx.TabManager._closingTabs.has(tab.id), true, 'closeTab entered real 200ms fade window');
+
+    // Advance +150ms (t=750): _maximizePane fired at t=720 while tab is still fading!
+    ctx.__tq.advance(150);
+    assert.equal(ctx.TabManager._closingTabs.has(tab.id), true, 'still inside 200ms fade window after _maximizePane timer fired');
+    assert.equal(p1Term.disposed, false, 'p1.term was still live when _maximizePane fired at t=720');
+    const strayMidFade = ctx.__sends.slice(sentBefore).filter(s => s.cmd === 'pty-resize' && (s.payload?.tabId === 'local_m1' || s.payload?.tabId === 'local_m2'));
+    assert.equal(strayMidFade.length, 0, '_closingTabs guard suppressed pty-resize inside 200ms fade window');
+
+    // Finish the fade window and verify full disposal + zero stray resizes.
     ctx.__tq.advance(2000);
 
     assert.equal(p1.fitAddon, null, 'split pane fitAddon nulled on closeTab');
@@ -301,4 +324,123 @@ test('closing a split tab right after _maximizePane suppresses disposed fit and 
     const stray = ctx.__sends.slice(sentBefore).filter(s => s.cmd === 'pty-resize' && (s.payload?.tabId === 'local_m1' || s.payload?.tabId === 'local_m2'));
     assert.equal(stray.length, 0, 'closed split tab emits no stray pty-resize from _maximizePane timer');
     assert.equal(keep.term.disposed, false);
+});
+
+test('addPaneRelativeTo + _closePane and _moveTerminalToTab release parent tab _inkObserver* and _caretFilter references (M1)', () => {
+    const ctx = loadVm();
+    const tab = wiredTab(ctx, 'tab_m1_split', 'local_m1_1', 'hello\n');
+    const origTerm = tab.term;
+    tab._inkObserver = { feed() {} };
+    tab._inkObserverAdapter = { id: 'adapter-1' };
+    tab._inkObserverTerm = origTerm;
+    tab._inkWrites = ['pending'];
+    tab._caretFilter = { push: (d) => d };
+
+    // Promote single tab to split -> parent tab drops all 5 single-tab ink/caret refs.
+    ctx.TabManager.addPaneRelativeTo(tab, 'r');
+    assert.equal(tab._inkObserver, null, 'parent tab._inkObserver cleared on split promotion');
+    assert.equal(tab._inkObserverAdapter, null, 'parent tab._inkObserverAdapter cleared on split promotion');
+    assert.equal(tab._inkObserverTerm, null, 'parent tab._inkObserverTerm cleared on split promotion');
+    assert.equal(tab._inkWrites, null, 'parent tab._inkWrites cleared on split promotion');
+    assert.equal(tab._caretFilter, undefined, 'parent tab._caretFilter deleted on split promotion');
+
+    // Close the promoted original pane -> surviving parent tab must not retain origTerm.
+    const panes = ctx.getAllPanes(tab);
+    const origPane = panes.find(p => p.term === origTerm);
+    const newPane = panes.find(p => p !== origPane);
+    newPane.tabId = 'local_m1_2';
+    ctx.wireTerminalToPane(tab, newPane);
+    ctx.TabManager._closePane(tab.id, origPane.id);
+    ctx.__tq.advance(500);
+    assert.equal(origTerm.disposed, true, 'closed original pane terminal disposed');
+    assert.notEqual(tab._inkObserverTerm, origTerm, 'parent tab does not retain disposed Terminal');
+    assert.equal(tab._inkObserverAdapter, null, 'parent tab does not retain disposed SmoothCursor adapter');
+
+    // Same symmetry when _moveTerminalToTab promotes targetTab from single tab to split.
+    const src = wiredTab(ctx, 'tab_m1_src', 'local_m1_src', 's\n');
+    const tgt = wiredTab(ctx, 'tab_m1_tgt', 'local_m1_tgt', 't\n');
+    tgt._inkObserver = { feed() {} };
+    tgt._inkObserverAdapter = { id: 'tgt-adapter' };
+    tgt._inkObserverTerm = tgt.term;
+    tgt._inkWrites = ['x'];
+    tgt._caretFilter = { push: (d) => d };
+    ctx.TabManager._moveTerminalToTab(src.id, tgt.id, 'r', null);
+    assert.equal(tgt._inkObserver, null);
+    assert.equal(tgt._inkObserverAdapter, null);
+    assert.equal(tgt._inkObserverTerm, null);
+    assert.equal(tgt._inkWrites, null);
+    assert.equal(tgt._caretFilter, undefined);
+});
+
+test('M2 symmetry: wireTerminal disconnects old wrap observer, _syncFitAndReportSize honors _ztermDisposed, and migrated panes stop init-fit timers', () => {
+    const ctx = loadVm();
+    class TrackRO {
+        constructor() { this.disconnected = false; }
+        observe() {}
+        disconnect() { this.disconnected = true; }
+    }
+    ctx.ResizeObserver = TrackRO;
+
+    // 1. wireTerminal self-healing removes duplicate wrap_<id> after disconnecting its observer.
+    const tab = wiredTab(ctx, 'tab_m2_wrap', 'local_m2_1', 'a\n');
+    const firstWrap = ctx.document.getElementById('wrap_' + tab.id);
+    assert.ok(firstWrap && firstWrap._resizeObserver);
+    ctx.wireTerminal(tab, 'local_m2_2');
+    assert.equal(firstWrap._resizeObserver.disconnected, true, 'wireTerminal disconnects old wrap ResizeObserver before removing it');
+
+    // 2. _syncFitAndReportSize skips a terminal already marked _ztermDisposed (staggered close window).
+    // Give parentEl non-zero dimensions and run a live positive control first so
+    // the test cannot pass vacuously when clientWidth === 0.
+    const disposedTab = wiredTab(ctx, 'tab_m2_disp', 'local_m2_d', 'd\n');
+    disposedTab.term.element.parentElement._cw = 800;
+    disposedTab.term.element.parentElement._ch = 400;
+    let proposedCalled = 0;
+    disposedTab.fitAddon.proposeDimensions = () => { proposedCalled += 1; return { cols: 80, rows: 24 }; };
+    disposedTab.term._ztermReplayPending = true;
+    ctx._syncFitAndReportSize(disposedTab, null);
+    ctx.__tq.advance(50);
+    assert.equal(proposedCalled, 1, 'positive control: live replay-pending terminal calls proposeDimensions');
+
+    disposedTab.term._ztermDisposed = true;
+    ctx._syncFitAndReportSize(disposedTab, null);
+    ctx.__tq.advance(50);
+    assert.equal(proposedCalled, 1, '_syncFitAndReportSize skips terminal marked _ztermDisposed');
+
+    // 3. _extractPaneToTab and _exitSplit cancel pending wireTerminalToPane init-fit timers on detached panes.
+    const splitTab = wiredTab(ctx, 'tab_m2_split', 'local_m2_s1', 's1\n');
+    ctx.TabManager.addPaneRelativeTo(splitTab, 'r');
+    const [sp1, sp2] = ctx.getAllPanes(splitTab);
+    sp2.tabId = 'local_m2_s2';
+    ctx.wireTerminalToPane(splitTab, sp2);
+    assert.ok(sp2.term._ztermInitFitTimer, 'wireTerminalToPane armed 300ms init-fit timer');
+    ctx.TabManager._extractPaneToTab(splitTab.id, sp2.id);
+    assert.equal(sp2._retired, true, 'detached pane marked retired on extract');
+    assert.equal(sp2.term._ztermInitFitTimer, null, 'extract cancelled pending pane init-fit timer immediately');
+
+    const exitTab = wiredTab(ctx, 'tab_m2_exit', 'local_m2_e1', 'e1\n');
+    ctx.TabManager.addPaneRelativeTo(exitTab, 'r');
+    const [ep1, ep2] = ctx.getAllPanes(exitTab);
+    ep2.tabId = 'local_m2_e2';
+    ctx.wireTerminalToPane(exitTab, ep2);
+    ep1.term._ztermInitFitTimer = ctx.setTimeout(() => {}, 300);
+    ctx.TabManager._exitSplit(exitTab);
+    assert.equal(ep1._retired, true, 'surviving pane shell marked retired on _exitSplit');
+    assert.equal(ep1.term._ztermInitFitTimer, null, '_exitSplit cancelled pending pane init-fit timer immediately');
+
+    // 4. closeTab dead-shell / empty-split reset disconnects stale observers and clears resize timers (M2.3).
+    const soloCtx = loadVm();
+    soloCtx.ResizeObserver = TrackRO;
+    const deadTab = wiredTab(soloCtx, 'tab_m2_dead', 'local_m2_dead', '');
+    const staleWrap = soloCtx.document.getElementById('wrap_' + deadTab.id);
+    assert.ok(staleWrap && staleWrap._resizeObserver);
+    soloCtx._scheduleSettleResize(deadTab);
+    assert.ok(deadTab._resizeSettleTimer, 'settle timer armed before dead-shell reset');
+    // Simulate a terminal-less dead shell (all panes gone, nothing pending).
+    deadTab.term = null;
+    deadTab.fitAddon = null;
+    deadTab.tabId = null;
+    deadTab._ptyRequestId = null;
+    soloCtx.TabManager.closeTab(deadTab.id);
+    assert.equal(staleWrap._resizeObserver.disconnected, true, 'dead-shell reset disconnects stale wrap ResizeObserver');
+    assert.equal(deadTab._resizeSettleTimer, null, 'dead-shell reset clears pending resize settle timer');
 });

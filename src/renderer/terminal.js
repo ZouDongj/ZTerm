@@ -1604,7 +1604,12 @@ function wireTerminal(tab, tabId) {
     // keeps its 'active' class forever — a full-viewport absolute layer that
     // covers every tab (the restore "all tabs show one session" bug). Drop
     // any survivor before mounting the new one.
-    document.getElementById('wrap_' + tab.id)?.remove();
+    const oldWrap = document.getElementById('wrap_' + tab.id);
+    if (oldWrap) {
+        if (typeof _disconnectObserversIn === 'function') _disconnectObserversIn(oldWrap);
+        else if (oldWrap._resizeObserver) oldWrap._resizeObserver.disconnect();
+        oldWrap.remove();
+    }
     document.getElementById('main-area').appendChild(wrap);
 
     const replay = (_settingsConfig.restoreLocalContent && tab._contentBuffer)
@@ -1956,7 +1961,7 @@ function wireTerminalToPane(tab, pane) {
     _wireViewportVisibilitySync();
 
     function applyFit(retries = 10) {
-        if (_isTermDisposed(term) || pane.term !== term) return;
+        if (_isTermDisposed(term) || pane._retired || pane.term !== term) return;
         // _windowResizing: suppress fit (and the immediate resize report)
         // while the window is being drag-resized — this observer replaced the
         // guarded one _renderSplit installed, so it must honor the same

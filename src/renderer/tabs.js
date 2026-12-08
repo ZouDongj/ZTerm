@@ -78,6 +78,31 @@ function _disconnectObserversIn(el) {
     }
 }
 
+function _clearRetiredOwnerInkAndCaret(owner) {
+    if (!owner || typeof owner !== 'object') return;
+    owner._inkObserver = null;
+    owner._inkObserverAdapter = null;
+    owner._inkObserverTerm = null;
+    owner._inkWrites = null;
+    delete owner._caretFilter;
+}
+
+// Mark a detached pane shell as retired after its live terminal migrated onto
+// a tab or another pane: cancels any in-flight wireTerminalToPane init-fit timer
+// immediately and drops observer/addon refs while leaving `.term` readable for
+// callers holding the pre-migration pane reference.
+function _retireMigratedPane(pane) {
+    if (!pane || typeof pane !== 'object') return;
+    pane._retired = true;
+    if (pane.term && pane.term._ztermInitFitTimer) {
+        if (typeof clearTimeout === 'function') clearTimeout(pane.term._ztermInitFitTimer);
+        pane.term._ztermInitFitTimer = null;
+    }
+    pane.fitAddon = null;
+    pane._smoothCursor = null;
+    _clearRetiredOwnerInkAndCaret(pane);
+}
+
 // Unified teardown for an owner's terminal (delegates to terminal.js's
 // _disposeTerminal when loaded; keeps a safe inline fallback for minimal
 // test harnesses that load tabs.js alone).
@@ -1451,12 +1476,19 @@ const TabManager = {
                 // only lives until restart (same lifecycle as _pinned).
                 if (typeof SFTP !== 'undefined' && SFTP.forgetTabState) SFTP.forgetTabState(t.id, []);
                 if (typeof SFTP !== 'undefined' && SFTP.closeForTab) SFTP.closeForTab(t.id, { immediate: true });
+                if (typeof _clearTabResizeTimers === 'function') _clearTabResizeTimers(t);
+                else if (t._resizeSettleTimer) { clearTimeout(t._resizeSettleTimer); t._resizeSettleTimer = null; }
+                const staleSplit = document.getElementById('split_' + t.id);
+                if (staleSplit) { _disconnectObserversIn(staleSplit); staleSplit.remove(); }
+                const staleWrap = document.getElementById('wrap_' + t.id);
+                if (staleWrap) { _disconnectObserversIn(staleWrap); staleWrap.remove(); }
                 delete t._sftpLastCwd;
                 delete t._termLastCwd;
                 t.splitRoot = null;
                 t.type = 'local';
                 t.command = t.command || 'powershell.exe';
                 t.term = null; t.fitAddon = null; t.tabId = null;
+                _clearRetiredOwnerInkAndCaret(t);
                 const { wrap: w } = createTermWrap(t);
                 document.getElementById('main-area').appendChild(w);
                 ipcRenderer.send('pty-create', _ptyCreatePayload(t.command, t.args || [], undefined, t.id));
@@ -2419,6 +2451,11 @@ const TabManager = {
             // the terminal — leaving the tab-level reference alive would make
             // _inkFeed read a disposed wrapper's null adapter forever.
             tab._smoothCursor = null;
+            // Drop tab-level ink observer and caret filter references now that
+            // the terminal lives on `existing`; otherwise the parent tab keeps
+            // strong references to the old Terminal and adapter after `existing`
+            // is later closed.
+            _clearRetiredOwnerInkAndCaret(tab);
             const newPane = this._newPaneData(tab);
             const isH = side === 'l' || side === 'r';
             tab.splitRoot = this._createContainer(isH ? 'h' : 'v');
@@ -3277,14 +3314,18 @@ const TabManager = {
         // tab; the dropped pane must not keep a reference to the living wrapper
         nt._smoothCursor = pane._smoothCursor;
         pane._smoothCursor = null;
-        // Rebind onData after moving to the new tab: the original closure referenced pane (the source tab's
-        // old pane); the rebind resolves the owner at send time
+        // Rebind onData after moving to the new tab: capture extractedTerm
+        // directly so the listener never depends on the retired pane object.
+        const extractedTerm = pane.term;
         if (pane._onDataDisp) { pane._onDataDisp.dispose(); pane._onDataDisp = null; }
-        nt._onDataDisp = pane.term?.onData(data => {
-            _sendInputForTerm(pane.term, data);
+        nt._onDataDisp = extractedTerm?.onData(data => {
+            _sendInputForTerm(extractedTerm, data);
         });
         // The pane's tool-provided name follows its terminal onto the new single tab.
         if (pane._toolName !== undefined) nt._toolName = pane._toolName;
+        // Retire the detached pane shell so pending wireTerminalToPane init-fit
+        // timers stop immediately via `_retired` + timer cancellation.
+        _retireMigratedPane(pane);
         this.tabs.push(nt);
         const parent = getParentOf(st, pane);
         if (parent) {
@@ -3339,6 +3380,7 @@ const TabManager = {
             _adoptPaneFieldsIntoTab(st, rp);
             st._smoothCursor = rp._smoothCursor ?? null;
             if (rp._toolName !== undefined) st._toolName = rp._toolName; else delete st._toolName;
+            _retireMigratedPane(rp);
             if (st.term) {
                 st._onDataDisp = st.term.onData(data => {
                     _sendInputForTerm(st.term, data);
@@ -3504,6 +3546,7 @@ const TabManager = {
                         // moved session
                         _adoptPaneFieldsIntoTab(sourceTab, rp);
                         if (rp._toolName !== undefined) sourceTab._toolName = rp._toolName; else delete sourceTab._toolName;
+                        _retireMigratedPane(rp);
                         if (sourceTab.term) {
                             sourceTab._onDataDisp = sourceTab.term.onData(data => {
                                 _sendInputForTerm(sourceTab.term, data);
@@ -3623,6 +3666,7 @@ const TabManager = {
             targetTab.fitAddon = null;
             targetTab.tabId = null;
             targetTab._smoothCursor = null; // moved onto fp — same transfer rule as addPaneRelativeTo
+            _clearRetiredOwnerInkAndCaret(targetTab);
         }
         // targetPaneId === null → add() with relative=null repacks the root
         // container, i.e. the pane is inserted around the whole split.
@@ -3669,6 +3713,7 @@ const TabManager = {
         // tree above, and the source tab never held its attempt; the source
         // collapse keeps the SURVIVING pane's own binding untouched).
         sshAttempts.transferPendingAttempt(movedOwner, np);
+        _retireMigratedPane(movedOwner);
         if (toolName !== undefined) np._toolName = toolName;
         this.add(targetTab, np, dropAnchor, side);
         getAllPanes(targetTab).forEach(p => p.focused = false);
@@ -3764,6 +3809,11 @@ const TabManager = {
             });
         }
         this._resetSplitCapture(tab, fp);
+        if (fp) {
+            // Retire the surviving pane shell now that `tab` owns its terminal
+            // so any in-flight wireTerminalToPane init-fit timer stops immediately.
+            _retireMigratedPane(fp);
+        }
         // Disconnect pane-body resize observers before dropping the split
         // subtree (Blink retains observed nodes and their DOM subtrees).
         all.forEach(p => { const body = document.getElementById('pane-body_' + p.id); if (body && body._resizeObserver) body._resizeObserver.disconnect(); });

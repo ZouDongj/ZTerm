@@ -563,7 +563,9 @@ function _syncFitAndReportSize(tab, pane) {
     if (!term || !fitAddon || !parentEl) return;
     // Wait one frame for the DOM to settle, then fit + send the size straight to the main process (the PTY is not open yet; the main process caches it as pendingSizes)
     requestAnimationFrame(() => {
-        if (term._isDisposed || term._core?._isDisposed || term.disposed) return;
+        if (typeof _isTermDisposed === 'function'
+            ? _isTermDisposed(term)
+            : (term._isDisposed || term._core?._isDisposed || term.disposed || term._ztermDisposed)) return;
         if (term._ztermReplayPending) {
             // Keep the replay column width intact until xterm finishes parsing
             // restored scrollback; still report the live viewport size when
@@ -1223,7 +1225,24 @@ ipcRenderer.on('window-state-changed', (event, { maximized }) => {
 
 // The main process has backed up and rebuilt the corrupted config file; notify the user
 ipcRenderer.on('config-corrupted', () => {
+    if (typeof resetSaveConfigCache === 'function') resetSaveConfigCache();
+    else if (typeof saveConfig === 'function') {
+        saveConfig._lastSavedJson = null;
+        saveConfig._inflightSig = null;
+        saveConfig._epoch = (saveConfig._epoch || 0) + 1;
+    }
     showToast('配置文件已损坏，已备份并恢复默认设置', true);
+});
+
+// Off-UI-thread detached config saves emit this when disk persistence fails so
+// failures are surfaced even in Windows GUI builds where stderr is detached.
+ipcRenderer.on('config-write-error', (event, payload) => {
+    const op = payload && payload.operation ? payload.operation : 'config';
+    const err = payload && payload.error ? payload.error : '未知错误';
+    console.error('[config-write-error]', op, err);
+    if (typeof showToast === 'function') {
+        showToast('保存配置失败：' + err, true);
+    }
 });
 
 // SSH host key mismatch alert (possible MITM): let the user decide whether to keep connecting.

@@ -166,99 +166,181 @@ function saveConfig() {
     // restore) would wipe the user's saved session. Settings saves go through
     // their own commands, so skipping here loses nothing.
     if (!TabManager._restored) return Promise.resolve();
-    const tabs = TabManager.tabs
-        .filter(t => t.type !== 'settings')
-        // A tab inside its close window (backend already destroyed, DOM entry
-        // still fading) must never reach disk: the periodic 15s save or the
-        // quit-time save landing in that window would resurrect the tab — and
-        // its SSH panes' auto-reconnect — on the next start.
-        .filter(t => !TabManager._closingTabs?.has(t.id))
-        .map((t, i) => {
-            let saveName = t.name;
-            // 'Restore terminal content' is opt-in (default off): the captured
-            // scrollback reaches the persisted payload only when the setting is
-            // on. Reconnect keeps content via the live xterm buffer, not this
-            // snapshot, so gating it off here cannot affect reconnect.
-            const saveContent = (!t.splitRoot && _settingsConfig.restoreLocalContent) ? (t._contentBuffer || '') : '';
-            // customName persists the manual-rename lock (tabs.js sets _customName
-            // so pane changes stop overwriting the name); without it a restart
-            // would recompute the name over the user's rename.
-            const entry = { name: saveName, type: t.type, command: t.command || 'powershell.exe', args: t.args || [], content: saveContent, customName: t._customName === true };
-            if (saveContent) {
-                const liveTerm = t.term && !t.term._ztermReplayPending && !t.term._ztermNeedsPostReplayFit ? t.term : null;
-                const cols = Number.isInteger(t._contentCols) && t._contentCols >= 2
-                    ? Math.min(512, t._contentCols)
-                    : (liveTerm && Number.isInteger(liveTerm.cols) && liveTerm.cols >= 2 ? Math.min(512, liveTerm.cols) : 0);
-                const rows = Number.isInteger(t._contentRows) && t._contentRows >= 1
-                    ? Math.min(200, t._contentRows)
-                    : (liveTerm && Number.isInteger(liveTerm.rows) && liveTerm.rows >= 1 ? Math.min(200, liveTerm.rows) : 0);
-                if (cols > 0) entry.contentCols = cols;
-                if (rows > 0) entry.contentRows = rows;
-            }
-            if (t.splitRoot) {
-                entry.splitRoot = serializeSplitNode(t.splitRoot);
-            }
-            if (t.type === 'ssh') {
-                entry.host = t.host; entry.port = t.port; entry.user = t.user;
-                entry.sshProfileId = t.sshProfileId;
-            }
-            return entry;
-        });
-    // Skip redundant disk writes when the serialized snapshot has not changed
-    // since the last successful save (or matches an in-flight write). Quit /
-    // close callers pass `{ force: true }` to guarantee an explicit flush.
     const force = Boolean(arguments[0] && arguments[0].force);
-    let sig = null;
-    try {
-        const cfgPrefix = typeof CONFIG_FILE === 'string' ? CONFIG_FILE + '\0' : '';
-        sig = cfgPrefix + JSON.stringify(tabs);
-    } catch (e) {}
-    if (!force && sig !== null) {
-        if (sig === saveConfig._inflightSig && saveConfig._inflight) return saveConfig._inflight;
-        // Only short-circuit against _lastSavedJson when NO write is in flight;
-        // otherwise an A -> B (in-flight) -> A sequence would skip saving A and
-        // let the older in-flight B overwrite disk.
-        if ((saveConfig._inflightCount || 0) === 0 && sig === saveConfig._lastSavedJson) {
-            return Promise.resolve();
+
+    const buildSnapshot = () => {
+        const tabs = TabManager.tabs
+            .filter(t => t.type !== 'settings')
+            // A tab inside its close window (backend already destroyed, DOM entry
+            // still fading) must never reach disk: the periodic 15s save or the
+            // quit-time save landing in that window would resurrect the tab — and
+            // its SSH panes' auto-reconnect — on the next start.
+            .filter(t => !TabManager._closingTabs?.has(t.id))
+            .map((t, i) => {
+                let saveName = t.name;
+                // 'Restore terminal content' is opt-in (default off): the captured
+                // scrollback reaches the persisted payload only when the setting is
+                // on. Reconnect keeps content via the live xterm buffer, not this
+                // snapshot, so gating it off here cannot affect reconnect.
+                const saveContent = (!t.splitRoot && _settingsConfig.restoreLocalContent) ? (t._contentBuffer || '') : '';
+                // customName persists the manual-rename lock (tabs.js sets _customName
+                // so pane changes stop overwriting the name); without it a restart
+                // would recompute the name over the user's rename.
+                const entry = { name: saveName, type: t.type, command: t.command || 'powershell.exe', args: t.args || [], content: saveContent, customName: t._customName === true };
+                if (saveContent) {
+                    const liveTerm = t.term && !t.term._ztermReplayPending && !t.term._ztermNeedsPostReplayFit ? t.term : null;
+                    const cols = Number.isInteger(t._contentCols) && t._contentCols >= 2
+                        ? Math.min(512, t._contentCols)
+                        : (liveTerm && Number.isInteger(liveTerm.cols) && liveTerm.cols >= 2 ? Math.min(512, liveTerm.cols) : 0);
+                    const rows = Number.isInteger(t._contentRows) && t._contentRows >= 1
+                        ? Math.min(200, t._contentRows)
+                        : (liveTerm && Number.isInteger(liveTerm.rows) && liveTerm.rows >= 1 ? Math.min(200, liveTerm.rows) : 0);
+                    if (cols > 0) entry.contentCols = cols;
+                    if (rows > 0) entry.contentRows = rows;
+                }
+                if (t.splitRoot) {
+                    entry.splitRoot = serializeSplitNode(t.splitRoot);
+                }
+                if (t.type === 'ssh') {
+                    entry.host = t.host; entry.port = t.port; entry.user = t.user;
+                    entry.sshProfileId = t.sshProfileId;
+                }
+                return entry;
+            });
+        let sig = null;
+        try {
+            const cfgPrefix = typeof CONFIG_FILE === 'string' ? CONFIG_FILE + '\0' : '';
+            sig = cfgPrefix + JSON.stringify(tabs);
+        } catch (e) {}
+        return { tabs, sig };
+    };
+
+    const startWrite = (tabs, sig) => {
+        const writeEpoch = saveConfig._epoch || 0;
+        let invokePromise;
+        try {
+            // Save the current state even when there is no content / all tabs are closed, otherwise stale lastTabs would resurrect closed tabs.
+            // invoke waits until the Rust side has written to disk, so calling it before quit guarantees persistence.
+            invokePromise = Promise.resolve(ipcRenderer.invoke('save-last-tabs', tabs));
+        } catch (syncErr) {
+            if (sig !== null && saveConfig._lastSavedJson === sig) {
+                saveConfig._lastSavedJson = null;
+            }
+            console.error('[saveConfig]', syncErr);
+            const rejected = Promise.reject(syncErr);
+            rejected.catch(() => {});
+            return rejected;
         }
-    }
-    const seq = (saveConfig._seq || 0) + 1;
-    saveConfig._seq = seq;
-    // Save the current state even when there is no content / all tabs are closed, otherwise stale lastTabs would resurrect closed tabs
-    // invoke waits until the Rust side has written to disk (save_last_tabs flushes synchronously), so calling it before quit guarantees persistence
-    saveConfig._inflightCount = (saveConfig._inflightCount || 0) + 1;
-    const saving = ipcRenderer.invoke('save-last-tabs', tabs);
-    if (sig !== null) {
+        let doneResolve, doneReject;
+        const cycle = new Promise((res, rej) => { doneResolve = res; doneReject = rej; });
+        saveConfig._inflight = cycle;
         saveConfig._inflightSig = sig;
-        saveConfig._inflight = saving;
+        saveConfig._inflightEpoch = writeEpoch;
+
+        const pumpNext = () => {
+            if (!saveConfig._nextPromise) return;
+            const nextResolve = saveConfig._nextResolve;
+            const nextReject = saveConfig._nextReject;
+            const nextForce = Boolean(saveConfig._nextForce);
+            saveConfig._nextPromise = null;
+            saveConfig._nextResolve = null;
+            saveConfig._nextReject = null;
+            saveConfig._nextForce = false;
+
+            if (!TabManager._restored) {
+                nextResolve();
+                return;
+            }
+            let nextSnap;
+            try {
+                nextSnap = buildSnapshot();
+            } catch (snapErr) {
+                console.error('[saveConfig]', snapErr);
+                nextReject(snapErr);
+                return;
+            }
+            if (!nextForce && nextSnap.sig !== null && nextSnap.sig === saveConfig._lastSavedJson) {
+                nextResolve();
+                return;
+            }
+            startWrite(nextSnap.tabs, nextSnap.sig).then(nextResolve, nextReject);
+        };
+
+        // Observe background failures without converting the promise returned to
+        // quit/update callers into a successful save. Single-flight sequencing
+        // guarantees an older write can never finish after a newer write and
+        // leave stale lastTabs on disk.
+        invokePromise.then(val => {
+            if (saveConfig._inflight === cycle) {
+                saveConfig._inflight = null;
+                saveConfig._inflightSig = null;
+            }
+            if (sig !== null && writeEpoch === (saveConfig._epoch || 0)) {
+                saveConfig._lastSavedJson = sig;
+            }
+            doneResolve(val);
+            pumpNext();
+        }, err => {
+            if (saveConfig._inflight === cycle) {
+                saveConfig._inflight = null;
+                saveConfig._inflightSig = null;
+            }
+            if (sig !== null && saveConfig._lastSavedJson === sig) {
+                saveConfig._lastSavedJson = null;
+            }
+            console.error('[saveConfig]', err);
+            doneReject(err);
+            pumpNext();
+        });
+        cycle.catch(() => {});
+        return cycle;
+    };
+
+    const currentEpoch = saveConfig._epoch || 0;
+    const snap = buildSnapshot();
+
+    // Single-flight serial queue: at most one save-last-tabs IPC runs at a time.
+    // While a write is active, identical non-forced calls coalesce onto it (if
+    // still in the same epoch with no follow-up queued); any newer state or
+    // forced flush coalesces into one follow-up pass that recomputes the latest
+    // snapshot once the active write settles.
+    if (saveConfig._inflight) {
+        if (!force && !saveConfig._nextPromise && snap.sig !== null
+            && saveConfig._inflightEpoch === currentEpoch
+            && snap.sig === saveConfig._inflightSig) {
+            return saveConfig._inflight;
+        }
+        saveConfig._nextForce = Boolean(saveConfig._nextForce || force);
+        if (!saveConfig._nextPromise) {
+            saveConfig._nextPromise = new Promise((res, rej) => {
+                saveConfig._nextResolve = res;
+                saveConfig._nextReject = rej;
+            });
+            saveConfig._nextPromise.catch(() => {});
+        }
+        return saveConfig._nextPromise;
     }
-    // Observe background failures without converting the promise returned to
-    // quit/update callers into a successful save.
-    saving.then(() => {
-        saveConfig._inflightCount = Math.max(0, (saveConfig._inflightCount || 1) - 1);
-        if (sig !== null && seq >= (saveConfig._lastSavedSeq || 0)) {
-            saveConfig._lastSavedSeq = seq;
-            saveConfig._lastSavedJson = sig;
-        }
-        if (saveConfig._inflight === saving) {
-            saveConfig._inflight = null;
-            saveConfig._inflightSig = null;
-        }
-    }, e => {
-        saveConfig._inflightCount = Math.max(0, (saveConfig._inflightCount || 1) - 1);
-        if (saveConfig._inflight === saving) {
-            saveConfig._inflight = null;
-            saveConfig._inflightSig = null;
-        }
-        if (sig !== null && saveConfig._lastSavedJson === sig) {
-            saveConfig._lastSavedJson = null;
-        }
-        console.error('[saveConfig]', e);
-    });
-    return saving;
+
+    // Skip redundant disk writes when the serialized snapshot has not changed
+    // since the last successful save. Quit / close / update callers pass
+    // `{ force: true }` to guarantee an explicit flush.
+    if (!force && snap.sig !== null && snap.sig === saveConfig._lastSavedJson) {
+        return Promise.resolve();
+    }
+    return startWrite(snap.tabs, snap.sig);
 }
 
 setInterval(() => { saveConfig(); }, 15000);
+
+// Invalidate saveConfig's on-disk fingerprint cache when external disk state
+// changes (corrupt config rebuild or data directory switch). Bumping `_epoch`
+// prevents any already in-flight pre-change write from repopulating the cache.
+function resetSaveConfigCache() {
+    if (typeof saveConfig !== 'function') return;
+    saveConfig._lastSavedJson = null;
+    saveConfig._inflightSig = null;
+    saveConfig._epoch = (saveConfig._epoch || 0) + 1;
+}
 
 // The main process grants one final save before the window closes. A failed
 // save aborts the native quit attempt; only the explicit discard action may

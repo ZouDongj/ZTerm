@@ -34,6 +34,37 @@ test('scanHighlightLine trackOnly advances SGR and alternate-screen state identi
     }
 });
 
+test('scanHighlightLine trackOnly stays identical across split OSC, DCS, C1, CAN/SUB, RIS, and sgrKnown=false', () => {
+    const utils = require('../src/renderer/highlight-utils.js');
+    const chunks = [
+        '\x1b[32mgreen',
+        '\x1b]0;window title part 1',
+        ' part 2\x07after bel osc',
+        '\x1b]8;;https://example.test',
+        '\x1b\\after st osc',
+        '\x1bP1$r0;1',
+        'm\x1b\\after dcs',
+        '\x9b1;31mc1 csi\x9d0;c1 osc\x9c\x90c1 dcs\x9cplain',
+        '\x1b[38;2;10;20\x18cancelled csi by CAN\x1b]0;aborted\x1aosc by SUB',
+        '\x1b[4:3munknown sgr param',
+        'still unknown',
+        '\x1b[0mrecovered sgr\x1b[?1049h\x1b[35min alt',
+        '\x1bcreset by RIS',
+    ];
+    const fullState = utils.createHighlightStreamState();
+    const trackState = utils.createHighlightStreamState();
+    for (const chunk of chunks) {
+        utils.scanHighlightLine(chunk, fullState, true, false);
+        const res = utils.scanHighlightLine(chunk, trackState, true, true);
+        assert.deepEqual(res.ranges, [], 'trackOnly returns empty ranges');
+        assert.deepEqual(res.changes, [], 'trackOnly returns empty changes');
+        assert.deepEqual(trackState, fullState, `trackOnly matches full scan after ${JSON.stringify(chunk)}`);
+    }
+    assert.equal(trackState.mode, 'ground');
+    assert.equal(trackState.sgrKnown, true);
+    assert.equal(trackState.alternate, false);
+});
+
 test('applyHighlight returns unchanged multiline chunk on 0 matches and highlights matching lines accurately', () => {
     const utilsSrc = readRenderer('highlight-utils.js');
     const hlSrc = readRenderer('highlight.js');
@@ -72,6 +103,15 @@ test('applyHighlight returns unchanged multiline chunk on 0 matches and highligh
     const noMatch = 'line 1 ok\nline 2 ok\nline 3 ok';
     assert.strictEqual(ctx.applyHighlight(noMatch, 'tab1'), noMatch, '0-match multiline returns exact original string');
 
+    // SGR continuity across the 0-match multiline fast path: a green color
+    // opened in a 0-match multiline chunk must still be restored after the
+    // match in the very next chunk.
+    const noMatchWithSgr = '\x1b[32mline 1 green\nline 2 green';
+    assert.strictEqual(ctx.applyHighlight(noMatchWithSgr, 'tab_sgr'), noMatchWithSgr, '0-match multiline with SGR keeps fast path');
+    const nextMatch = ctx.applyHighlight('prefix ERROR suffix', 'tab_sgr');
+    assert.ok(nextMatch.includes('\x1b[38;2;255;0;0m\x1b[1mERROR'), 'subsequent chunk highlights match');
+    assert.ok(nextMatch.includes('\x1b[22m\x1b[32m suffix'), 'SGR state carried through 0-match fast path restores green after highlight');
+
     const withMatch = 'line 1 ok\nline 2 ERROR here\nline 3 ok';
     const out = ctx.applyHighlight(withMatch, 'tab1');
     assert.notEqual(out, withMatch);
@@ -99,6 +139,7 @@ function createSmoothCursorFixture(bufferType = 'normal', cursorStyle = 'bar') {
     const { createXtermWebglSmoothCursor } = require('../src/renderer/xterm-smooth-cursor.js');
 
     let now = 100;
+    let clockCalls = 0;
     let loadCellCalls = 0;
     const seenRectVertexObjects = [];
     const seenGlyphVertexObjects = [];
@@ -225,7 +266,7 @@ function createSmoothCursorFixture(bufferType = 'normal', cursorStyle = 'bar') {
         addon: { _renderer: renderer },
         MotionClass: SmoothCursorMotion,
         reducedMotionQuery: { matches: false, addEventListener() {}, removeEventListener() {} },
-        now: () => now,
+        now: () => { clockCalls += 1; return now; },
         duration: 80,
         enabled: true,
     });
@@ -236,6 +277,8 @@ function createSmoothCursorFixture(bufferType = 'normal', cursorStyle = 'bar') {
         renderer,
         rectangle,
         glyph,
+        coreService,
+        workCell,
         activeBuffer,
         seenRectVertexObjects,
         seenGlyphVertexObjects,
@@ -245,6 +288,8 @@ function createSmoothCursorFixture(bufferType = 'normal', cursorStyle = 'bar') {
             for (const cb of styleListeners) cb(next);
         },
         setNow: (t) => { now = t; },
+        getClockCalls: () => clockCalls,
+        resetClockCalls: () => { clockCalls = 0; },
         getLoadCellCalls: () => loadCellCalls,
         resetLoadCellCalls: () => { loadCellCalls = 0; },
     };
@@ -298,6 +343,74 @@ test('xterm-smooth-cursor still captures row fingerprint on alternate buffer', (
     const f = createSmoothCursorFixture('alternate', 'bar');
     f.renderer.renderRows(0, 4);
     assert.equal(f.getLoadCellCalls(), f.terminal.cols, 'alternate buffer captures full row fingerprint for rich echo detection');
+    f.adapter.dispose();
+});
+
+test('xterm-smooth-cursor gates softwareCaretPort unit/chunkWrites on normal buffer and reuses drawRestoreCell scratch buffers', () => {
+    const f = createSmoothCursorFixture('normal', 'bar');
+    const port = f.adapter.softwareCaretPort;
+    assert.ok(port && typeof port.unit === 'function' && typeof port.chunkWrites === 'function');
+
+    // On normal buffer, unit() and chunkWrites() must hit their Step 0.3 early
+    // returns BEFORE calling clock() or iterating wrote/cells to allocate echo
+    // Set/Map entries (verifying the early return directly, not just loadCell).
+    let wroteElemReads = 0;
+    let cellElemReads = 0;
+    const trackedWrote = [];
+    Object.defineProperty(trackedWrote, 0, { enumerable: true, get() { wroteElemReads += 1; return [0, 0]; } });
+    Object.defineProperty(trackedWrote, 1, { enumerable: true, get() { wroteElemReads += 1; return [0, 1]; } });
+    const trackedCells = [];
+    Object.defineProperty(trackedCells, 0, { enumerable: true, get() { cellElemReads += 1; return [0, 0, 'A', 1]; } });
+
+    f.resetLoadCellCalls();
+    f.resetClockCalls();
+    port.unit({ chunkSeq: 1, hadCandidate: false, wrote: trackedWrote });
+    port.chunkWrites({ seq: 1, cells: trackedCells, scroll: false, buffer: false });
+    assert.equal(f.getClockCalls(), 0, 'normal buffer softwareCaretPort.unit/chunkWrites exit before clock()');
+    assert.equal(wroteElemReads, 0, 'normal buffer noteUnitWrites does not iterate wrote entries');
+    assert.equal(cellElemReads, 0, 'normal buffer noteChunkWrites does not iterate cells entries');
+    assert.equal(f.getLoadCellCalls(), 0, 'normal buffer softwareCaretPort.unit/chunkWrites perform zero row scans');
+
+    // Positive control: on alternate buffer, unit() and small col-0 chunkWrites()
+    // read clock(), iterate entries, and snapshot prior row text via loadCell.
+    f.activeBuffer.type = 'alternate';
+    port.unit({ chunkSeq: 2, hadCandidate: false, wrote: trackedWrote });
+    port.chunkWrites({ seq: 2, cells: trackedCells, scroll: false, buffer: false });
+    assert.ok(f.getClockCalls() >= 2, 'alternate buffer unit/chunkWrites record clock timestamps');
+    assert.ok(wroteElemReads > 0 && cellElemReads > 0, 'alternate buffer unit/chunkWrites iterate entries');
+    assert.equal(f.getLoadCellCalls(), f.terminal.cols, 'alternate buffer col-0 chunkWrites still snapshots prior row text');
+
+    // Activate software-caret ownership (2 matching reverse-video candidates while
+    // protocol cursor is hidden) and render 2 frames to exercise drawRestoreCell
+    // scratch vertex buffer reuse.
+    const INVERSE_ATTR_FLAG = 0x04000000;
+    f.coreService.isCursorHidden = true;
+    f.workCell.fg = INVERSE_ATTR_FLAG;
+    f.workCell.bg = 0;
+    f.seenRectVertexObjects.length = 0;
+    f.seenGlyphVertexObjects.length = 0;
+
+    port.candidate({ x: 2, y: 0, width: 1, char: 'C', style: 'reverse', chunkSeq: 3 });
+    port.parsed(3);
+    port.candidate({ x: 3, y: 0, width: 1, char: 'D', style: 'reverse', chunkSeq: 4 });
+    port.parsed(4);
+    assert.equal(f.adapter.snapshot().caretOwnership.active, true, 'software caret activated after 2 matching candidates');
+
+    f.setNow(200);
+    f.renderer.renderRows(0, 4);
+    f.setNow(240);
+    f.renderer.renderRows(0, 4);
+    assert.equal(f.adapter.snapshot().caretOwnership.customDrawSource, 'software', 'rendered through software-caret + drawRestoreCell path');
+
+    // Each active software-caret frame draws drawRestoreCell (rect + glyph) + drawCursor (rect).
+    assert.ok(f.seenRectVertexObjects.length >= 4, 'drawRestoreCell + drawCursor rendered across both frames');
+    assert.ok(f.seenGlyphVertexObjects.length >= 2, 'drawRestoreCell rendered covering glyph across both frames');
+    for (let i = 1; i < f.seenRectVertexObjects.length; i++) {
+        assert.strictEqual(f.seenRectVertexObjects[i], f.seenRectVertexObjects[0], 'drawRestoreCell reuses scratch rect buffer');
+    }
+    for (let i = 1; i < f.seenGlyphVertexObjects.length; i++) {
+        assert.strictEqual(f.seenGlyphVertexObjects[i], f.seenGlyphVertexObjects[0], 'drawRestoreCell reuses scratch glyph buffer');
+    }
     f.adapter.dispose();
 });
 
@@ -542,6 +655,71 @@ test('main.js _syncMaximizeStateFromWindow throttles rapid resize bursts with le
     assert.equal(winEl.classList.contains('is-maximized'), true, 'settled maximize state applied');
 });
 
+test('main.js window-state-changed cancels pending _syncMaximizeStateFromWindow._timer and retires stale probes', async () => {
+    const mainSrc = readRenderer('main.js');
+    const seqDecl = mainSrc.match(/let _maxSyncSeq = 0;/)[0];
+    const applySrc = mainSrc.match(/function _applyMaximizeState\(maximized\) \{[\s\S]*?\n\}/)[0];
+    const listenerSrc = mainSrc.match(/ipcRenderer\.on\('window-state-changed',[\s\S]*?\n\}\);/)[0];
+    const syncSrc = mainSrc.match(/function _syncMaximizeStateFromWindow\(\) \{[\s\S]*?\n\}/)[0];
+    const { iconSvg } = require('../src/renderer/icons.js');
+
+    let now = 2000;
+    let nextTimerId = 1;
+    const timers = new Map();
+    const listeners = new Map();
+    const pendingProbes = [];
+    const btn = makeClassEl('button');
+    const winEl = makeClassEl('div', ['window']);
+
+    const ctx = vm.createContext({
+        Icons: { iconSvg },
+        Date: { now: () => now },
+        setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timers.set(id, { fn, due: now + ms });
+            return id;
+        },
+        clearTimeout: (id) => timers.delete(id),
+        ipcRenderer: {
+            on: (ch, cb) => listeners.set(ch, cb),
+        },
+        document: {
+            getElementById: (id) => (id === 'win-maximize' ? btn : null),
+            querySelector: (sel) => (sel === '.window' ? winEl : null),
+        },
+        window: {
+            __TAURI__: {
+                window: {
+                    getCurrentWindow: () => ({
+                        isMaximized: () => new Promise(resolve => pendingProbes.push(resolve)),
+                    }),
+                },
+            },
+        },
+    });
+    vm.runInContext(`${seqDecl}\n${applySrc}\n${listenerSrc}\n${syncSrc}`, ctx);
+
+    // Leading call launches probe #1; second call within 100ms arms trailing _timer.
+    ctx._syncMaximizeStateFromWindow();
+    now += 20;
+    ctx._syncMaximizeStateFromWindow();
+    assert.equal(pendingProbes.length, 1);
+    assert.equal(timers.size, 1, 'trailing throttle timer armed');
+    assert.ok(ctx._syncMaximizeStateFromWindow._timer, '_timer reference stored');
+
+    // Authoritative window-state-changed event arrives before trailing timer or probe #1 settles.
+    listeners.get('window-state-changed')({}, { maximized: true });
+    assert.equal(timers.size, 0, 'window-state-changed cancels pending trailing timer');
+    assert.equal(ctx._syncMaximizeStateFromWindow._timer, null, '_timer reference cleared');
+    assert.equal(winEl.classList.contains('is-maximized'), true, 'authoritative maximized=true applied immediately');
+
+    // Late resolution of probe #1 with stale false must not clobber authoritative true.
+    pendingProbes[0](false);
+    await new Promise(r => setImmediate(r));
+    assert.equal(winEl.classList.contains('is-maximized'), true, 'stale in-flight probe ignored');
+    assert.equal(pendingProbes.length, 1, 'no trailing probe fired after cancellation');
+});
+
 test('main.js saveConfig skips unchanged snapshots, retries after failures, and honors force', async () => {
     const mainSrc = readRenderer('main.js');
     const saveSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)[0];
@@ -585,7 +763,7 @@ test('main.js saveConfig skips unchanged snapshots, retries after failures, and 
     assert.equal(calls.length, 4, 'retry success updates fingerprint so subsequent idle tick skips');
 });
 
-test('main.js saveConfig handles async A -> B (in-flight) -> A without losing A, and _doApplyUpdate forces persistence', async () => {
+test('main.js saveConfig serializes single-flight writes (A -> B in-flight -> C -> A) without out-of-order overwrite, and _doApplyUpdate forces persistence', async () => {
     const mainSrc = readRenderer('main.js');
     const shortcutsSrc = readRenderer('shortcuts.js');
     const saveSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)[0];
@@ -628,28 +806,182 @@ test('main.js saveConfig handles async A -> B (in-flight) -> A without losing A,
     dispatched[0].resolve();
     await pA1;
 
-    // Transition to B (in-flight), test coalescing for duplicate B, then revert to A while B is STILL in-flight.
+    // Transition to B (in-flight): duplicate identical B coalesces onto the in-flight promise.
     tabs[0].name = 'B';
     const pB1 = ctx.saveConfig();
     const pB2 = ctx.saveConfig();
     assert.strictEqual(pB1, pB2, 'identical concurrent in-flight save coalesces to same promise');
     assert.equal(dispatched.length, 2);
 
+    // Transition B -> C -> A while B is STILL in-flight: single-flight queue must NOT
+    // dispatch a second overlapping IPC before B settles (preventing B from finishing
+    // after A and leaving stale B on disk).
+    tabs[0].name = 'C';
+    const pC = ctx.saveConfig();
     tabs[0].name = 'A';
     const pA2 = ctx.saveConfig();
-    assert.equal(dispatched.length, 3, 'A -> B(in-flight) -> A must still dispatch A so disk does not stay at stale B');
-    assert.deepEqual(dispatched[2].names, ['A']);
+    assert.strictEqual(pC, pA2, 'intermediate queued updates coalesce into one latest-snapshot follow-up pass');
+    assert.equal(dispatched.length, 2, 'strict single-flight: no second IPC dispatched while B is still in-flight');
 
-    // Settle B then A -> final state matches A.
+    // Resolve B -> follow-up pass immediately dispatches the latest snapshot A (skipping obsolete C).
     dispatched[1].resolve();
+    await new Promise(r => setImmediate(r));
+    assert.equal(dispatched.length, 3, 'follow-up pass dispatched after B settled');
+    assert.deepEqual(dispatched[2].names, ['A'], 'follow-up pass writes latest state A strictly after B');
+
     dispatched[2].resolve();
     await Promise.all([pB1, pA2]);
+
+    // Periodic save at A now skips because disk is guaranteed at A.
+    await ctx.saveConfig();
+    assert.equal(dispatched.length, 3, 'settled A matches cache and skips redundant write');
 
     // Now _doApplyUpdate runs when snapshot A is already saved, and disk fails -> must still invoke save-last-tabs (force) and abort apply-update.
     failNextSave = true;
     await ctx._doApplyUpdate();
     assert.equal(dispatched.length, 4, '_doApplyUpdate forces save-last-tabs even when snapshot matches lastSavedJson');
     assert.equal(dispatched.some(d => d.cmd === 'apply-update'), false, 'failed forced save aborts apply-update');
+
+    // Verify B (in-flight) -> force: true queues a forced follow-up whether B resolves or rejects.
+    tabs[0].name = 'B2';
+    const pB3 = ctx.saveConfig();
+    assert.equal(dispatched.length, 5);
+    const pForceAfterOk = ctx.saveConfig({ force: true });
+    assert.equal(dispatched.length, 5, 'force waits behind active in-flight write');
+    dispatched[4].resolve();
+    await new Promise(r => setImmediate(r));
+    assert.equal(dispatched.length, 6, 'forced follow-up dispatches even when snapshot matches settled B2');
+    dispatched[5].resolve();
+    await Promise.all([pB3, pForceAfterOk]);
+
+    tabs[0].name = 'B3';
+    const pB4 = ctx.saveConfig();
+    const pForceAfterFail = ctx.saveConfig({ force: true });
+    dispatched[6].reject(new Error('transient io err'));
+    await assert.rejects(pB4, /transient io err/);
+    await new Promise(r => setImmediate(r));
+    assert.equal(dispatched.length, 8, 'forced follow-up still dispatches after prior write rejected');
+    dispatched[7].resolve();
+    await pForceAfterFail;
+});
+
+test('main.js saveConfig invalidates cache on config-corrupted and _applyDataDirChange/loadDataDirInfo, handles config-write-error, and recovers from sync throws', async () => {
+    const mainSrc = readRenderer('main.js');
+    const ipcSrc = readRenderer('ipc.js');
+    const shortcutsSrc = readRenderer('shortcuts.js');
+    const saveSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)[0];
+    const resetSrc = mainSrc.match(/function resetSaveConfigCache\(\) \{[\s\S]*?\n\}/)[0];
+    const corruptSrc = ipcSrc.match(/ipcRenderer\.on\('config-corrupted',[\s\S]*?\n\}\);/)[0];
+    const writeErrSrc = ipcSrc.match(/ipcRenderer\.on\('config-write-error',[\s\S]*?\n\}\);/)[0];
+    const loadDirSrc = shortcutsSrc.match(/async function loadDataDirInfo\(\) \{[\s\S]*?\n\}/)[0];
+    const applyDirSrc = shortcutsSrc.match(/async function _applyDataDirChange\([\s\S]*?\n\}/)[0];
+
+    const dispatched = [];
+    const listeners = new Map();
+    const toasts = [];
+    const errors = [];
+    const confirmCallbacks = [];
+    let currentDir = 'C:\\data-dir-1';
+    let conflictOnFirstSetDir = false;
+    let syncThrowNext = false;
+    const tabs = [{ id: 't1', name: 'Shell', type: 'local', command: 'powershell.exe', args: [] }];
+    const ctx = vm.createContext({
+        CONFIG_FILE: 'C:\\data-dir-1\\config.json',
+        path: { join: (...parts) => parts.join('\\') },
+        console: { error: (...args) => errors.push(args) },
+        TabManager: { _restored: true, tabs },
+        _settingsConfig: {},
+        serializeSplitNode: () => ({}),
+        document: { getElementById: () => null },
+        showToast: (msg, isErr) => toasts.push({ msg, isErr }),
+        showConfirm: (msg, onOk) => confirmCallbacks.push({ msg, onOk }),
+        ipcRenderer: {
+            on: (ch, cb) => listeners.set(ch, cb),
+            invoke: (cmd, payload) => {
+                if (cmd === 'save-last-tabs') {
+                    if (syncThrowNext) {
+                        syncThrowNext = false;
+                        throw new Error('sync ipc boom');
+                    }
+                    let resolve, reject;
+                    const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+                    dispatched.push({ cmd, payload, resolve, reject });
+                    return p;
+                }
+                if (cmd === 'set-data-dir') {
+                    if (conflictOnFirstSetDir && !payload.force) {
+                        conflictOnFirstSetDir = false;
+                        return Promise.resolve({ code: 'target-config-exists' });
+                    }
+                    currentDir = payload.dir || 'C:\\default-dir';
+                    return Promise.resolve({ ok: true });
+                }
+                if (cmd === 'get-data-dir-info') {
+                    return Promise.resolve({ current: currentDir, defaultDir: 'C:\\default-dir', isCustom: !!currentDir });
+                }
+                return Promise.resolve();
+            },
+        },
+    });
+    vm.runInContext(`${saveSrc}\n${resetSrc}\n${corruptSrc}\n${writeErrSrc}\n${loadDirSrc}\n${applyDirSrc}`, ctx);
+
+    // 1. config-corrupted arriving while a pre-corruption save is in-flight prevents that write from populating cache.
+    const p1 = ctx.saveConfig();
+    assert.equal(dispatched.length, 1);
+    listeners.get('config-corrupted')();
+    dispatched[0].resolve();
+    await p1;
+    const p2 = ctx.saveConfig();
+    assert.equal(dispatched.length, 2, 'after config-corrupted, next saveConfig must rewrite tabs to fresh config');
+    dispatched[1].resolve();
+    await p2;
+
+    // 2. _applyDataDirChange invalidates cache & awaits loadDataDirInfo() to update CONFIG_FILE before next save.
+    tabs[0].name = 'Shell2';
+    const p3 = ctx.saveConfig();
+    assert.equal(dispatched.length, 3);
+    // Switch data dir while p3 (old dir) is still in-flight.
+    await ctx._applyDataDirChange('C:\\data-dir-2', 'switched', 'failed: ');
+    assert.equal(ctx.CONFIG_FILE, 'C:\\data-dir-2\\config.json', 'loadDataDirInfo updated CONFIG_FILE');
+    dispatched[2].resolve();
+    await p3;
+    const p4 = ctx.saveConfig();
+    assert.equal(dispatched.length, 4, 'after data-dir switch, next saveConfig writes to new directory even if pre-switch write settled');
+    dispatched[3].resolve();
+    await p4;
+
+    // 2b. target-config-exists confirmation retry branch also invalidates cache & updates CONFIG_FILE.
+    conflictOnFirstSetDir = true;
+    await ctx._applyDataDirChange('C:\\data-dir-3', 'overwritten', 'failed: ');
+    assert.equal(confirmCallbacks.length, 1, 'target-config-exists prompted user confirmation');
+    await confirmCallbacks[0].onOk();
+    assert.equal(ctx.CONFIG_FILE, 'C:\\data-dir-3\\config.json', 'confirmed overwrite updated CONFIG_FILE');
+    const p4b = ctx.saveConfig();
+    assert.equal(dispatched.length, 5, 'after confirmed data-dir overwrite, next saveConfig persists');
+    dispatched[4].resolve();
+    await p4b;
+
+    // 3. config-write-error surfaces detached Rust config write failures via error toast + console.error (and handles null payload).
+    const errCountBefore = errors.length;
+    listeners.get('config-write-error')({}, { operation: 'save-shortcuts', error: 'disk full' });
+    listeners.get('config-write-error')({}, null);
+    assert.equal(errors.length, errCountBefore + 2);
+    assert.ok(toasts.some(t => t.isErr === true && t.msg.includes('disk full')), 'config-write-error shows error toast');
+
+    // 4. Synchronous throw inside ipcRenderer.invoke (both initial call and inside pumpNext) does not leak _inflight.
+    tabs[0].name = 'Shell3';
+    syncThrowNext = true;
+    await assert.rejects(ctx.saveConfig(), /sync ipc boom/);
+    assert.equal(ctx.saveConfig._inflight, null, 'sync invoke throw leaves no leaked _inflight handle');
+    const p5 = ctx.saveConfig();
+    assert.equal(dispatched.length, 6, 'subsequent saveConfig proceeds normally after sync throw');
+    tabs[0].name = 'Shell4';
+    const p6 = ctx.saveConfig();
+    syncThrowNext = true;
+    dispatched[5].resolve();
+    await p5;
+    await assert.rejects(p6, /sync ipc boom/, 'sync invoke throw inside pumpNext rejects queued caller cleanly');
+    assert.equal(ctx.saveConfig._inflight, null, 'pumpNext sync throw leaves _inflight clean');
 });
 
 // ── 5. ConPTY Windows platform pre-guard ────────────────────────────────────

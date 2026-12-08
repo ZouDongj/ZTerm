@@ -47,12 +47,16 @@ static CONFIG_SEED_PENDING: std::sync::atomic::AtomicBool =
 static CONFIG_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static KNOWN_HOSTS_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-/// Dedicated single-thread FIFO queue for off-UI-thread config writes.
-/// Fire-and-forget `ipcRenderer.send` saves (`save_highlight_rules`,
-/// `save_quick_commands`, `save_shortcuts`) run as sync commands that only
-/// call `enqueue_detached`, guaranteeing strict IPC arrival order with zero
-/// UI-thread disk I/O. Process exit paths (`quit_ready`, `apply_update`) call
-/// `drain()` before `std::process::exit(0)` so every queued write hits disk.
+/// Dedicated single-thread FIFO queue for off-UI-thread config reads and
+/// writes. Fire-and-forget `ipcRenderer.send` saves (`save_highlight_rules`,
+/// `save_quick_commands`, `save_shortcuts`, `save_window_state`) enqueue
+/// synchronously in IPC arrival order with zero UI-thread disk I/O, and all
+/// config reads serialize through the same queue under `CONFIG_WRITE_LOCK` so
+/// Windows `read_to_string` / `rename` calls never collide and reads after
+/// writes observe committed state. Process exit paths (`quit_ready`,
+/// `apply_update`) drain with a bounded timeout before exiting.
+const CONFIG_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 struct ConfigWriteQueue {
     tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
 }
@@ -64,7 +68,9 @@ impl ConfigWriteQueue {
             .name(name.to_string())
             .spawn(move || {
                 while let Ok(task) = rx.recv() {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)).is_err() {
+                        eprintln!("[config-write] worker task panicked; keeping writer alive");
+                    }
                 }
             }) {
             Ok(_) => Self { tx: Some(tx) },
@@ -102,6 +108,24 @@ impl ConfigWriteQueue {
         }
     }
 
+    fn run_sync<T, F>(&self, job: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        let Some(tx) = &self.tx else {
+            return job();
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Result<T, String>>(1);
+        tx.send(Box::new(move || {
+            let _ = reply_tx.send(job());
+        }))
+        .map_err(|_| "config writer unavailable".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "config writer task dropped".to_string())?
+    }
+
     fn enqueue_detached<F>(&self, label: &'static str, job: F) -> Result<(), String>
     where
         F: FnOnce() -> Result<(), String> + Send + 'static,
@@ -118,18 +142,31 @@ impl ConfigWriteQueue {
         }
     }
 
-    /// Block until every task enqueued before this call has finished running.
-    fn drain(&self) {
-        let Some(tx) = &self.tx else { return };
+    /// Block until every task enqueued before this call has finished running,
+    /// bounded by `timeout`. Returns `true` when drained and `false` on timeout.
+    fn drain_timeout(&self, timeout: std::time::Duration) -> bool {
+        let Some(tx) = &self.tx else { return true };
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         if tx
             .send(Box::new(move || {
                 let _ = done_tx.send(());
             }))
-            .is_ok()
+            .is_err()
         {
-            let _ = done_rx.recv();
+            return true;
         }
+        match done_rx.recv_timeout(timeout) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => true,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("[config-write] drain timed out after {timeout:?}");
+                false
+            }
+        }
+    }
+
+    /// Block until every prior task finishes or the default drain cap elapses.
+    fn drain(&self) -> bool {
+        self.drain_timeout(CONFIG_DRAIN_TIMEOUT)
     }
 }
 
@@ -137,6 +174,15 @@ static CONFIG_WRITE_QUEUE: std::sync::OnceLock<ConfigWriteQueue> = std::sync::On
 
 fn config_write_queue() -> &'static ConfigWriteQueue {
     CONFIG_WRITE_QUEUE.get_or_init(|| ConfigWriteQueue::spawn("zterm-config-writer"))
+}
+
+fn emit_config_write_error(operation: &'static str, error: &str) {
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit(
+            "config-write-error",
+            json!({ "operation": operation, "error": error }),
+        );
+    }
 }
 
 fn enqueue_config_write<T, F>(job: F) -> impl std::future::Future<Output = Result<T, String>>
@@ -150,19 +196,55 @@ where
     })
 }
 
-fn enqueue_config_write_detached<F>(label: &'static str, job: F) -> Result<(), String>
+fn enqueue_config_write_detached<F>(
+    label: &'static str,
+    notify_renderer: bool,
+    job: F,
+) -> Result<(), String>
 where
     F: FnOnce() -> Result<(), String> + Send + 'static,
 {
     config_write_queue().enqueue_detached(label, move || {
-        let _config_guard = CONFIG_WRITE_LOCK.lock();
-        job()
+        let res = {
+            let _config_guard = CONFIG_WRITE_LOCK.lock();
+            job()
+        };
+        if let Err(ref e) = res {
+            if notify_renderer {
+                emit_config_write_error(label, e);
+            }
+        }
+        res
     })
+}
+
+/// Read config through the FIFO writer queue and `CONFIG_WRITE_LOCK` so
+/// concurrent Windows `read_to_string` / `rename` calls cannot race or trigger
+/// false `CONFIG_PERSIST_SUPPRESSED`, and reads after writes observe committed state.
+async fn load_config_async() -> Value {
+    enqueue_config_write(|| Ok(load_config()))
+        .await
+        .unwrap_or_else(|_| {
+            let _config_guard = CONFIG_WRITE_LOCK.lock();
+            load_config()
+        })
+}
+
+fn load_config_blocking() -> Value {
+    config_write_queue()
+        .run_sync(|| {
+            let _config_guard = CONFIG_WRITE_LOCK.lock();
+            Ok(load_config())
+        })
+        .unwrap_or_else(|_| {
+            let _config_guard = CONFIG_WRITE_LOCK.lock();
+            load_config()
+        })
 }
 
 fn drain_config_writes() {
     if let Some(queue) = CONFIG_WRITE_QUEUE.get() {
-        queue.drain();
+        let _ = queue.drain();
     }
 }
 
@@ -405,6 +487,10 @@ pub struct PtySession {
     /// ConPTY syscall) off both the map lock and the window's UI thread.
     pub master: Arc<Mutex<Box<dyn portable_pty::MasterPty + Send>>>,
     pub child: Box<dyn portable_pty::Child + Send + Sync>,
+    /// Shared output queue: finished explicitly on session teardown so a
+    /// flooding shell cannot keep the reader parked at high-water while
+    /// ClosePseudoConsole drains the ConPTY pipe.
+    outbox: Arc<LocalPtyOutbox>,
 }
 
 pub struct LocalInput {
@@ -1107,11 +1193,11 @@ pub async fn prepare_execution(
     } else {
         crate::execution_trust::AuthSource::none()
     };
+    let request_id = payload.get("requestId").cloned();
     let kind_for_task = kind.clone();
     let owner_for_task = owner.clone();
-    let payload_for_task = payload.clone();
     let result = tokio::task::spawn_blocking(move || {
-        crate::execution_trust::prepare(&kind_for_task, &owner_for_task, &payload_for_task, auth)
+        crate::execution_trust::prepare(&kind_for_task, &owner_for_task, &payload, auth)
     })
     .await
     .unwrap_or_else(|e| Err(format!("execution prepare task failed: {e}")));
@@ -1119,7 +1205,7 @@ pub async fn prepare_execution(
         if kind == "local" {
             let _ = app.emit(
                 "pty-created",
-                json!({ "tabId":"", "requestId":payload.get("requestId"), "executionOwner":owner, "spawnError":error }),
+                json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":error }),
             );
         }
     }
@@ -1150,12 +1236,23 @@ pub async fn decide_execution(args: Vec<Value>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), String> {
+pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), String> {
     let request = args.first().cloned().unwrap_or(json!({}));
-    let owner = request.get("owner").and_then(Value::as_str).unwrap_or("");
-    crate::execution_trust::cancel(owner)?;
+    let owner = request
+        .get("owner")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let request_id = request
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let owner_for_task = owner.clone();
+    tokio::task::spawn_blocking(move || crate::execution_trust::cancel(&owner_for_task))
+        .await
+        .unwrap_or_else(|e| Err(format!("execution cancel task failed: {e}")))?;
     if owner.starts_with("local:") {
-        if let Some(request_id) = request.get("requestId").and_then(Value::as_str) {
+        if let Some(request_id) = request_id {
             let _ = app.emit("pty-created", json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":"启动已取消或授权已失效" }));
         }
     }
@@ -1830,9 +1927,9 @@ fn save_config_to(
 // ── Command: get_profiles (emit profiles event) ──
 
 #[tauri::command]
-pub fn get_profiles(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_profiles(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
     let _ = args;
-    let config = load_config();
+    let config = load_config_async().await;
     let profiles = config.get("profiles").cloned().unwrap_or(json!([]));
     let ssh_profiles = config.get("sshProfiles").cloned().unwrap_or(json!([]));
     let last_tabs = config.get("lastTabs").cloned().unwrap_or(json!([]));
@@ -2193,6 +2290,17 @@ impl LocalPtyOutbox {
     }
 }
 
+/// RAII guard bound in both PTY reader and flusher threads so normal exit or
+/// panic unwind always marks the shared outbox finished and wakes any peer
+/// blocked on `data_ready` or `space_ready`.
+struct FinishOnDrop(Arc<LocalPtyOutbox>);
+
+impl Drop for FinishOnDrop {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 #[tauri::command]
 pub fn pty_diagnostics(state: State<'_, SessionMap>, args: Vec<Value>) -> Result<Value, String> {
     let params = args.first().cloned().unwrap_or(json!({}));
@@ -2462,6 +2570,11 @@ pub async fn pty_create(
         .unwrap_or(false);
     let flush_ms = pty_flush_interval_ms(loose);
     let (writer_tx, writer_rx) = mpsc::channel::<LocalInput>(64);
+    let outbox = Arc::new(LocalPtyOutbox::new(
+        flush_ms,
+        PTY_OUTBOX_MAX_BYTES,
+        PTY_OUTBOX_HIGH_WATER_BYTES,
+    ));
 
     // Announce the session BEFORE starting the output threads: the first
     // output burst carries the ConPTY DA1 handshake, and a chunk that beats
@@ -2475,6 +2588,7 @@ pub async fn pty_create(
                 flush_ms,
                 master: Arc::new(Mutex::new(pair.master)),
                 child,
+                outbox: Arc::clone(&outbox),
             }),
         )
     };
@@ -2493,23 +2607,15 @@ pub async fn pty_create(
 
     let app2 = app.clone();
     let tid = tab_id.clone();
+    let outbox_for_flush = Arc::clone(&outbox);
     // Use dedicated OS threads (not Tokio's bounded blocking pool) for the
     // session lifetime: the flusher parks on a condvar while idle (zero CPU
     // wakeups) and wakes immediately on output bursts or EOF.
-    struct FinishOnDrop(Arc<LocalPtyOutbox>);
-    impl Drop for FinishOnDrop {
-        fn drop(&mut self) {
-            self.0.finish();
-        }
-    }
     if let Err(e) = std::thread::Builder::new()
         .name(format!("zterm-pty-flush-{tid}"))
         .spawn(move || {
-            let outbox = Arc::new(LocalPtyOutbox::new(
-                flush_ms,
-                PTY_OUTBOX_MAX_BYTES,
-                PTY_OUTBOX_HIGH_WATER_BYTES,
-            ));
+            let _flusher_finish_guard = FinishOnDrop(Arc::clone(&outbox_for_flush));
+            let outbox = outbox_for_flush;
             {
                 let outbox_for_reader = Arc::clone(&outbox);
                 let read_tab_id = tid.clone();
@@ -2565,6 +2671,7 @@ pub async fn pty_create(
         })
     {
         eprintln!("[pty] failed to spawn flusher thread for {tab_id}: {e}");
+        outbox.finish();
         let _ = app.emit("pty-exit", json!({ "tabId": tab_id }));
     }
 
@@ -3017,7 +3124,7 @@ impl ProgressThrottle {
     }
 
     fn should_emit(&mut self, transferred: u64, total: u64, now: std::time::Instant) -> bool {
-        let is_final = total > 0 && transferred >= total;
+        let is_final = total > 0 && transferred == total;
         let due = match self.last_emit {
             None => true,
             Some(prev) => now.saturating_duration_since(prev) >= self.interval,
@@ -5039,6 +5146,9 @@ enum SessionClosePlan {
 fn close_plan_for_session(session: SessionType) -> SessionClosePlan {
     match session {
         SessionType::Local(mut session) => {
+            // Release any high-water-parked reader thread before terminating
+            // the child and dropping the ConPTY master handle.
+            session.outbox.finish();
             let _ = session.child.kill();
             SessionClosePlan::Local(session)
         }
@@ -5294,18 +5404,21 @@ fn window_state_to_config(state: &WindowState) -> Value {
 }
 
 pub fn load_window_state() -> Option<WindowState> {
-    window_state_from_config(&load_config())
+    window_state_from_config(&load_config_blocking())
 }
 
 pub fn save_window_state(state: &WindowState) {
-    let _guard = CONFIG_WRITE_LOCK.lock();
-    let mut config = load_config();
-    if let Value::Object(ref mut c) = config {
-        c.insert("window".into(), window_state_to_config(state));
-    }
-    // No calling command to report to (fired from window events): log only.
-    if let Err(e) = save_config(&config) {
-        eprintln!("[zterm] {e}");
+    let state = state.clone();
+    // Enqueue onto the FIFO config writer so CloseRequested never stalls the
+    // UI thread on CONFIG_WRITE_LOCK; quit_ready drains with a bounded timeout.
+    if let Err(e) = enqueue_config_write_detached("save-window-state", false, move || {
+        let mut config = load_config();
+        if let Value::Object(ref mut c) = config {
+            c.insert("window".into(), window_state_to_config(&state));
+        }
+        save_config(&config)
+    }) {
+        eprintln!("[zterm] save-window-state enqueue failed: {e}");
     }
 }
 
@@ -5313,16 +5426,17 @@ pub fn save_window_state(state: &WindowState) {
 // state → show the window → tell it to play the startup animation. Renderer-initiated instead
 // of the main process's on_page_load, so the listener is guaranteed ready when the event fires — a lost event would leave the splash stuck on screen
 #[tauri::command]
-pub fn renderer_ready(app: AppHandle) -> Result<(), String> {
+pub async fn renderer_ready(app: AppHandle) -> Result<(), String> {
     if crate::background_e2e::renderer_ready() {
         return Ok(());
     }
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
+    let ws = window_state_from_config(&load_config_async().await);
     // If the main process's 5s fallback already showed the window (renderer-ready arrived late), only restore state; don't re-emit the fade-in
     let already_visible = window.is_visible().unwrap_or(false);
-    restore_window_state(&window);
+    apply_window_state(&window, ws);
     if already_visible {
         return Ok(());
     }
@@ -5333,8 +5447,8 @@ pub fn renderer_ready(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn restore_window_state(window: &tauri::WebviewWindow) {
-    if let Some(ws) = load_window_state() {
+fn apply_window_state(window: &tauri::WebviewWindow, ws: Option<WindowState>) {
+    if let Some(ws) = ws {
         if window_position_visible(ws.x, ws.y, ws.width, ws.height, window) {
             let _ = window.set_position(tauri::PhysicalPosition::new(ws.x, ws.y));
             let _ = window.set_size(tauri::PhysicalSize::new(ws.width, ws.height));
@@ -5343,6 +5457,10 @@ pub(crate) fn restore_window_state(window: &tauri::WebviewWindow) {
             let _ = window.maximize();
         }
     }
+}
+
+pub(crate) fn restore_window_state(window: &tauri::WebviewWindow) {
+    apply_window_state(window, load_window_state());
 }
 
 // Monitor rectangle (plain data, unit-testable)
@@ -5424,9 +5542,9 @@ pub fn window_close(app: AppHandle) {
 // ── Quick Commands ──
 
 #[tauri::command]
-pub fn get_quick_commands(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_quick_commands(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
     let _ = args;
-    let config = load_config();
+    let config = load_config_async().await;
     // Emit null when the quickCommands key is absent (first run — the renderer
     // seeds defaults) and the stored value otherwise, so an explicitly cleared
     // list ([]) is distinguishable from a never-saved one.
@@ -5438,7 +5556,7 @@ pub fn get_quick_commands(app: AppHandle, args: Vec<Value>) -> Result<Value, Str
 #[tauri::command]
 pub fn save_quick_commands(args: Vec<Value>) -> Result<Value, String> {
     let commands = args.into_iter().next().unwrap_or(json!([]));
-    enqueue_config_write_detached("save-quick-commands", move || {
+    enqueue_config_write_detached("save-quick-commands", true, move || {
         let mut config = load_config();
         if let Value::Object(ref mut c) = config {
             c.insert("quickCommands".into(), commands);
@@ -5451,9 +5569,9 @@ pub fn save_quick_commands(args: Vec<Value>) -> Result<Value, String> {
 // ── Highlight Rules ──
 
 #[tauri::command]
-pub fn get_highlight_rules(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_highlight_rules(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
     let _ = args;
-    let config = load_config();
+    let config = load_config_async().await;
     let _ = app.emit("highlight-rules", highlight_rules_payload(&config));
     Ok(json!({ "ok": true }))
 }
@@ -5479,7 +5597,7 @@ fn highlight_rules_payload(config: &Value) -> Value {
 #[tauri::command]
 pub fn save_highlight_rules(args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write_detached("save-highlight-rules", move || {
+    enqueue_config_write_detached("save-highlight-rules", true, move || {
         let mut config = load_config();
         if let Value::Object(ref mut c) = config {
             if let Some(rules) = params.get("rules") {
@@ -5558,7 +5676,7 @@ fn save_ssh_profiles_in(
 #[tauri::command]
 pub fn save_shortcuts(args: Vec<Value>) -> Result<Value, String> {
     let shortcuts = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write_detached("save-shortcuts", move || {
+    enqueue_config_write_detached("save-shortcuts", true, move || {
         let mut config = load_config();
         if let Value::Object(ref mut c) = config {
             c.insert("shortcuts".into(), shortcuts);
@@ -5571,9 +5689,9 @@ pub fn save_shortcuts(args: Vec<Value>) -> Result<Value, String> {
 // ── Settings persistence (load at startup) ──
 
 #[tauri::command]
-pub fn load_settings(args: Vec<Value>) -> Value {
+pub async fn load_settings(args: Vec<Value>) -> Value {
     let _ = args;
-    let config = load_config();
+    let config = load_config_async().await;
     json!({
         "terminal": config.get("terminal").cloned().unwrap_or(json!({})),
         "appearance": config.get("appearance").cloned().unwrap_or(json!({})),
@@ -5731,21 +5849,26 @@ pub fn get_local_shells(args: Vec<Value>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub fn get_data_dir_info(args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_data_dir_info(args: Vec<Value>) -> Result<Value, String> {
     let _ = args;
-    // Fails closed with a loud error when no account profile root resolves:
-    // the renderer must never be handed a working-directory path.
-    let dirs = account_dirs()?;
-    let current = dirs.resolve_data_dir().to_string_lossy().to_string();
-    let default_dir = dirs.default_data_dir().to_string_lossy().to_string();
-    // Custom data dir = the anchor holds a dataDir pointer pointing elsewhere
-    let is_custom =
-        anchor_data_dir_pointer(&dirs.anchor_config_path()).is_some_and(|dir| dir != default_dir);
-    Ok(json!({
-        "current": current,
-        "defaultDir": default_dir,
-        "isCustom": is_custom
-    }))
+    // Serialize through the FIFO config queue so anchor pointer reads never
+    // race a concurrent set_data_dir or atomic config rename.
+    enqueue_config_write(|| {
+        // Fails closed with a loud error when no account profile root resolves:
+        // the renderer must never be handed a working-directory path.
+        let dirs = account_dirs()?;
+        let current = dirs.resolve_data_dir().to_string_lossy().to_string();
+        let default_dir = dirs.default_data_dir().to_string_lossy().to_string();
+        // Custom data dir = the anchor holds a dataDir pointer pointing elsewhere
+        let is_custom = anchor_data_dir_pointer(&dirs.anchor_config_path())
+            .is_some_and(|dir| dir != default_dir);
+        Ok(json!({
+            "current": current,
+            "defaultDir": default_dir,
+            "isCustom": is_custom
+        }))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -6404,7 +6527,7 @@ fn configured_update_proxy(config: &Value) -> Option<String> {
 /// is trying to fix); otherwise WinHTTP resolves env vars, the user's
 /// WinINET config (static registry proxy or PAC) and falls back to direct.
 fn update_proxy_choice() -> Result<crate::update_http::ProxyChoice, String> {
-    match configured_update_proxy(&load_config()) {
+    match configured_update_proxy(&load_config_blocking()) {
         Some(url) => {
             crate::update_http::validate_proxy_url(&url)?;
             Ok(crate::update_http::ProxyChoice::Explicit(url))
@@ -6969,6 +7092,10 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
             "elevated": elevated,
         }));
     }
+    // Drain queued off-UI-thread config saves (bounded timeout) BEFORE
+    // launching the installer so we never hold the verified handle while
+    // waiting on slow disk I/O after the installer has already started.
+    let _ = tokio::task::spawn_blocking(drain_config_writes).await;
     // ShellExecuteExW with the "runas" verb blocks until the user answers the
     // UAC prompt — user-controlled and unbounded — so it must not run on the
     // webview's message thread.
@@ -6978,8 +7105,6 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
             .await
             .map_err(|e| format!("apply-update: launch task: {e}"))?;
     launched.map_err(|e| format!("apply-update: {e}"))?;
-    // Ensure any queued fire-and-forget config saves hit disk before exiting.
-    let _ = tokio::task::spawn_blocking(drain_config_writes).await;
     // Keep `_handle` open across the brief startup grace so the installer
     // reads the exact verified bytes before we exit (the OS closes it on exit).
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -8600,9 +8725,10 @@ pub fn quit_force_exit_pending(generation: u64) -> bool {
 }
 
 #[tauri::command]
-pub fn quit_ready() -> Value {
-    // Drain any queued off-UI-thread config saves before terminating.
-    drain_config_writes();
+pub async fn quit_ready() -> Value {
+    // Drain queued off-UI-thread config saves with a bounded timeout before
+    // terminating so a hung disk cannot wedge quit after cancel-quit.
+    let _ = tokio::task::spawn_blocking(drain_config_writes).await;
     std::process::exit(0);
 }
 
@@ -8610,47 +8736,42 @@ pub fn quit_ready() -> Value {
 // OSC 52 is triggered by terminal output (vim/tmux yank), outside any WebView2 user
 // gesture, so navigator.clipboard throws NotAllowedError — the system clipboard API is required
 
-// Keep one persistent arboard Clipboard instance across calls: on Linux X11
-// the clipboard contents vanish the moment a transient Clipboard is dropped,
-// and reusing the handle avoids repeated OS initialization everywhere.
-static SYSTEM_CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+// Serialize clipboard access off the UI thread so concurrent OSC 52 / paste
+// calls do not race OpenClipboard and arboard's Windows retry never blocks the
+// WebView2 message loop. Creating and dropping `arboard::Clipboard` per call
+// satisfies arboard's drop-before-exit contract, avoids doubling Windows
+// ClipboardOccupied retry latency (ZST handle), and relies on arboard's own
+// platform handle management (including X11's internal static clipboard).
+static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
 
 fn with_system_clipboard<T>(
-    op: impl Fn(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+    op: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
 ) -> Result<T, String> {
-    let mut slot = SYSTEM_CLIPBOARD.lock();
-    if slot.is_none() {
-        *slot = Some(arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?);
-    }
-    match op(slot.as_mut().expect("clipboard initialized")) {
-        Ok(v) => Ok(v),
-        // Non-transient data errors (empty/non-text clipboard or conversion
-        // failure): do not recreate the handle (which would drop X11 ownership
-        // or double retry latency).
-        Err(e @ arboard::Error::ContentNotAvailable)
-        | Err(e @ arboard::Error::ConversionFailure) => Err(format!("clipboard: {e}")),
-        Err(_) => {
-            *slot = None;
-            let mut fresh = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
-            let res = op(&mut fresh).map_err(|e| format!("clipboard: {e}"));
-            *slot = Some(fresh);
-            res
-        }
-    }
+    let _guard = CLIPBOARD_LOCK.lock();
+    let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
+    op(&mut cb).map_err(|e| format!("clipboard: {e}"))
 }
 
 #[tauri::command]
-pub fn clipboard_write_text(args: Vec<Value>) -> Result<Value, String> {
+pub async fn clipboard_write_text(args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
-    let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
-    with_system_clipboard(|cb| cb.set_text(text))?;
+    let text = params
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    tokio::task::spawn_blocking(move || with_system_clipboard(|cb| cb.set_text(text.as_str())))
+        .await
+        .map_err(|e| format!("clipboard task failed: {e}"))??;
     Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
-pub fn clipboard_read_text(args: Vec<Value>) -> Result<String, String> {
+pub async fn clipboard_read_text(args: Vec<Value>) -> Result<String, String> {
     let _ = args;
-    with_system_clipboard(|cb| cb.get_text())
+    tokio::task::spawn_blocking(|| with_system_clipboard(|cb| cb.get_text()))
+        .await
+        .map_err(|e| format!("clipboard task failed: {e}"))?
 }
 
 // ── Unit tests ──
@@ -10109,6 +10230,11 @@ mod tests {
                 flush_ms: 0,
                 master: Arc::new(Mutex::new(pair.master)),
                 child: Box::new(MockChild),
+                outbox: Arc::new(LocalPtyOutbox::new(
+                    0,
+                    PTY_OUTBOX_MAX_BYTES,
+                    PTY_OUTBOX_HIGH_WATER_BYTES,
+                )),
             }),
         );
         let target = session_resize_target(&map, &pending, "local_1", (30, 100))
@@ -10466,6 +10592,11 @@ mod tests {
                 flush_ms: 0,
                 master: Arc::new(Mutex::new(pair.master)),
                 child: Box::new(MockChild),
+                outbox: Arc::new(LocalPtyOutbox::new(
+                    0,
+                    PTY_OUTBOX_MAX_BYTES,
+                    PTY_OUTBOX_HIGH_WATER_BYTES,
+                )),
             }),
         );
         assert!(take_ssh_for_disconnect(&mut map, "local_1").is_none());
@@ -10619,6 +10750,11 @@ mod tests {
                 child: Box::new(RecordingChild {
                     killed: killed.clone(),
                 }),
+                outbox: Arc::new(LocalPtyOutbox::new(
+                    0,
+                    PTY_OUTBOX_MAX_BYTES,
+                    PTY_OUTBOX_HIGH_WATER_BYTES,
+                )),
             }),
         );
 
@@ -19077,5 +19213,149 @@ mod tests {
             .unwrap();
         queue.drain();
         assert_eq!(*order.lock(), vec![1, 2]);
+    }
+
+    #[test]
+    fn config_write_queue_read_after_write_sees_committed_state() {
+        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let queue = ConfigWriteQueue::spawn("zterm-test-config-raw");
+        let dir = config_test_dir("config_queue_read_after_write");
+        let primary = dir.join("config.json");
+        let anchor = dir.join("anchor.json");
+        let primary_w = primary.clone();
+        let anchor_w = anchor.clone();
+        queue
+            .enqueue_detached("delayed-write", move || {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                let mut cfg = default_config();
+                cfg["shortcuts"] = json!({ "newTab": "Ctrl+Shift+T" });
+                save_config_to(&primary_w, &anchor_w, &cfg)
+            })
+            .unwrap();
+
+        let primary_r = primary.clone();
+        let anchor_r = anchor.clone();
+        let loaded = queue
+            .run_sync(move || Ok(load_config_from(&primary_r, &anchor_r)))
+            .unwrap();
+        assert_eq!(loaded["shortcuts"]["newTab"], json!("Ctrl+Shift+T"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_write_queue_drain_timeout_returns_false_when_blocked() {
+        let queue = ConfigWriteQueue::spawn("zterm-test-config-drain-timeout");
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        queue
+            .enqueue_detached("blocked-write", move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                Ok(())
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("blocked task started");
+
+        let start = std::time::Instant::now();
+        let drained = queue.drain_timeout(std::time::Duration::from_millis(50));
+        assert!(
+            !drained,
+            "drain_timeout must return false when worker stays blocked"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "drain_timeout must stay bounded: {:?}",
+            start.elapsed()
+        );
+
+        let _ = release_tx.send(());
+        assert!(
+            queue.drain_timeout(std::time::Duration::from_secs(2)),
+            "subsequent drain succeeds once worker unblocks"
+        );
+    }
+
+    #[test]
+    fn local_pty_outbox_flusher_drop_and_session_close_unblock_parked_producer() {
+        // 1. Flusher thread unwinding/dropping its FinishOnDrop guard unblocks a
+        // producer parked at high_water so reader threads cannot deadlock.
+        let outbox = Arc::new(LocalPtyOutbox::new(500, 8, 16));
+        outbox.push(&[1u8; 16]); // fills to high_water
+        let (parked_tx, parked_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let producer_outbox = Arc::clone(&outbox);
+        let producer = std::thread::spawn(move || {
+            let _ = parked_tx.send(());
+            producer_outbox.push(&[2u8; 8]);
+        });
+        parked_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Real panicking flusher thread unwinding FinishOnDrop must release the
+        // parked producer without hanging.
+        let start = std::time::Instant::now();
+        let flusher_outbox = Arc::clone(&outbox);
+        let flusher = std::thread::spawn(move || {
+            let _flusher_finish_guard = FinishOnDrop(flusher_outbox);
+            panic!("synthetic flusher unwind");
+        });
+        assert!(flusher.join().is_err(), "synthetic flusher thread panicked");
+        producer.join().unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "producer must unblock promptly when flusher FinishOnDrop unwinds: {:?}",
+            start.elapsed()
+        );
+
+        // 2. close_plan_for_session finishes the session's outbox before drop.
+        let pty_system = portable_pty::native_pty_system();
+        let pair = pty_system
+            .openpty(portable_pty::PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let (writer_tx, _writer_rx) = mpsc::channel(1);
+        let close_outbox = Arc::new(LocalPtyOutbox::new(500, 8, 16));
+        close_outbox.push(&[3u8; 16]);
+        let (p2_tx, p2_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let p2_outbox = Arc::clone(&close_outbox);
+        let p2 = std::thread::spawn(move || {
+            let _ = p2_tx.send(());
+            p2_outbox.push(&[4u8; 8]);
+        });
+        p2_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let plan = close_plan_for_session(SessionType::Local(PtySession {
+            writer_tx,
+            flush_ms: 0,
+            master: Arc::new(Mutex::new(pair.master)),
+            child: Box::new(MockChild),
+            outbox: close_outbox,
+        }));
+        p2.join().unwrap();
+        drop(plan);
+    }
+
+    #[test]
+    fn sftp_progress_throttle_keeps_throttling_when_file_grows_past_initial_total() {
+        let interval = std::time::Duration::from_millis(50);
+        let mut t = ProgressThrottle::new(interval);
+        let t0 = std::time::Instant::now();
+        assert!(t.should_emit(256, 1000, t0));
+        // Exact match on initial total emits immediately.
+        assert!(t.should_emit(1000, 1000, t0 + std::time::Duration::from_millis(10)));
+        // Growing file continues past initial total: 50ms throttle must still apply.
+        assert!(!t.should_emit(1256, 1000, t0 + std::time::Duration::from_millis(20)));
+        assert!(!t.should_emit(1512, 1000, t0 + std::time::Duration::from_millis(45)));
+        assert!(t.should_emit(1768, 1000, t0 + std::time::Duration::from_millis(60)));
+        assert!(!t.should_emit(2024, 1000, t0 + std::time::Duration::from_millis(75)));
+        // Final EOF tail beyond total is still caught by needs_final_emit.
+        assert!(t.needs_final_emit(2024));
     }
 }
