@@ -24,6 +24,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { loadVm } from './renderer-vm.mjs';
 
+const sftpProgressRingSrc = readFileSync(new URL('../../src/renderer/sftp-progress-ring.js', import.meta.url), 'utf8');
 const sftpSrc = readFileSync(new URL('../../src/renderer/sftp.js', import.meta.url), 'utf8');
 
 // Two macrotask hops; each lets the whole pending microtask queue drain first.
@@ -131,7 +132,8 @@ export async function loadSftpVm() {
         calls.push({ cmd, args, resolve, reject, settled: false });
     });
 
-    // Run the REAL sftp.js in the shared global lexical environment.
+    // Run the REAL sftp-progress-ring.js + sftp.js in the shared global lexical environment.
+    vm.runInContext(sftpProgressRingSrc, ctx, { filename: 'sftp-progress-ring.js' });
     vm.runInContext(sftpSrc, ctx, { filename: 'sftp.js' });
     const SFTP = vm.runInContext('SFTP', ctx);
     const TransferManager = vm.runInContext('TransferManager', ctx);

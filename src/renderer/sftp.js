@@ -2091,6 +2091,128 @@ const TransferManager = {
     _nextId: 1,
     _history: [],
     _collapsedGroups: new Set(),
+    _batchCompletedBytes: 0,
+    _completeRingTimer: null,
+    _ringCompleteFlash: false,
+
+    _ringApi() {
+        return (typeof SftpProgressRing !== 'undefined' && SftpProgressRing)
+            || (typeof window !== 'undefined' && window.SftpProgressRing)
+            || null;
+    },
+
+    _isActiveEntry(t) {
+        const api = this._ringApi();
+        if (api && typeof api.isActiveTransfer === 'function') {
+            return api.isActiveTransfer(t);
+        }
+        return Boolean(t && !t.done && !t.cancelled && !t.failed && !t.error);
+    },
+
+    _activeCount() {
+        let count = 0;
+        for (const t of this._transfers) {
+            if (this._isActiveEntry(t)) count++;
+        }
+        return count;
+    },
+
+    _clearRingCompleteFlash() {
+        if (this._completeRingTimer) {
+            clearTimeout(this._completeRingTimer);
+            this._completeRingTimer = null;
+        }
+        this._ringCompleteFlash = false;
+    },
+
+    _triggerRingCompleteFlash() {
+        this._clearRingCompleteFlash();
+        this._ringCompleteFlash = true;
+        this._completeRingTimer = setTimeout(() => {
+            this._completeRingTimer = null;
+            this._ringCompleteFlash = false;
+            this._renderRing(document.getElementById('transfer-btn'));
+        }, 1600);
+    },
+
+    _computeRingState() {
+        const api = this._ringApi();
+        if (api && typeof api.computeTransferRingState === 'function') {
+            return api.computeTransferRingState(this._transfers, {
+                batchCompletedBytes: this._batchCompletedBytes,
+                justCompleted: this._ringCompleteFlash,
+            });
+        }
+        const activeCount = this._activeCount();
+        if (activeCount === 0) {
+            if (this._ringCompleteFlash) {
+                return { mode: 'complete', activeCount: 0, percent: 100, transferredBytes: 0, totalBytes: 0, ariaValueText: '传输已完成', tooltip: '传输任务（已完成）' };
+            }
+            return { mode: 'idle', activeCount: 0, percent: 0, transferredBytes: 0, totalBytes: 0, ariaValueText: '', tooltip: '传输任务' };
+        }
+        return {
+            mode: 'indeterminate',
+            activeCount,
+            percent: null,
+            transferredBytes: 0,
+            totalBytes: 0,
+            ariaValueText: '正在传输 ' + activeCount + ' 个任务',
+            tooltip: '传输任务（进行中 ' + activeCount + '）',
+        };
+    },
+
+    _renderRing(btn) {
+        if (!btn) return;
+        const state = this._computeRingState();
+        const wasComplete = btn.classList.contains('progress-complete');
+        const keepCompleteFade = state.mode === 'idle'
+            && (wasComplete || btn.classList.contains('progress-complete-fade'));
+        btn.title = state.tooltip;
+        btn.classList.toggle('progress-active', state.mode === 'determinate');
+        btn.classList.toggle('progress-indeterminate', state.mode === 'indeterminate');
+        btn.classList.toggle('progress-complete', state.mode === 'complete');
+        btn.classList.toggle('progress-complete-fade', keepCompleteFade);
+
+        const ringEl = typeof btn.querySelector === 'function'
+            ? btn.querySelector('.transfer-progress-ring')
+            : null;
+        if (!ringEl) return;
+
+        const setProgressVar = (val) => {
+            if (!ringEl.style) return;
+            if (typeof ringEl.style.setProperty === 'function') {
+                ringEl.style.setProperty('--transfer-progress', String(val));
+            } else {
+                ringEl.style['--transfer-progress'] = String(val);
+            }
+        };
+        const removeAttr = (name) => {
+            if (typeof ringEl.removeAttribute === 'function') {
+                ringEl.removeAttribute(name);
+            }
+        };
+
+        if (state.mode === 'determinate') {
+            ringEl.setAttribute('value', String(state.percent));
+            setProgressVar(state.percent);
+            ringEl.setAttribute('aria-valuetext', state.ariaValueText);
+        } else if (state.mode === 'indeterminate') {
+            removeAttr('value');
+            setProgressVar(0);
+            if (state.ariaValueText) ringEl.setAttribute('aria-valuetext', state.ariaValueText);
+            else removeAttr('aria-valuetext');
+        } else if (state.mode === 'complete') {
+            ringEl.setAttribute('value', '100');
+            setProgressVar(100);
+            ringEl.setAttribute('aria-valuetext', state.ariaValueText);
+        } else {
+            ringEl.setAttribute('value', '0');
+            // Hold the completed ring at 100 while opacity fades out so it never
+            // snaps to accent blue or rewinds visually to 0% mid-fade.
+            if (!keepCompleteFade) setProgressVar(0);
+            removeAttr('aria-valuetext');
+        }
+    },
 
     // Session display name for a transfer owner (snapshotted at add/complete
     // time so closed sessions still group correctly afterwards).
@@ -2110,6 +2232,7 @@ const TransferManager = {
     },
 
     add(name, type, tabId, localPath, remotePath) {
+        this._clearRingCompleteFlash();
         const id = this._nextId++;
         this._transfers.push({ id, name, type, tabId, localPath, remotePath, sessionLabel: this._sessionLabel(tabId), transferred: 0, total: 0, done: false, cancelled: false, startTime: Date.now(), _lastUpdate: Date.now(), _lastBytes: 0, _speed: 0 });
         this._render();
@@ -2148,6 +2271,11 @@ const TransferManager = {
     complete(id) {
         const t = this._transfers.find(x => x.id === id);
         if (!t) return;
+        const rawTotal = Number(t.total);
+        const rawTransferred = Number(t.transferred);
+        const safeTotal = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0;
+        const safeTransferred = Number.isFinite(rawTransferred) && rawTransferred > 0 ? rawTransferred : 0;
+        const completedSize = Math.max(safeTotal, safeTransferred);
         t.done = true;
         // Save to in-memory history (lost on app restart, kept during session);
         // tabId + label snapshot keeps the session grouping intact after close
@@ -2157,6 +2285,15 @@ const TransferManager = {
         // keeping the entry in the active list as well listed and counted it
         // twice until the removal timer fired (P3-06).
         this._transfers = this._transfers.filter(x => x.id !== id);
+        if (this._activeCount() > 0) {
+            if (completedSize > 0) {
+                this._batchCompletedBytes += completedSize;
+            }
+            this._clearRingCompleteFlash();
+        } else {
+            this._batchCompletedBytes = 0;
+            this._triggerRingCompleteFlash();
+        }
         this._render();
         this._syncButtonVisibility();
         showToast((t.type === 'download' ? '下载完成: ' : '上传完成: ') + t.name);
@@ -2165,34 +2302,51 @@ const TransferManager = {
     cancel(id) {
         const t = this._transfers.find(x => x.id === id);
         if (!t) return;
+        const wasActive = this._isActiveEntry(t);
         t.cancelled = true;
+        if (wasActive && this._activeCount() === 0) {
+            this._batchCompletedBytes = 0;
+            this._clearRingCompleteFlash();
+        }
         ipcRenderer.send('sftp-cancel-transfer', { tabId: t.tabId, transferId: id });
         this._render();
         setTimeout(() => this.remove(id), 1000);
     },
 
     remove(id) {
+        const removed = this._transfers.find(x => x.id === id);
+        const wasActive = this._isActiveEntry(removed);
         this._transfers = this._transfers.filter(x => x.id !== id);
+        if (this._activeCount() === 0) {
+            this._batchCompletedBytes = 0;
+            if (wasActive || (this._transfers.length === 0 && this._history.length === 0)) {
+                this._clearRingCompleteFlash();
+            }
+        }
         this._render();
         this._syncButtonVisibility();
     },
 
     _render() {
-        // Top-bar button: count badge + activity dot (dot shows while
-        // transfers are running and the flyout is closed — Flutter parity).
+        // Top-bar button: count badge + progress ring + legacy activity dot
+        // (dot stays toggled for state parity while CSS suppresses it when the
+        // ring is active).
         const btn = document.getElementById('transfer-btn');
         if (btn) {
-            const active = this._transfers.filter(t => !t.done && !t.cancelled).length;
+            const active = this._activeCount();
             const countEl = btn.querySelector('.transfer-count');
-            const prevCount = countEl.textContent;
-            countEl.textContent = active > 0 ? active : '';
-            if (active > 0 && String(active) !== prevCount) {
-                countEl.classList.remove('pulse');
-                void countEl.offsetWidth;
-                countEl.classList.add('pulse');
+            if (countEl) {
+                const prevCount = countEl.textContent;
+                countEl.textContent = active > 0 ? active : '';
+                if (active > 0 && String(active) !== prevCount) {
+                    countEl.classList.remove('pulse');
+                    void countEl.offsetWidth;
+                    countEl.classList.add('pulse');
+                }
             }
             const panelOpen = document.getElementById('transfer-panel')?.classList.contains('open');
             btn.classList.toggle('has-active', active > 0 && !panelOpen);
+            this._renderRing(btn);
         }
         // update panel content
         const panel = document.getElementById('transfer-panel');
@@ -2257,6 +2411,10 @@ const TransferManager = {
     clearDone() {
         this._transfers = this._transfers.filter(t => !t.done && !t.cancelled);
         this._history = [];
+        if (this._activeCount() === 0) {
+            this._batchCompletedBytes = 0;
+            this._clearRingCompleteFlash();
+        }
         // Drop collapse state of groups that no longer have any record
         // (only active entries remain as group owners after the wipe).
         const live = new Set(this._transfers.map(t => t.tabId));
@@ -2407,6 +2565,10 @@ const TransferManager = {
 
     removeHistory(index) {
         this._history.splice(index, 1);
+        if (this._activeCount() === 0 && this._transfers.length === 0 && this._history.length === 0) {
+            this._batchCompletedBytes = 0;
+            this._clearRingCompleteFlash();
+        }
         this._render();
         this._syncButtonVisibility();
     },

@@ -35,11 +35,12 @@
     <div class="transfer-btn" id="sftp-toggle-btn" onclick="SFTP.toggleFromBar()" title="SFTP 文件面板">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M10 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
     </div>
-    <!-- Global transfer flyout entry: shown only while records exist; the
-         badge dot appears while transfers are active and the flyout is
-         closed (ported from the ZTerm Flutter workspace top bar). -->
+    <!-- Global transfer flyout entry: shown only while records exist; hosts an
+         always-mounted progress ring around the transfer icon, plus the count
+         badge and legacy activity dot. -->
     <div class="transfer-btn" id="transfer-btn" onclick="TransferManager.togglePanel()" title="传输任务">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></svg>
+      <progress class="transfer-progress-ring" max="100" value="0" aria-label="SFTP 传输总进度"></progress>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></svg>
       <span class="transfer-count"></span>
       <span class="transfer-badge-dot"></span>
     </div>
@@ -1202,6 +1203,7 @@
   <script src="renderer/glyph-diagnostics.js"></script>
   <script src="renderer/ipc.js"></script>
   <script src="renderer/ssh.js"></script>
+  <script src="renderer/sftp-progress-ring.js"></script>
   <script src="renderer/sftp.js"></script>
   <script src="renderer/quick-commands.js"></script>
   <script src="renderer/command-palette.js"></script>
