@@ -342,22 +342,80 @@ function resetSaveConfigCache() {
     saveConfig._epoch = (saveConfig._epoch || 0) + 1;
 }
 
-// The main process grants one final save before the window closes. A failed
+// The main process grants one final save before the window closes. Active SFTP
+// transfers pause the quit behind a confirmation dialog (disarming the native
+// watchdog first so reading the prompt cannot trigger a forced exit). A failed
 // save aborts the native quit attempt; only the explicit discard action may
 // bypass persistence after that failure.
 async function _handleBeforeQuit() {
-    try { await saveConfig({ force: true }); } catch(e) {
-        const raw = e && e.message ? e.message : String(e);
+    const finalizeQuit = async () => {
+        _handleBeforeQuit._finalizing = true;
+        try {
+            await saveConfig({ force: true });
+        } catch (e) {
+            _handleBeforeQuit._finalizing = false;
+            const raw = e && e.message ? e.message : String(e);
+            try { await ipcRenderer.invoke('cancel-quit'); } catch (cancelError) {
+                console.error('[cancel-quit]', cancelError);
+            }
+            showToast('退出前保存失败，已取消退出。请检查配置目录的写入权限和可用空间后重试：' + raw, true);
+            showConfirm('退出前保存失败：' + raw + '\n退出已取消，可关闭此提示并修复问题后重试。也可以明确放弃本次未保存的状态并退出。', () => {
+                ipcRenderer.send('quit-ready');
+            }, '放弃未保存状态并退出');
+            return;
+        }
+        _handleBeforeQuit._finalizing = false;
+        ipcRenderer.send('quit-ready');
+    };
+
+    if (_handleBeforeQuit._confirmPending || _handleBeforeQuit._finalizing) {
+        // A repeated close request while the transfer confirmation dialog or
+        // final save is active arms a fresh native watchdog generation; disarm
+        // it without stacking a duplicate modal.
         try { await ipcRenderer.invoke('cancel-quit'); } catch (cancelError) {
             console.error('[cancel-quit]', cancelError);
         }
-        showToast('退出前保存失败，已取消退出。请检查配置目录的写入权限和可用空间后重试：' + raw, true);
-        showConfirm('退出前保存失败：' + raw + '\n退出已取消，可关闭此提示并修复问题后重试。也可以明确放弃本次未保存的状态并退出。', () => {
-            ipcRenderer.send('quit-ready');
-        }, '放弃未保存状态并退出');
         return;
     }
-    ipcRenderer.send('quit-ready');
+
+    const transfers = (typeof TransferManager !== 'undefined' && Array.isArray(TransferManager._transfers))
+        ? TransferManager._transfers
+        : null;
+    const activeCount = transfers
+        ? (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.countActiveTransfers
+            ? SftpTransferGuard.countActiveTransfers(transfers, null)
+            : transfers.filter(t => t && typeof t === 'object' && !t.done && !t.cancelled && !t.failed && !t.error).length)
+        : 0;
+
+    if (activeCount > 0 && typeof showConfirm === 'function') {
+        _handleBeforeQuit._confirmPending = true;
+        try { await ipcRenderer.invoke('cancel-quit'); } catch (cancelError) {
+            console.error('[cancel-quit]', cancelError);
+        }
+        const confirmSpec = (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.formatTransferCloseConfirm)
+            ? SftpTransferGuard.formatTransferCloseConfirm(activeCount)
+            : { message: '有 ' + activeCount + ' 个传输正在进行，关闭后会被取消。确定关闭？', okText: '关闭' };
+        try {
+            showConfirm(
+                confirmSpec.message,
+                () => {
+                    _handleBeforeQuit._confirmPending = false;
+                    finalizeQuit();
+                },
+                confirmSpec.okText,
+                undefined,
+                () => {
+                    _handleBeforeQuit._confirmPending = false;
+                }
+            );
+        } catch (err) {
+            _handleBeforeQuit._confirmPending = false;
+            throw err;
+        }
+        return;
+    }
+
+    await finalizeQuit();
 }
 ipcRenderer.on('app-before-quit', _handleBeforeQuit);
 
