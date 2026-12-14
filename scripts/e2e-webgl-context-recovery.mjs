@@ -41,11 +41,12 @@
 //      prefers-reduced-motion: reduce and verifies that the live native
 //      SPI_GETCLIENTAREAANIMATION state acquired at startup overrides it so
 //      cursor draws stay at 90ms.
-//   Phases E and F require a local console session with Windows client-area
-//   animations enabled. When ZTermReducedMotion reports source === 'native'
-//   with remoteSession === true or nativeAnimationsEnabled === false, each
-//   phase is reported as an explicit SKIPPED group while Phases A–D still run.
-//   Missing or fallback snapshots fail closed and never skip.
+//   Phases E and F require Windows client-area animations to be enabled (in
+//   either a local console or a Remote Desktop session with animations
+//   enabled). When ZTermReducedMotion reports source === 'native' with
+//   nativeAnimationsEnabled === false, each phase is reported as an explicit
+//   SKIPPED group while Phases A–D still run. Missing or fallback snapshots
+//   fail closed and never skip.
 //
 // Usage:
 //   node scripts/e2e-webgl-context-recovery.mjs [exe-path] [port]
@@ -1154,10 +1155,11 @@ async function main() {
 
     // ── Phase F: native animation preference overrides frozen page reduced-motion ──
     // Emulates a WebView2 page stuck on prefers-reduced-motion: reduce (as
-    // happens when ZTerm launches during a remote session and returns to the
-    // local console). Verifies both that main.js startup ALREADY acquired the
-    // authoritative native state (before any manual refresh) AND that an active
-    // cursor draw pass under emulated reduce=true stays at 90ms.
+    // happens when ZTerm launches with animations disabled in a remote session
+    // and later runs with Windows animation effects enabled). Verifies both
+    // that main.js startup ALREADY acquired the authoritative native state
+    // (before any manual refresh) AND that an active cursor draw pass under
+    // emulated reduce=true stays at 90ms.
     const phaseFMotion = await readNativeReducedMotion(cdp);
     const phaseFSkip = classifyAnimationPhaseSkip(phaseFMotion);
     if (phaseFSkip.skip) {
@@ -1198,12 +1200,12 @@ async function main() {
             if (pinned) { try { delete svc.isFocused; } catch (e) {} }
           }
         })()`);
-        // Host precondition: Phase F asserts the live native value, so it needs a
-        // local console session with Windows "Animation effects" enabled. Report
-        // a violated precondition as its own failing check so it is never
-        // mistaken for a product regression.
-        check('F: host precondition (local console, Windows animation effects on)',
-          phaseF?.rm?.nativeAnimationsEnabled === true && phaseF?.rm?.remoteSession === false,
+        // Host precondition: Phase F asserts the live native value, so it needs
+        // Windows "Animation effects" enabled (local console or Remote Desktop
+        // with animations enabled). Report a violated precondition as its own
+        // failing check so it is never mistaken for a product regression.
+        check('F: host precondition (Windows animation effects on)',
+          phaseF?.rm?.nativeAnimationsEnabled === true,
           `nativeAnimationsEnabled=${phaseF?.rm?.nativeAnimationsEnabled} remoteSession=${phaseF?.rm?.remoteSession}`);
         check('F: native SPI_GETCLIENTAREAANIMATION overrides page prefers-reduced-motion: reduce',
           phaseF?.pageMatches === true

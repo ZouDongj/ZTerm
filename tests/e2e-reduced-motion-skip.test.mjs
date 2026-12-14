@@ -48,59 +48,76 @@ test('native local console with Windows animations enabled runs even when pageRe
   }
 });
 
-test('native Remote Desktop session with animations disabled skips with exact reason', () => {
-  const expectedReason =
-    'remote desktop session with Windows client-area animations disabled '
-    + '(nativeAnimationsEnabled=false, remoteSession=true); '
-    + 'run from a local console session with Windows animation effects enabled';
-  for (const pageReducedMotion of [true, false, null]) {
-    assert.deepEqual(
-      classifyAnimationPhaseSkip({
-        source: 'native',
-        nativeAnimationsEnabled: false,
-        remoteSession: true,
-        reducedMotion: true,
-        pageReducedMotion,
-      }),
-      { skip: true, reason: expectedReason },
-    );
-  }
-});
-
-test('native local session with Windows animation effects disabled skips with exact reason', () => {
-  const expectedReason =
-    'Windows client-area animations disabled '
-    + '(nativeAnimationsEnabled=false, remoteSession=false); '
-    + 'run from a local console session with Windows animation effects enabled';
-  for (const pageReducedMotion of [true, false, null]) {
-    assert.deepEqual(
-      classifyAnimationPhaseSkip({
-        source: 'native',
-        nativeAnimationsEnabled: false,
-        remoteSession: false,
-        reducedMotion: true,
-        pageReducedMotion,
-      }),
-      { skip: true, reason: expectedReason },
-    );
-  }
-});
-
-test('native Remote Desktop session with animations enabled still skips with exact reason', () => {
-  const expectedReason =
-    'remote desktop session '
-    + '(nativeAnimationsEnabled=true, remoteSession=true); '
-    + 'run from a local console session with Windows animation effects enabled';
-  assert.deepEqual(
-    classifyAnimationPhaseSkip({
+test('native Remote Desktop session with Windows animations enabled runs even when pageReducedMotion is true', () => {
+  for (const snapshot of [
+    {
       source: 'native',
       nativeAnimationsEnabled: true,
       remoteSession: true,
       reducedMotion: false,
       pageReducedMotion: false,
-    }),
-    { skip: true, reason: expectedReason },
-  );
+    },
+    {
+      source: 'native',
+      nativeAnimationsEnabled: true,
+      remoteSession: true,
+      reducedMotion: false,
+      pageReducedMotion: true,
+    },
+    {
+      source: 'native',
+      nativeAnimationsEnabled: true,
+      remoteSession: true,
+      reducedMotion: false,
+      pageReducedMotion: null,
+    },
+    {
+      source: 'native',
+      nativeAnimationsEnabled: true,
+      remoteSession: true,
+    },
+  ]) {
+    assert.deepEqual(classifyAnimationPhaseSkip(snapshot), { skip: false, reason: null });
+  }
+});
+
+test('native Remote Desktop session with animations disabled skips with actionable reason', () => {
+  const expectedReason =
+    'remote desktop session with Windows client-area animations disabled '
+    + '(nativeAnimationsEnabled=false, remoteSession=true); '
+    + 'enable Windows Settings → Accessibility → Visual effects → Animation effects '
+    + '(or mstsc Experience tab "Menu and window animations")';
+  for (const pageReducedMotion of [true, false, null]) {
+    const result = classifyAnimationPhaseSkip({
+      source: 'native',
+      nativeAnimationsEnabled: false,
+      remoteSession: true,
+      reducedMotion: true,
+      pageReducedMotion,
+    });
+    assert.deepEqual(result, { skip: true, reason: expectedReason });
+    assert.match(result.reason, /Visual effects → Animation effects/);
+    assert.match(result.reason, /mstsc Experience tab "Menu and window animations"/);
+  }
+});
+
+test('native local session with Windows animation effects disabled skips with actionable reason', () => {
+  const expectedReason =
+    'Windows client-area animations disabled '
+    + '(nativeAnimationsEnabled=false, remoteSession=false); '
+    + 'enable Windows Settings → Accessibility → Visual effects → Animation effects';
+  for (const pageReducedMotion of [true, false, null]) {
+    const result = classifyAnimationPhaseSkip({
+      source: 'native',
+      nativeAnimationsEnabled: false,
+      remoteSession: false,
+      reducedMotion: true,
+      pageReducedMotion,
+    });
+    assert.deepEqual(result, { skip: true, reason: expectedReason });
+    assert.match(result.reason, /Visual effects → Animation effects/);
+    assert.doesNotMatch(result.reason, /mstsc/);
+  }
 });
 
 test('non-native fallback sources fail closed and never skip', () => {
@@ -175,12 +192,14 @@ test('null, error, and malformed or inconsistent native snapshots fail closed an
     { source: 'native', nativeAnimationsEnabled: undefined, remoteSession: true },
     { source: 'native', nativeAnimationsEnabled: 'false', remoteSession: true },
     { source: 'native', nativeAnimationsEnabled: false, remoteSession: null },
+    { source: 'native', nativeAnimationsEnabled: true, remoteSession: null },
     { source: 'native', nativeAnimationsEnabled: false, remoteSession: undefined },
     { source: 'native', nativeAnimationsEnabled: false, remoteSession: 'true' },
     // Contradictory reducedMotion disagrees with !nativeAnimationsEnabled.
     { source: 'native', nativeAnimationsEnabled: false, remoteSession: true, reducedMotion: false },
     { source: 'native', nativeAnimationsEnabled: false, remoteSession: false, reducedMotion: false },
     { source: 'native', nativeAnimationsEnabled: true, remoteSession: true, reducedMotion: true },
+    { source: 'native', nativeAnimationsEnabled: true, remoteSession: false, reducedMotion: true },
     { source: 'native', nativeAnimationsEnabled: false, remoteSession: true, reducedMotion: null },
     { source: 'native', nativeAnimationsEnabled: false, remoteSession: true, reducedMotion: 'true' },
   ]) {
@@ -208,22 +227,21 @@ test('real ZTermReducedMotion controller snapshots integrate with classifyAnimat
   const rdpDisabled = makeController(() => Promise.resolve({ animationsEnabled: false, remoteSession: true }), false);
   assert.deepEqual(classifyAnimationPhaseSkip(await rdpDisabled.refresh()), {
     skip: true,
-    reason: 'remote desktop session with Windows client-area animations disabled (nativeAnimationsEnabled=false, remoteSession=true); run from a local console session with Windows animation effects enabled',
+    reason: 'remote desktop session with Windows client-area animations disabled (nativeAnimationsEnabled=false, remoteSession=true); enable Windows Settings → Accessibility → Visual effects → Animation effects (or mstsc Experience tab "Menu and window animations")',
   });
 
   // Local console with Windows animation effects turned off -> skip.
   const localDisabled = makeController(() => Promise.resolve({ animationsEnabled: false, remoteSession: false }), false);
   assert.deepEqual(classifyAnimationPhaseSkip(await localDisabled.refresh()), {
     skip: true,
-    reason: 'Windows client-area animations disabled (nativeAnimationsEnabled=false, remoteSession=false); run from a local console session with Windows animation effects enabled',
+    reason: 'Windows client-area animations disabled (nativeAnimationsEnabled=false, remoteSession=false); enable Windows Settings → Accessibility → Visual effects → Animation effects',
   });
 
-  // RDP session with animations enabled -> skip.
+  // RDP session with animations enabled -> run (both when page matchMedia is false and when frozen true).
   const rdpEnabled = makeController(() => Promise.resolve({ animationsEnabled: true, remoteSession: true }), false);
-  assert.deepEqual(classifyAnimationPhaseSkip(await rdpEnabled.refresh()), {
-    skip: true,
-    reason: 'remote desktop session (nativeAnimationsEnabled=true, remoteSession=true); run from a local console session with Windows animation effects enabled',
-  });
+  assert.deepEqual(classifyAnimationPhaseSkip(await rdpEnabled.refresh()), { skip: false, reason: null });
+  const rdpEnabledFrozenPage = makeController(() => Promise.resolve({ animationsEnabled: true, remoteSession: true }), true);
+  assert.deepEqual(classifyAnimationPhaseSkip(await rdpEnabledFrozenPage.refresh()), { skip: false, reason: null });
 
   // Broken IPC (rejects) falls back to page-match-media -> fail closed (DO NOT skip).
   const ipcBroken = makeController(() => Promise.reject(new Error('ipc unavailable')), true);
@@ -241,8 +259,11 @@ test('real ZTermReducedMotion controller snapshots integrate with classifyAnimat
 
 test('skip and summary formatters keep skipped groups distinct from passed counts', () => {
   assert.equal(
-    formatSkipLine('E: nvim/WebGL animation evidence (issue #31)', 'remote desktop session (nativeAnimationsEnabled=true, remoteSession=true)'),
-    '↷ E: nvim/WebGL animation evidence (issue #31) — SKIPPED: remote desktop session (nativeAnimationsEnabled=true, remoteSession=true)',
+    formatSkipLine(
+      'E: nvim/WebGL animation evidence (issue #31)',
+      'remote desktop session with Windows client-area animations disabled (nativeAnimationsEnabled=false, remoteSession=true)',
+    ),
+    '↷ E: nvim/WebGL animation evidence (issue #31) — SKIPPED: remote desktop session with Windows client-area animations disabled (nativeAnimationsEnabled=false, remoteSession=true)',
   );
   assert.equal(formatSummaryLine(24, 24, 0), '24/24 项通过');
   assert.equal(formatSummaryLine(14, 14, 2), '14/14 项通过，2 组跳过');
@@ -269,4 +290,13 @@ test('e2e-webgl-context-recovery wires native ZTermReducedMotion skip checks for
   for (const envVar of ['PS1', 'PROMPT_COMMAND', 'MSYS2_PS1', 'BASH_ENV', 'ENV']) {
     assert.ok(phaseEMatch.includes(`$env:${envVar}=$null;`), `Phase E must clear inherited ${envVar}`);
   }
+  // Phase F host precondition requires Windows animations enabled without
+  // gating on remoteSession === false, while preserving boolean shape check.
+  const phaseFSection = src.slice(src.indexOf('// ── Phase F:'));
+  assert.match(
+    phaseFSection,
+    /check\('F: host precondition \(Windows animation effects on\)',\s*phaseF\?\.rm\?\.nativeAnimationsEnabled === true,/,
+  );
+  assert.doesNotMatch(phaseFSection, /remoteSession === false/);
+  assert.match(phaseFSection, /typeof phaseF\?\.rm\?\.remoteSession === 'boolean'/);
 });
