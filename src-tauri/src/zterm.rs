@@ -493,6 +493,15 @@ pub struct PtySession {
     outbox: Arc<LocalPtyOutbox>,
 }
 
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        // Runs before struct fields drop so any high-water-parked reader thread
+        // unblocks before `master` invokes ClosePseudoConsole on every teardown
+        // path, not only `close_plan_for_session`.
+        self.outbox.finish();
+    }
+}
+
 pub struct LocalInput {
     data: Vec<u8>,
     trace: Option<native_trace::Ticket>,
@@ -2207,19 +2216,163 @@ fn drain_pty_outbox(outbox: &mut Vec<u8>) -> Vec<u8> {
     std::mem::take(outbox)
 }
 
+/// Converts a positive duration into a negative 100-nanosecond relative due
+/// time for Win32 `SetWaitableTimer`. Rounds sub-100ns durations up so non-zero
+/// waits stay strictly negative (relative), and clamps before negation so
+/// arbitrarily large durations cannot overflow `i64`.
+#[cfg(any(windows, test))]
+fn duration_to_relative_due_time_100ns(d: std::time::Duration) -> i64 {
+    let ticks_u128 = d.as_nanos().saturating_add(99) / 100;
+    let clamped = ticks_u128.clamp(1, i64::MAX as u128) as i64;
+    -clamped
+}
+
+#[cfg(windows)]
+mod win_coalesce {
+    use super::duration_to_relative_due_time_100ns;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        CancelWaitableTimer, CreateEventW, CreateWaitableTimerExW, CreateWaitableTimerW,
+        ResetEvent, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET, INFINITE,
+        SYNCHRONIZATION_SYNCHRONIZE, TIMER_MODIFY_STATE,
+    };
+    use windows_core::PCWSTR;
+
+    /// Owned Win32 kernel synchronization handle closed automatically on drop.
+    struct WinHandle(HANDLE);
+
+    // SAFETY: Win32 Event and WaitableTimer kernel handles are safe to share
+    // and signal/wait across threads; `CloseHandle` executes exclusively in
+    // `Drop::drop(&mut self)` once all references have been released.
+    unsafe impl Send for WinHandle {}
+    unsafe impl Sync for WinHandle {}
+
+    impl Drop for WinHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is a valid owned kernel handle and `Drop`
+                // runs once with unique `&mut self` access.
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum WaitOutcome {
+        Woken,
+        TimedOut,
+        Failed,
+    }
+
+    /// High-resolution coalescing waiter for Windows local PTY outboxes.
+    ///
+    /// `parking_lot::Condvar::wait_until` backs onto Win32 `WaitOnAddress`,
+    /// whose timeout snaps to the ~15.6 ms system clock tick unless system
+    /// timer resolution has been raised. Pairing a high-resolution waitable
+    /// timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, falling back to a
+    /// standard waitable timer on pre-Win10-1803 builds) with a manual-reset
+    /// wake event preserves ~4 ms coalescing latency while waking in
+    /// sub-millisecond time when the outbox hits `flush_threshold` or `finish()`.
+    pub(super) struct WinCoalesceWaiter {
+        wake_event: WinHandle,
+        timer: WinHandle,
+    }
+
+    impl WinCoalesceWaiter {
+        pub(super) fn new() -> Option<Self> {
+            // SAFETY: NULL security attributes and unnamed timer create a
+            // private anonymous kernel timer owned by this struct.
+            let timer_handle = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    PCWSTR::null(),
+                    CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    SYNCHRONIZATION_SYNCHRONIZE.0 | TIMER_MODIFY_STATE.0,
+                )
+                .or_else(|_| CreateWaitableTimerW(None, true, PCWSTR::null()))
+            }
+            .ok()?;
+            // Wrap immediately so any later failure still closes the timer handle.
+            let timer = WinHandle(timer_handle);
+
+            // SAFETY: NULL security attributes and unnamed manual-reset event
+            // create a private anonymous kernel event owned by this struct.
+            let event_handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+            let wake_event = WinHandle(event_handle);
+
+            Some(Self { wake_event, timer })
+        }
+
+        /// Signal the manual-reset wake event. Callers must hold the outbox
+        /// mutex so every transition to `finished` or `>= flush_threshold` is
+        /// strictly ordered with `reset_wake()` and cannot be lost.
+        pub(super) fn signal_wake(&self) {
+            // SAFETY: `self.wake_event.0` is a live Event handle for `&self`.
+            let _ = unsafe { SetEvent(self.wake_event.0) };
+        }
+
+        /// Clear the wake event before releasing the outbox mutex to wait.
+        /// Callers must hold the outbox mutex after checking the wait predicate.
+        pub(super) fn reset_wake(&self) -> bool {
+            // SAFETY: `self.wake_event.0` is a live Event handle for `&self`.
+            unsafe { ResetEvent(self.wake_event.0) }.is_ok()
+        }
+
+        /// Arm the one-shot timer for `remaining` and block until either
+        /// `wake_event` is signaled or the timer expires. Called unlocked by
+        /// the single consumer thread.
+        pub(super) fn wait_for(&self, remaining: std::time::Duration) -> WaitOutcome {
+            let due_time = duration_to_relative_due_time_100ns(remaining);
+            // SAFETY: `self.timer.0` is a live WaitableTimer handle and
+            // `due_time` points to a valid stack `i64` for the duration of the call.
+            if unsafe { SetWaitableTimer(self.timer.0, &due_time, 0, None, None, false) }.is_err() {
+                return WaitOutcome::Failed;
+            }
+
+            // Place `wake_event` at index 0: when both handles are signaled,
+            // `WaitForMultipleObjects` returns the lowest index.
+            let handles = [self.wake_event.0, self.timer.0];
+            // SAFETY: Both handles stay live for the full borrow of `&self`.
+            let res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+            if res == WAIT_OBJECT_0 {
+                // Cancel the still-armed timer so it does not fire needlessly
+                // after an early threshold/EOF wake.
+                // SAFETY: `self.timer.0` is a live WaitableTimer handle.
+                let _ = unsafe { CancelWaitableTimer(self.timer.0) };
+                WaitOutcome::Woken
+            } else if res.0 == WAIT_OBJECT_0.0 + 1 {
+                WaitOutcome::TimedOut
+            } else {
+                // SAFETY: `self.timer.0` is a live WaitableTimer handle.
+                let _ = unsafe { CancelWaitableTimer(self.timer.0) };
+                WaitOutcome::Failed
+            }
+        }
+    }
+}
+
 struct LocalPtyOutboxState {
     buf: Vec<u8>,
     finished: bool,
+    #[cfg(test)]
+    coalesce_wait_entries: usize,
 }
 
 /// Demand-driven coalescing outbox for a local PTY session. Parks the flusher
 /// thread on a condvar while idle (zero timer wakeups), coalesces bursts over
-/// `flush_ms`, flushes immediately once `flush_threshold` bytes accumulate, and
-/// applies bounded backpressure at `high_water` without dropping bytes.
+/// `flush_ms` (using a Windows high-resolution waitable timer + wake event on
+/// Windows and `Condvar::wait_until` on Unix), flushes immediately once
+/// `flush_threshold` bytes accumulate, and applies bounded backpressure at
+/// `high_water` without dropping bytes.
 struct LocalPtyOutbox {
     state: Mutex<LocalPtyOutboxState>,
     data_ready: parking_lot::Condvar,
     space_ready: parking_lot::Condvar,
+    #[cfg(test)]
+    coalesce_wait_entered: parking_lot::Condvar,
+    #[cfg(windows)]
+    coalesce_waiter: Option<win_coalesce::WinCoalesceWaiter>,
     flush_ms: u64,
     flush_threshold: usize,
     high_water: usize,
@@ -2233,12 +2386,30 @@ impl LocalPtyOutbox {
             state: Mutex::new(LocalPtyOutboxState {
                 buf: Vec::new(),
                 finished: false,
+                #[cfg(test)]
+                coalesce_wait_entries: 0,
             }),
             data_ready: parking_lot::Condvar::new(),
             space_ready: parking_lot::Condvar::new(),
+            #[cfg(test)]
+            coalesce_wait_entered: parking_lot::Condvar::new(),
+            #[cfg(windows)]
+            coalesce_waiter: if flush_ms > 0 {
+                win_coalesce::WinCoalesceWaiter::new()
+            } else {
+                None
+            },
             flush_ms,
             flush_threshold,
             high_water,
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_for_coalesce_entry(&self, expected: usize) {
+        let mut st = self.state.lock();
+        while st.coalesce_wait_entries < expected {
+            self.coalesce_wait_entered.wait(&mut st);
         }
     }
 
@@ -2254,9 +2425,17 @@ impl LocalPtyOutbox {
             return;
         }
         let was_empty = st.buf.is_empty();
+        let was_below_threshold = st.buf.len() < self.flush_threshold;
         st.buf.extend_from_slice(chunk);
-        if was_empty || st.buf.len() >= self.flush_threshold {
+        let reached_threshold = st.buf.len() >= self.flush_threshold;
+        if was_empty || (was_below_threshold && reached_threshold) {
             self.data_ready.notify_one();
+        }
+        #[cfg(windows)]
+        if was_below_threshold && reached_threshold {
+            if let Some(waiter) = &self.coalesce_waiter {
+                waiter.signal_wake();
+            }
         }
     }
 
@@ -2265,6 +2444,77 @@ impl LocalPtyOutbox {
         st.finished = true;
         self.data_ready.notify_one();
         self.space_ready.notify_all();
+        #[cfg(windows)]
+        if let Some(waiter) = &self.coalesce_waiter {
+            waiter.signal_wake();
+        }
+    }
+
+    #[cfg(windows)]
+    fn wait_coalesce_window(
+        &self,
+        st: &mut parking_lot::MutexGuard<'_, LocalPtyOutboxState>,
+        deadline: std::time::Instant,
+    ) {
+        if let Some(waiter) = &self.coalesce_waiter {
+            while !st.finished && st.buf.len() < self.flush_threshold {
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                if !waiter.reset_wake() {
+                    if self.data_ready.wait_until(st, deadline).timed_out() {
+                        break;
+                    }
+                    continue;
+                }
+                #[cfg(test)]
+                {
+                    st.coalesce_wait_entries += 1;
+                    self.coalesce_wait_entered.notify_all();
+                }
+                let outcome = parking_lot::MutexGuard::unlocked(st, || waiter.wait_for(remaining));
+                match outcome {
+                    win_coalesce::WaitOutcome::TimedOut => break,
+                    win_coalesce::WaitOutcome::Woken => {}
+                    win_coalesce::WaitOutcome::Failed => {
+                        if !st.finished
+                            && st.buf.len() < self.flush_threshold
+                            && self.data_ready.wait_until(st, deadline).timed_out()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        while !st.finished && st.buf.len() < self.flush_threshold {
+            if self.data_ready.wait_until(st, deadline).timed_out() {
+                break;
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn wait_coalesce_window(
+        &self,
+        st: &mut parking_lot::MutexGuard<'_, LocalPtyOutboxState>,
+        deadline: std::time::Instant,
+    ) {
+        while !st.finished && st.buf.len() < self.flush_threshold {
+            #[cfg(test)]
+            {
+                st.coalesce_wait_entries += 1;
+                self.coalesce_wait_entered.notify_all();
+            }
+            if self.data_ready.wait_until(st, deadline).timed_out() {
+                break;
+            }
+        }
     }
 
     fn next_batch(&self) -> Option<Vec<u8>> {
@@ -2278,11 +2528,7 @@ impl LocalPtyOutbox {
         if self.flush_ms > 0 && !st.finished && st.buf.len() < self.flush_threshold {
             let deadline =
                 std::time::Instant::now() + std::time::Duration::from_millis(self.flush_ms);
-            while !st.finished && st.buf.len() < self.flush_threshold {
-                if self.data_ready.wait_until(&mut st, deadline).timed_out() {
-                    break;
-                }
-            }
+            self.wait_coalesce_window(&mut st, deadline);
         }
         let taken = drain_pty_outbox(&mut st.buf);
         self.space_ready.notify_all();
@@ -19340,6 +19586,199 @@ mod tests {
         }));
         p2.join().unwrap();
         drop(plan);
+
+        // 3. Dropping PtySession directly (without close_plan_for_session) also
+        // finishes its outbox strictly BEFORE `master` drops via `impl Drop for PtySession`.
+        struct DropOrderMasterPty {
+            inner: Box<dyn portable_pty::MasterPty + Send>,
+            outbox: Arc<LocalPtyOutbox>,
+            observed_finished_before_master_drop: Arc<AtomicBool>,
+        }
+        impl portable_pty::MasterPty for DropOrderMasterPty {
+            fn resize(&self, size: portable_pty::PtySize) -> anyhow::Result<()> {
+                self.inner.resize(size)
+            }
+            fn get_size(&self) -> anyhow::Result<portable_pty::PtySize> {
+                self.inner.get_size()
+            }
+            fn try_clone_reader(&self) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
+                self.inner.try_clone_reader()
+            }
+            fn take_writer(&self) -> anyhow::Result<Box<dyn std::io::Write + Send>> {
+                self.inner.take_writer()
+            }
+            #[cfg(unix)]
+            fn process_group_leader(&self) -> Option<i32> {
+                self.inner.process_group_leader()
+            }
+            #[cfg(unix)]
+            fn as_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+                self.inner.as_raw_fd()
+            }
+        }
+        impl Drop for DropOrderMasterPty {
+            fn drop(&mut self) {
+                let finished = self.outbox.state.lock().finished;
+                self.observed_finished_before_master_drop
+                    .store(finished, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let pair_drop = pty_system
+            .openpty(portable_pty::PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let (writer_tx_drop, _writer_rx_drop) = mpsc::channel(1);
+        let drop_outbox = Arc::new(LocalPtyOutbox::new(500, 8, 16));
+        drop_outbox.push(&[5u8; 16]);
+        let (p3_tx, p3_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let p3_outbox = Arc::clone(&drop_outbox);
+        let p3 = std::thread::spawn(move || {
+            let _ = p3_tx.send(());
+            p3_outbox.push(&[6u8; 8]);
+        });
+        p3_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let observed_finished = Arc::new(AtomicBool::new(false));
+        let drop_start = std::time::Instant::now();
+        let direct_session = PtySession {
+            writer_tx: writer_tx_drop,
+            flush_ms: 0,
+            master: Arc::new(Mutex::new(Box::new(DropOrderMasterPty {
+                inner: pair_drop.master,
+                outbox: Arc::clone(&drop_outbox),
+                observed_finished_before_master_drop: Arc::clone(&observed_finished),
+            }))),
+            child: Box::new(MockChild),
+            outbox: drop_outbox,
+        };
+        drop(direct_session);
+        p3.join().unwrap();
+        assert!(
+            observed_finished.load(std::sync::atomic::Ordering::SeqCst),
+            "PtySession::drop must finish outbox before master drops"
+        );
+        assert!(
+            drop_start.elapsed() < std::time::Duration::from_millis(500),
+            "direct PtySession drop must unblock high-water producer promptly: {:?}",
+            drop_start.elapsed()
+        );
+    }
+
+    #[test]
+    fn duration_to_relative_due_time_100ns_handles_boundaries() {
+        assert_eq!(
+            duration_to_relative_due_time_100ns(std::time::Duration::ZERO),
+            -1
+        );
+        assert_eq!(
+            duration_to_relative_due_time_100ns(std::time::Duration::from_nanos(1)),
+            -1
+        );
+        assert_eq!(
+            duration_to_relative_due_time_100ns(std::time::Duration::from_nanos(100)),
+            -1
+        );
+        assert_eq!(
+            duration_to_relative_due_time_100ns(std::time::Duration::from_nanos(101)),
+            -2
+        );
+        assert_eq!(
+            duration_to_relative_due_time_100ns(std::time::Duration::from_millis(4)),
+            -40_000
+        );
+        assert_eq!(
+            duration_to_relative_due_time_100ns(std::time::Duration::MAX),
+            -i64::MAX
+        );
+    }
+
+    #[test]
+    fn local_pty_outbox_wakes_mid_coalesce_on_threshold_and_finish() {
+        // Deterministically synchronizes that the consumer has entered
+        // wait_coalesce_window (after reset_wake) before triggering each wake,
+        // so this test cannot pass vacuously by skipping wait_coalesce_window.
+        let outbox = Arc::new(LocalPtyOutbox::new(500, 16, 64));
+        let producer = Arc::clone(&outbox);
+        let (phase1_tx, phase1_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let handle = std::thread::spawn(move || {
+            // 1. Sub-threshold first chunk puts consumer into the 500ms wait.
+            producer.push(b"head");
+            producer.wait_for_coalesce_entry(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            // Crossing 16 bytes mid-wait must wake immediately.
+            producer.push(b"0123456789ab");
+            phase1_rx.recv().unwrap();
+
+            // 2. Sub-threshold tail chunk enters the 500ms wait; finish() wakes immediately.
+            producer.push(b"tail");
+            producer.wait_for_coalesce_entry(2);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            producer.finish();
+        });
+
+        let t1 = std::time::Instant::now();
+        let batch1 = outbox.next_batch().expect("mid-wait threshold batch");
+        let elapsed1 = t1.elapsed();
+        assert_eq!(batch1, b"head0123456789ab");
+        assert!(
+            elapsed1 < std::time::Duration::from_millis(200),
+            "threshold crossing mid-wait must not wait out 500ms window: {elapsed1:?}"
+        );
+        phase1_tx.send(()).unwrap();
+
+        let t2 = std::time::Instant::now();
+        let batch2 = outbox.next_batch().expect("mid-wait finish tail batch");
+        let elapsed2 = t2.elapsed();
+        assert_eq!(batch2, b"tail");
+        assert!(
+            elapsed2 < std::time::Duration::from_millis(200),
+            "finish() mid-wait must not wait out 500ms window: {elapsed2:?}"
+        );
+        assert!(outbox.next_batch().is_none(), "EOF returns None after tail");
+        assert_eq!(
+            outbox.state.lock().coalesce_wait_entries,
+            2,
+            "consumer must have entered wait_coalesce_window in both phases"
+        );
+        handle.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_pty_outbox_windows_coalesce_window_avoids_15ms_tick_quantization() {
+        let outbox = LocalPtyOutbox::new(4, 64 * 1024, 512 * 1024);
+        assert!(
+            outbox.coalesce_waiter.is_some(),
+            "Windows outbox with flush_ms > 0 must initialize WinCoalesceWaiter"
+        );
+        // Warm up one batch so first-touch thread/timer jitter is excluded.
+        outbox.push(b"w");
+        assert_eq!(outbox.next_batch().as_deref(), Some(b"w".as_slice()));
+
+        let mut samples_ms = Vec::with_capacity(20);
+        for _ in 0..20 {
+            outbox.push(b"x");
+            let t0 = std::time::Instant::now();
+            let batch = outbox.next_batch().expect("coalesced keystroke batch");
+            samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(batch, b"x");
+        }
+        samples_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p25_ms = samples_ms[samples_ms.len() / 4];
+        let median_ms = samples_ms[samples_ms.len() / 2];
+        assert!(
+            median_ms >= 2.5,
+            "4ms coalescing wait must not return instantaneously (got median={median_ms:.2}ms, samples={samples_ms:?})"
+        );
+        assert!(
+            p25_ms < 10.0 && median_ms < 12.0,
+            "4ms Windows coalescing must stay well below 15.6ms system tick (got p25={p25_ms:.2}ms, median={median_ms:.2}ms, samples={samples_ms:?})"
+        );
     }
 
     #[test]

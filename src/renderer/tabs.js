@@ -3234,6 +3234,10 @@ const TabManager = {
             // The active terminal changed (terminal search follows)
             if (typeof _refreshSearchAfterActiveChange === 'function') _refreshSearchAfterActiveChange();
         }
+        const maxSeq = (this._maximizeSeq || 0) + 1;
+        this._maximizeSeq = maxSeq;
+        const tabMaxSeq = (tab._maximizeSeq || 0) + 1;
+        tab._maximizeSeq = tabMaxSeq;
         this._maximizing = true;
         this._layoutSplit(tab);
         // Unmaximizing reveals sibling panes that were display:none; sync all
@@ -3245,8 +3249,9 @@ const TabManager = {
         if (pane && pane.term && pane.fitAddon) {
             const priorFocus = document.activeElement || null;
             setTimeout(() => {
-                this._maximizing = false;
-                if (this._closingTabs?.has(tab.id) || !pane.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(pane.term))) return;
+                if (this._maximizeSeq === maxSeq) this._maximizing = false;
+                if (tab._maximizeSeq !== tabMaxSeq) return;
+                if (this._closingTabs?.has(tab.id) || pane._retired || !pane.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(pane.term))) return;
                 const body = document.getElementById('pane-body_' + pane.id);
                 if (body) _fitWithScroll(pane.term, pane.fitAddon, body);
                 // onResize/applyFit are fully suppressed during _maximizing, so after fit the final size must be
@@ -3258,7 +3263,7 @@ const TabManager = {
                 // returned from display:none.
                 if (!tab._maximizedPaneId && tab.splitRoot) {
                     getAllPanes(tab).forEach(p => {
-                        if (p === pane || !p.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(p.term))) return;
+                        if (p === pane || p._retired || !p.term || (typeof _isTermDisposed === 'function' && _isTermDisposed(p.term))) return;
                         const sb = document.getElementById('pane-body_' + p.id);
                         if (sb && p.fitAddon) {
                             if (typeof _fitTermSync === 'function') _fitTermSync(p.term, p.fitAddon, sb);
@@ -3275,9 +3280,14 @@ const TabManager = {
             }, 220);
         } else {
             setTimeout(() => {
-                this._maximizing = false;
-                if (this.activeId === tab.id && tab.splitRoot && typeof _syncTerminalViewport === 'function') {
-                    getAllPanes(tab).forEach(p => { if (p.term) _syncTerminalViewport(p.term); });
+                if (this._maximizeSeq === maxSeq) this._maximizing = false;
+                if (tab._maximizeSeq !== tabMaxSeq) return;
+                if (!this._closingTabs?.has(tab.id) && this.activeId === tab.id && tab.splitRoot && typeof _syncTerminalViewport === 'function') {
+                    getAllPanes(tab).forEach(p => {
+                        if (p.term && !p._retired && !(typeof _isTermDisposed === 'function' && _isTermDisposed(p.term))) {
+                            _syncTerminalViewport(p.term);
+                        }
+                    });
                 }
             }, 220);
         }

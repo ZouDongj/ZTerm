@@ -444,3 +444,80 @@ test('M2 symmetry: wireTerminal disconnects old wrap observer, _syncFitAndReport
     assert.equal(staleWrap._resizeObserver.disconnected, true, 'dead-shell reset disconnects stale wrap ResizeObserver');
     assert.equal(deadTab._resizeSettleTimer, null, 'dead-shell reset clears pending resize settle timer');
 });
+
+test('_maximizePane 220ms timer skips retired panes and guards overlapping transitions with sequence tokens', () => {
+    const ctx = loadVm();
+
+    // Positive control: a live, non-retired pane emits pty-resize at +220ms and resets _maximizing.
+    const live = wiredSplitTab(ctx, 'tab_max_live', 'local_ml1', 'a\n', 'local_ml2', 'b\n');
+    ctx.__tq.advance(500);
+    const liveBefore = ctx.__sends.length;
+    ctx.TabManager._maximizePane(live.tab.id, live.p1.id);
+    assert.equal(ctx.TabManager._maximizing, true, '_maximizing set during transition');
+    ctx.__tq.advance(250);
+    assert.equal(ctx.TabManager._maximizing, false, '_maximizing clears once timer settles');
+    const liveResizes = ctx.__sends.slice(liveBefore).filter(s => s.cmd === 'pty-resize' && s.payload?.tabId === 'local_ml1');
+    assert.equal(liveResizes.length, 1, 'positive control: live pane emits pty-resize when _maximizePane timer fires');
+
+    // 1. Extract the maximized pane inside the 220ms window -> pane._retired suppresses stale pty-resize
+    //    while _maximizing still clears to false when no newer maximize superseded it.
+    // Relative to maximize (+0ms): extract runs at +50ms (its own 50ms fit runs at +100ms);
+    // snapshot at +150ms so only the retired _maximizePane timer (+220ms) fires inside [+150ms, +250ms].
+    const ext = wiredSplitTab(ctx, 'tab_max_ext', 'local_me1', 'a\n', 'local_me2', 'b\n');
+    ctx.__tq.advance(500);
+    ctx.TabManager._maximizePane(ext.tab.id, ext.p2.id);
+    ctx.__tq.advance(50);
+    ctx.TabManager._extractPaneToTab(ext.tab.id, ext.p2.id);
+    assert.equal(ext.p2._retired, true, 'extracted pane marked retired');
+    ctx.__tq.advance(100); // +150ms: extract's 50ms fit settled; _maximizePane timer pending at +220ms
+    const extBeforeMaxFire = ctx.__sends.length;
+    ctx.__tq.advance(100); // +250ms: crosses _maximizePane timer at +220ms
+    assert.equal(ctx.TabManager._maximizing, false, '_maximizing resets cleanly after retired-pane timer fires alone');
+    const staleExt = ctx.__sends.slice(extBeforeMaxFire).filter(s => s.cmd === 'pty-resize' && s.payload?.tabId === 'local_me2');
+    assert.equal(staleExt.length, 0, '_maximizePane timer emits no redundant pty-resize for retired extracted pane');
+
+    // 2. Collapse split via _exitSplit inside the 220ms window -> surviving pane shell is retired.
+    const col = wiredSplitTab(ctx, 'tab_max_col', 'local_mc1', 'a\n', 'local_mc2', 'b\n');
+    ctx.__tq.advance(500);
+    ctx.TabManager._maximizePane(col.tab.id, col.p1.id);
+    ctx.__tq.advance(50);
+    ctx.TabManager._exitSplit(col.tab);
+    assert.equal(col.p1._retired, true, 'collapsed pane shell marked retired');
+    ctx.__tq.advance(100); // +150ms: collapse's 50ms fit settled; _maximizePane timer pending at +220ms
+    const colBeforeMaxFire = ctx.__sends.length;
+    ctx.__tq.advance(100); // +250ms: crosses _maximizePane timer at +220ms
+    assert.equal(ctx.TabManager._maximizing, false, '_maximizing resets cleanly after collapsed-pane timer fires alone');
+    const staleCol = ctx.__sends.slice(colBeforeMaxFire).filter(s => s.cmd === 'pty-resize' && s.payload?.tabId === 'local_mc1');
+    assert.equal(staleCol.length, 0, '_maximizePane timer emits no redundant pty-resize for retired collapsed pane');
+
+    // 3. Rapid maximize(tabA) -> extract(tabA) -> maximize(tabB) must NOT let tabA's stale
+    //    Timer #1 clear global _maximizing early while tabB's Timer #2 is still in flight.
+    const tabA = wiredSplitTab(ctx, 'tab_max_seq_a', 'local_msa1', 'a\n', 'local_msa2', 'b\n');
+    const tabB = wiredSplitTab(ctx, 'tab_max_seq_b', 'local_msb1', 'c\n', 'local_msb2', 'd\n');
+    ctx.__tq.advance(500);
+    ctx.TabManager._maximizePane(tabA.tab.id, tabA.p1.id); // Timer #1 at +220ms
+    ctx.__tq.advance(50);
+    ctx.TabManager._extractPaneToTab(tabA.tab.id, tabA.p1.id);
+    ctx.__tq.advance(50); // +100ms
+    ctx.TabManager._maximizePane(tabB.tab.id, tabB.p1.id); // Timer #2 at +320ms
+    ctx.__tq.advance(150); // +250ms: Timer #1 (+220ms) has fired, Timer #2 (+320ms) is still active
+    assert.equal(ctx.TabManager._maximizing, true, 'stale Timer #1 must not clear _maximizing while Timer #2 is active');
+    ctx.__tq.advance(100); // +350ms: Timer #2 (+320ms) has now fired
+    assert.equal(ctx.TabManager._maximizing, false, '_maximizing clears once the latest Timer #2 completes');
+
+    // 4. Rapid maximize -> unmaximize on the same tab suppresses Timer #1's premature resize.
+    const rapid = wiredSplitTab(ctx, 'tab_max_rapid', 'local_mr1', 'a\n', 'local_mr2', 'b\n');
+    ctx.__tq.advance(500);
+    ctx.TabManager._maximizePane(rapid.tab.id, rapid.p1.id); // Timer #1 at +220ms
+    ctx.__tq.advance(100);
+    const rapidBeforeToggle = ctx.__sends.length;
+    ctx.TabManager._maximizePane(rapid.tab.id, rapid.p1.id); // unmaximize: Timer #2 at +320ms
+    ctx.__tq.advance(150); // +250ms: Timer #1 fired while unmaximize transition is still in flight
+    assert.equal(ctx.TabManager._maximizing, true, 'Timer #1 does not clear _maximizing during unmaximize transition');
+    const prematureResizes = ctx.__sends.slice(rapidBeforeToggle).filter(s => s.cmd === 'pty-resize' && s.payload?.tabId === 'local_mr1');
+    assert.equal(prematureResizes.length, 0, 'stale Timer #1 emits no premature pty-resize during rapid maximize->unmaximize');
+    ctx.__tq.advance(100); // +350ms: Timer #2 fires and emits final settled resize
+    assert.equal(ctx.TabManager._maximizing, false, '_maximizing clears after Timer #2 settles');
+    const settledResizes = ctx.__sends.slice(rapidBeforeToggle).filter(s => s.cmd === 'pty-resize' && s.payload?.tabId === 'local_mr1');
+    assert.equal(settledResizes.length, 1, 'final Timer #2 emits exactly one settled pty-resize');
+});
