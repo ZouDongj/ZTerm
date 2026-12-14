@@ -58,7 +58,87 @@
         return haystack.some(v => String(v || '').toLowerCase().indexOf(q) !== -1);
     }
 
-    const api = { effectivePort, formatEndpoint, sshDisplayModel, sshProfileMatches };
+    // Single-source-of-truth match counter reusing sshProfileMatches.
+    function countMatchingSshProfiles(profiles, query) {
+        if (!Array.isArray(profiles) || profiles.length === 0) return 0;
+        let count = 0;
+        for (let i = 0; i < profiles.length; i++) {
+            if (sshProfileMatches(profiles[i], query)) count++;
+        }
+        return count;
+    }
+
+    // Parse a decimal TCP port string in 1..=65535; returns canonical digits or ''.
+    function _parseValidPort(raw) {
+        if (!/^\d+$/.test(raw)) return '';
+        const num = Number(raw);
+        if (!Number.isInteger(num) || num < 1 || num > 65535) return '';
+        return String(num);
+    }
+
+    // Parse a non-matching SSH search query into prefill fields for quick-add:
+    // supports plain IPv4/hostname/IPv6, [user@]host[:port], and
+    // [user@][ipv6][:port]. Returns null when the input is empty or malformed
+    // (internal whitespace, dangling '@', or malformed bracketed host/port).
+    function parseSshSearchPrefill(rawQuery) {
+        const trimmed = String(rawQuery == null ? '' : rawQuery).trim();
+        if (!trimmed) return null;
+
+        let user = '';
+        let target = trimmed;
+        const atIdx = trimmed.lastIndexOf('@');
+        if (atIdx !== -1) {
+            const maybeUser = trimmed.slice(0, atIdx);
+            const maybeTarget = trimmed.slice(atIdx + 1).trim();
+            if (!maybeUser || /\s/.test(maybeUser) || !maybeTarget) return null;
+            user = maybeUser;
+            target = maybeTarget;
+        }
+
+        let host = target;
+        let port = '';
+
+        if (target.charAt(0) === '[') {
+            const closeIdx = target.indexOf(']');
+            if (closeIdx === -1) return null;
+            const inner = target.slice(1, closeIdx).trim();
+            if (!inner || /\s/.test(inner)) return null;
+            const rest = target.slice(closeIdx + 1);
+            if (rest === '') {
+                host = inner;
+            } else if (rest.charAt(0) === ':') {
+                const parsedPort = _parseValidPort(rest.slice(1));
+                if (!parsedPort) return null;
+                host = inner;
+                port = parsedPort;
+            } else {
+                return null;
+            }
+        } else {
+            const firstColon = target.indexOf(':');
+            if (firstColon > 0 && firstColon === target.lastIndexOf(':')) {
+                const maybeHost = target.slice(0, firstColon);
+                const parsedPort = _parseValidPort(target.slice(firstColon + 1));
+                if (maybeHost && !/\s/.test(maybeHost) && parsedPort) {
+                    host = maybeHost;
+                    port = parsedPort;
+                }
+            }
+        }
+
+        host = host.trim();
+        if (!host || /\s/.test(host)) return null;
+        return { host, user, port };
+    }
+
+    const api = {
+        effectivePort,
+        formatEndpoint,
+        sshDisplayModel,
+        sshProfileMatches,
+        countMatchingSshProfiles,
+        parseSshSearchPrefill,
+    };
     root.SshDisplay = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
 }(typeof globalThis !== 'undefined' ? globalThis : this));
