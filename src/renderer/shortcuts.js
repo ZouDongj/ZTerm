@@ -618,17 +618,20 @@ function persistShortcuts() {
 // ── Data directory (settings → About) ──
 async function loadDataDirInfo() {
     const el = document.getElementById('data-dir-path');
-    if (!el) return;
+    const resetBtn = document.getElementById('data-dir-reset');
     try {
         const info = await ipcRenderer.invoke('get-data-dir-info');
         if (!info) return;
-        el.textContent = info.current + (info.isCustom ? '（自定义）' : '（默认）');
-        document.getElementById('data-dir-reset').style.display = info.isCustom ? '' : 'none';
+        if (info.current && typeof path !== 'undefined' && typeof path.join === 'function') {
+            CONFIG_FILE = path.join(info.current, 'config.json');
+        }
+        if (el) el.textContent = info.current + (info.isCustom ? '（自定义）' : '（默认）');
+        if (resetBtn) resetBtn.style.display = info.isCustom ? '' : 'none';
     } catch (e) {
         // The main process refuses to resolve any path when no per-account
         // profile root exists; surface that loudly instead of guessing a path.
-        el.textContent = '数据目录不可用：' + (e && e.message ? e.message : e);
-        document.getElementById('data-dir-reset').style.display = 'none';
+        if (el) el.textContent = '数据目录不可用：' + (e && e.message ? e.message : e);
+        if (resetBtn) resetBtn.style.display = 'none';
     }
 }
 
@@ -969,7 +972,7 @@ async function _doApplyUpdate() {
     // Drain queued settings with a fresh snapshot before the final tab save.
     try {
         if (typeof persistSettings === 'function') await persistSettings();
-        if (typeof saveConfig === 'function') await saveConfig();
+        if (typeof saveConfig === 'function') await saveConfig({ force: true });
     } catch (e) {
         if (apply) { apply.disabled = false; apply.textContent = '重启并安装'; }
         const raw = e && e.message ? e.message : String(e);
@@ -998,19 +1001,29 @@ async function _doApplyUpdate() {
 // config.json (SSH profiles and stored passwords would be lost): confirm with
 // the user first, then retry with force. Any other error keeps the old dir.
 async function _applyDataDirChange(dir, okMsg, failMsg) {
+    const invalidateSaveCache = () => {
+        if (typeof resetSaveConfigCache === 'function') resetSaveConfigCache();
+        else if (typeof saveConfig === 'function') {
+            saveConfig._lastSavedJson = null;
+            saveConfig._inflightSig = null;
+            saveConfig._epoch = (saveConfig._epoch || 0) + 1;
+        }
+    };
     const r = await ipcRenderer.invoke('set-data-dir', { dir });
     if (r && r.code === 'target-config-exists') {
         showConfirm('目标目录已有配置文件，切换将覆盖其中现有的配置（含 SSH 配置与已存密码）。确定继续？', async () => {
             const retry = await ipcRenderer.invoke('set-data-dir', { dir, force: true });
             if (retry && retry.error) { showToast(failMsg + retry.error, true); return; }
+            invalidateSaveCache();
             showToast(okMsg);
-            loadDataDirInfo();
+            await loadDataDirInfo();
         }, '覆盖并切换');
         return;
     }
     if (r && r.error) { showToast(failMsg + r.error, true); return; }
+    invalidateSaveCache();
     showToast(okMsg);
-    loadDataDirInfo();
+    await loadDataDirInfo();
 }
 
 async function changeDataDir() {

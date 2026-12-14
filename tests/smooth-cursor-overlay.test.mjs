@@ -71,11 +71,11 @@ test('invalid coordinates are normalized safely', () => {
     assert.deepEqual(motion.tick(90), { x: 1, y: 2 });
 });
 
-test('canvas adapter contracts are represented by the renderer module', () => {
-    const source = require('node:fs').readFileSync(
-        new URL('../src/renderer/smooth-cursor-overlay.js', import.meta.url), 'utf8');
-    assert.match(source, /createElement\(['"]canvas['"]\)/);
-    assert.match(source, /devicePixelRatio/);
-    assert.match(source, /setTransform\(dpr/);
-    assert.match(source, /clearRect/);
+test('retired canvas SmoothCursorOverlay dead code is removed while SmoothCursorMotion stays exported', () => {
+    const mod = require('../src/renderer/smooth-cursor-overlay.js');
+    assert.equal(typeof mod.SmoothCursorMotion, 'function');
+    assert.equal('SmoothCursorOverlay' in mod, false, 'dead canvas overlay class must stay removed');
+    const html = require('node:fs').readFileSync(
+        new URL('../src/renderer.html', import.meta.url), 'utf8');
+    assert.equal(html.includes('smooth-cursor-overlay.css'), false, 'dead overlay stylesheet link removed');
 });

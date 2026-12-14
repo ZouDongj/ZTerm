@@ -66,12 +66,33 @@
   // OSC strings (hyperlinks) are legitimate, so this is a generous safety net.
   const MAX_PENDING_BYTES = 65536;
 
-  // Transport policy: the visibility repair addresses ConPTY mutations of
-  // the byte stream, which only exist on local PTY sessions.
-  // SSH streams reach xterm exactly as the application emitted them and must
-  // pass through raw. ownerType is the owning tab/pane type.
-  function caretRepairAllowed(ownerType) {
-    return ownerType !== 'ssh';
+  function isWindowsPlatform(platform) {
+    if (typeof platform === 'string' && platform) {
+      return /^win/i.test(platform);
+    }
+    if (typeof navigator !== 'undefined' && navigator) {
+      const navPlatform = (navigator.userAgentData && navigator.userAgentData.platform)
+        || navigator.platform
+        || '';
+      // Anchored `^win`: matches Win32/Win64/Windows without false-matching
+      // "Darwin" or "Cygwin".
+      if (navPlatform) return /^win/i.test(navPlatform);
+      const ua = navigator.userAgent || '';
+      if (ua && !/^Node\.js\b/i.test(ua)) return /\bwindows\b|\bwin32\b|\bwin64\b/i.test(ua);
+    }
+    if (typeof process !== 'undefined' && process && typeof process.platform === 'string') {
+      return process.platform === 'win32';
+    }
+    return true;
+  }
+
+  // Transport + platform policy: the visibility repair addresses Windows ConPTY
+  // mutations of the byte stream, which only exist on local PTY sessions on
+  // Windows. SSH streams and Unix PTYs (macOS / Linux) reach xterm exactly as
+  // the application emitted them and must pass through raw. ownerType is the
+  // owning tab/pane type.
+  function caretRepairAllowed(ownerType, platform) {
+    return ownerType !== 'ssh' && isWindowsPlatform(platform);
   }
 
   function createConPtyCaretFilter(options) {
@@ -348,7 +369,7 @@
     return { end: from + 2, kind: 'esc' };
   }
 
-  const api = { createConPtyCaretFilter, caretRepairAllowed, removePaintedCaret, readSequence, CONPTY_DA1_RESPONSE };
+  const api = { createConPtyCaretFilter, caretRepairAllowed, isWindowsPlatform, removePaintedCaret, readSequence, CONPTY_DA1_RESPONSE };
   root.createConPtyCaretFilter = createConPtyCaretFilter;
   root.__conPtyCaretInternals = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

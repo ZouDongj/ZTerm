@@ -20,7 +20,7 @@ function clearAlternateScreen(tabId) {
 function resetHighlightStateFromBuffer(data, tabId) {
     if (tabId == null) return;
     const stream = createHighlightStreamState();
-    if (typeof data === 'string' && data) scanHighlightLine(data, stream);
+    if (typeof data === 'string' && data) scanHighlightLine(data, stream, false, true);
     _hlStreams.set(tabId, stream);
 }
 
@@ -219,8 +219,9 @@ function applyHighlight(data, tabId) {
     const disableAlternate = _highlightSettings.highlightAlternateDisable;
     // Scanning continues when decoration is disabled: re-enabling must not
     // mistake a continued control payload for text or forget its rendition.
+    // trackOnly skips allocating ranges/changes arrays and SGR clones.
     if (rules.length === 0) {
-        scanHighlightLine(data, stream, disableAlternate);
+        scanHighlightLine(data, stream, disableAlternate, true);
         if (tabId != null) _hlStreams.set(tabId, stream);
         return data;
     }
@@ -229,10 +230,17 @@ function applyHighlight(data, tabId) {
         if (tabId != null) _hlStreams.set(tabId, stream);
         return single;
     }
-    const result = data.split('\n').map(line =>
-        applyHighlightToLine(line, rules, stream.sgr, stream, disableAlternate));
+    const lines = data.split('\n');
+    let changed = false;
+    for (let i = 0; i < lines.length; i++) {
+        const next = applyHighlightToLine(lines[i], rules, stream.sgr, stream, disableAlternate);
+        if (next !== lines[i]) {
+            lines[i] = next;
+            changed = true;
+        }
+    }
     if (tabId != null) _hlStreams.set(tabId, stream);
-    return result.join('\n');
+    return changed ? lines.join('\n') : data;
 }
 
 // ── Menu popup ──
