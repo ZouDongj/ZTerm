@@ -120,6 +120,7 @@
     const subscriptions = [];
     const instrumentation = {
       baseDrawPasses: 0,
+      cachedBaseDrawPasses: 0,
       cursorDrawPasses: 0,
       rectangleDrawPasses: 0,
       glyphDrawPasses: 0,
@@ -153,10 +154,58 @@
         if (disposed || value === cursorStyle) return;
         if (value !== 'bar' && value !== 'block' && value !== 'underline') return;
         cursorStyle = value;
+        invalidateCleanBase();
         scheduleContinuation();
       }));
     }
     let continuationQueued = false;
+    let pendingPureContinuation = false;
+    let cleanBaseReady = false;
+    let lastCleanBaseGlyph = null;
+    let lastCleanBaseRect = null;
+    let lastCleanBufferState = null;
+
+    function invalidateCleanBase() {
+      cleanBaseReady = false;
+      pendingPureContinuation = false;
+    }
+
+    function bufferGeometrySnapshot() {
+      const active = terminal.buffer?.active;
+      const viewportY = finite(active?.viewportY, terminal._core?.buffer?.ydisp);
+      const baseY = finite(active?.baseY, terminal._core?.buffer?.ybase);
+      return {
+        type: active?.type || 'normal',
+        viewportY,
+        baseY,
+        cols: finite(terminal.cols, 0),
+        rows: finite(terminal.rows, 0),
+      };
+    }
+
+    function canUseRenderDebouncer() {
+      return typeof renderService?.refreshRows === 'function'
+        && Boolean(renderService._renderDebouncer)
+        && typeof renderService._renderDebouncer.refresh === 'function';
+    }
+
+    function continuationRowRange() {
+      const maxRow = Math.max(0, finite(terminal.rows, 1) - 1);
+      if (renderScope === 'cursor') {
+        // The painted caret spans floor(y)..floor(y)+1 (the rectangle
+        // crosses into the next row mid vertical slide); re-render the
+        // union of the previous and current spans.
+        const posY = finite(motion.position?.y, 0);
+        const currentFrom = Math.floor(posY);
+        const currentTo = Math.min(maxRow, Math.ceil(posY + 1) - 1);
+        const previousFrom = lastDrawnRow === null ? currentFrom : Math.floor(lastDrawnRow);
+        const previousTo = lastDrawnRow === null ? currentTo : Math.min(maxRow, previousFrom + 1);
+        const from = Math.max(0, Math.min(previousFrom, currentFrom));
+        const to = Math.min(maxRow, Math.max(previousTo, currentTo));
+        return [from, to];
+      }
+      return [0, maxRow];
+    }
     // Continuation render scope. 'full' re-renders the whole viewport on
     // every animation frame; 'cursor' re-renders only the rows the caret
     // spans, which is 1-2 rows instead of ~30.
@@ -686,6 +735,7 @@
 
     function clearSoftwareVisual() {
       if (sw.lastRestoreRow === null) return;
+      invalidateCleanBase();
       const staleRows = new Set([sw.lastRestoreRow, lastDrawnRow]);
       sw.lastRestoreRow = null;
       lastDrawnRow = null;
@@ -862,6 +912,7 @@
       // grammar matched (ADR-0007).
       parsed(seq) {
         if (disposed) return;
+        invalidateCleanBase();
         // Advance only through a chunk the live observer actually enqueued:
         // _inkFeed always enqueues a chunk before writing it, so a seq above
         // enqueued can only be a stale write callback from a previous
@@ -985,6 +1036,7 @@
       },
       invalidate(reason) {
         if (disposed) return;
+        invalidateCleanBase();
         sw.generation += 1;
         // Coordinate space changed: write evidence from before the boundary
         // would classify against cells that no longer mean the same thing.
@@ -1048,6 +1100,12 @@
 
     renderer.renderRows = function smoothCursorRenderRows(start, end) {
       if (disposed) return originalRenderRows.call(renderer, start, end);
+      const isPureContinuation = pendingPureContinuation;
+      pendingPureContinuation = false;
+      if (continuationKind === 'debouncer') {
+        continuationQueued = false;
+        continuationKind = null;
+      }
       instrumentation.frameId += 1;
       instrumentation.drawTimestamps.push(clock());
       trim(instrumentation.drawTimestamps, MAX_TIMESTAMPS);
@@ -1072,10 +1130,43 @@
           if (ownsCursor) coreService.isCursorHidden = hiddenBefore;
         }
       };
+      const targetSame = lastTarget !== null
+        && cursorBeforeBase.x === lastTarget.x
+        && cursorBeforeBase.y === lastTarget.y;
+      const currentBuf = bufferGeometrySnapshot();
+      const bufferSame = lastCleanBufferState !== null
+        && currentBuf.type === lastCleanBufferState.type
+        && currentBuf.viewportY === lastCleanBufferState.viewportY
+        && currentBuf.baseY === lastCleanBufferState.baseY
+        && currentBuf.cols === lastCleanBufferState.cols
+        && currentBuf.rows === lastCleanBufferState.rows;
+      const debouncerRedrawOnly = !canUseRenderDebouncer()
+        || renderService._isNextRenderRedrawOnly === true;
+      const canTryCachedBase = isPureContinuation
+        && cleanBaseReady
+        && ownsCursor
+        && !snapBeforeNextDraw
+        && frozenElapsedMs === null
+        && targetSame
+        && bufferSame
+        && debouncerRedrawOnly
+        && cursorBeforeBase.software !== true
+        && sw.active !== true
+        && sw.lastRestoreRow === null
+        && typeof renderer.renderCachedFrame === 'function'
+        && renderer._gl?.isContextLost?.() !== true
+        && renderer._glyphRenderer.value === lastCleanBaseGlyph
+        && renderer._rectangleRenderer.value === lastCleanBaseRect;
       instrumentation.drawPassStatus = 'base';
       instrumentation.customDrawSource = 'none';
+      let usedCachedBase = false;
       try {
-        originalRenderRows.call(renderer, start, end);
+        if (canTryCachedBase && renderer.renderCachedFrame()) {
+          usedCachedBase = true;
+          instrumentation.cachedBaseDrawPasses += 1;
+        } else {
+          originalRenderRows.call(renderer, start, end);
+        }
         instrumentation.baseDrawPasses += 1;
         if (ownsCursor) instrumentation.stockSuppressedPasses += 1;
       } finally {
@@ -1088,6 +1179,7 @@
         // Neither the motion state nor the tracked target moves, so a later
         // re-show slides from the frozen position toward the new cursor cell
         // instead of landing there.
+        cleanBaseReady = false;
         if (frozenElapsedMs === null) frozenElapsedMs = lastDrawElapsedMs;
         instrumentation.drawPassStatus = 'base-only';
         return;
@@ -1156,7 +1248,7 @@
       // is floor(y)..floor(y)+1 because the caret rectangle crosses into the
       // next row mid-slide. The software-caret restore overlay needs the same
       // treatment for its previous row.
-      if (renderScope === 'cursor' && lastDrawnRow !== null) {
+      if (!usedCachedBase && renderScope === 'cursor' && lastDrawnRow !== null) {
         const currentRow = Math.floor(finite(visual?.y, lastDrawnRow));
         for (const stale of [Math.floor(lastDrawnRow), Math.floor(lastDrawnRow) + 1]) {
           if (stale !== currentRow && stale !== currentRow + 1) {
@@ -1171,10 +1263,19 @@
         }
         drawRestoreCell(cursorBeforeBase);
         sw.lastRestoreRow = restoreRow;
+        cleanBaseReady = false;
       } else if (sw.lastRestoreRow !== null) {
         const stale = Math.floor(sw.lastRestoreRow);
         sw.lastRestoreRow = null;
         renderStaleRow(stale);
+        cleanBaseReady = false;
+      } else if (renderer._gl?.isContextLost?.() !== true) {
+        cleanBaseReady = true;
+        lastCleanBaseGlyph = renderer._glyphRenderer.value;
+        lastCleanBaseRect = renderer._rectangleRenderer.value;
+        lastCleanBufferState = currentBuf;
+      } else {
+        cleanBaseReady = false;
       }
       drawCursor(cursorBeforeBase, visual);
       lastDrawnRow = Math.floor(finite(visual?.y, 0));
@@ -1197,7 +1298,11 @@
           canvasHeight: renderer._canvas.height,
         });
       }
-      if (motion.animating && !diagnostic.held) scheduleContinuation();
+      if (motion.animating && !diagnostic.held) {
+        scheduleContinuation({
+          pure: cleanBaseReady && cursorBeforeBase.software !== true && sw.lastRestoreRow === null,
+        });
+      }
     };
 
     addSubscription(terminal.onScroll?.(function () { softwareCaretPort.invalidate('scroll'); requestSnap(); }));
@@ -1224,6 +1329,7 @@
 
     function requestSnap() {
       if (disposed) return;
+      invalidateCleanBase();
       snapBeforeNextDraw = true;
       diagnostic.held = false;
       motion.animating = false;
@@ -1234,12 +1340,16 @@
     let continuationKind = null;
 
     function cancelContinuation() {
-      if (continuationHandle === null) return;
+      continuationQueued = false;
+      pendingPureContinuation = false;
+      if (continuationHandle === null) {
+        continuationKind = null;
+        return;
+      }
       const handle = continuationHandle;
       const kind = continuationKind;
       continuationHandle = null;
       continuationKind = null;
-      continuationQueued = false;
       if (kind === 'raf' && typeof root.cancelAnimationFrame === 'function') {
         try { root.cancelAnimationFrame(handle); } catch (e) {}
       } else if (kind === 'timeout' && typeof root.clearTimeout === 'function') {
@@ -1247,47 +1357,59 @@
       }
     }
 
-    function scheduleContinuation() {
-      if (disposed || continuationQueued || diagnostic.held) return;
+    function scheduleContinuation(opts) {
+      if (disposed || diagnostic.held) return;
+      const pureRequest = opts?.pure === true;
+      if (canUseRenderDebouncer()) {
+        if (!pureRequest) pendingPureContinuation = false;
+        const debouncer = renderService._renderDebouncer;
+        if (continuationQueued && Boolean(debouncer._animationFrame)) return;
+        const [from, to] = continuationRowRange();
+        const wasScheduled = Boolean(debouncer._animationFrame);
+        // Unify cursor continuations onto xterm's RenderDebouncer (single rAF
+        // per vsync): mid-frame term.write refreshes coalesce into the same
+        // animation frame with zero double-draws, and occlusion (_isPaused) is
+        // respected automatically.
+        pendingPureContinuation = pureRequest && !wasScheduled;
+        continuationKind = 'debouncer';
+        continuationHandle = null;
+        instrumentation.continuationRequests += 1;
+        renderService.refreshRows(from, to, true);
+        continuationQueued = Boolean(debouncer._animationFrame);
+        return;
+      }
+      if (continuationQueued) {
+        if (!pureRequest) pendingPureContinuation = false;
+        return;
+      }
       continuationQueued = true;
-      // Drive animation frames directly — one rAF, one synchronous
-      // renderRows. The alternative (rAF → _requestRedrawViewport → the
-      // render debouncer's own rAF) lands a draw only every other display
-      // frame (~7 draws per 90ms slide at 144Hz); a direct per-vsync render
-      // restores the full ~13, one draw per vsync. Fallbacks keep
-      // non-browser (test) environments on a microtask path, where synthetic
-      // clocks cannot pump real timers.
+      pendingPureContinuation = pureRequest;
+      // Fallback for headless test harnesses lacking RenderService._renderDebouncer:
+      // drive animation frames on requestAnimationFrame, or microtask/timeout
+      // when rAF is unavailable.
       let fired = false;
       const run = function () {
         fired = true;
         continuationQueued = false;
         continuationHandle = null;
         continuationKind = null;
-        if (disposed || diagnostic.held) return;
+        if (disposed || diagnostic.held) {
+          pendingPureContinuation = false;
+          return;
+        }
         instrumentation.continuationRequests += 1;
         if (typeof root.requestAnimationFrame === 'function') {
           try {
-            if (renderScope === 'cursor') {
-              // The painted caret spans floor(y)..floor(y)+1 (the rectangle
-              // crosses into the next row mid vertical slide); re-render the
-              // union of the previous and current spans.
-              const posY = finite(motion.position?.y, 0);
-              const currentFrom = Math.floor(posY);
-              const currentTo = Math.min(terminal.rows - 1, Math.ceil(posY + 1) - 1);
-              const previousFrom = lastDrawnRow === null ? currentFrom : Math.floor(lastDrawnRow);
-              const previousTo = lastDrawnRow === null ? currentTo : Math.min(terminal.rows - 1, previousFrom + 1);
-              const from = Math.max(0, Math.min(previousFrom, currentFrom));
-              const to = Math.min(terminal.rows - 1, Math.max(previousTo, currentTo));
-              renderer.renderRows(from, to);
-            } else {
-              renderer.renderRows(0, terminal.rows - 1);
-            }
+            const [from, to] = continuationRowRange();
+            renderer.renderRows(from, to);
             return;
           } catch (error) {
+            pendingPureContinuation = false;
             // Fall through to the redraw request if the direct render path
             // throws (e.g. mid-dispose).
           }
         }
+        pendingPureContinuation = false;
         renderer._requestRedrawViewport();
       };
       if (typeof root.requestAnimationFrame === 'function') {
@@ -1767,17 +1889,20 @@
       },
       setEnabled(value) {
         enabled = value !== false;
+        invalidateCleanBase();
         snapBeforeNextDraw = true;
         diagnostic.held = false;
         scheduleContinuation();
       },
       setRenderScope(value) {
         renderScope = value === 'cursor' ? 'cursor' : 'full';
+        invalidateCleanBase();
         snapBeforeNextDraw = true;
         scheduleContinuation();
       },
       setSmooth(value) {
         smoothEnabled = value !== false;
+        invalidateCleanBase();
         if (!smoothEnabled) snapBeforeNextDraw = true;
         scheduleContinuation();
       },
@@ -1787,6 +1912,7 @@
         }
         cursorStyle = value;
         terminal.options.cursorStyle = value;
+        invalidateCleanBase();
         snapBeforeNextDraw = true;
         scheduleContinuation();
       },
@@ -1869,6 +1995,7 @@
           })(),
           counters: {
             baseDrawPasses: instrumentation.baseDrawPasses,
+            cachedBaseDrawPasses: instrumentation.cachedBaseDrawPasses,
             cursorDrawPasses: instrumentation.cursorDrawPasses,
             rectangleDrawPasses: instrumentation.rectangleDrawPasses,
             glyphDrawPasses: instrumentation.glyphDrawPasses,

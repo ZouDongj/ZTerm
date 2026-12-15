@@ -21,11 +21,12 @@
           u = 0;
         class g extends n.Disposable {
           constructor(e, t, i) {
-            super(), this._terminal = e, this._gl = t, this._dimensions = i, this._activeBuffer = 0, this._lastAtlasLayoutVersion = -1, this._vertices = {
+            super(), this._terminal = e, this._gl = t, this._dimensions = i, this._activeBuffer = 0, this._lastAtlasLayoutVersion = -1, this._vboDirty = !0, this._uploadedInstanceCount = 0, this._uploadedModel = null, this._uploadedLineLengthsCount = 0, this._vertices = {
               count: 0,
               attributes: new Float32Array(0),
               attributesBuffers: [new Float32Array(0), new Float32Array(0)]
             };
+            this._baseVertices = this._vertices;
             const o = this._gl;
             void 0 === r.TextureAtlas.maxAtlasPages && (r.TextureAtlas.maxAtlasPages = Math.min(32, (0, s.throwIfFalsy)(o.getParameter(o.MAX_TEXTURE_IMAGE_UNITS))), r.TextureAtlas.maxTextureSize = (0, s.throwIfFalsy)(o.getParameter(o.MAX_TEXTURE_SIZE))), this._program = (0, s.throwIfFalsy)((0, a.createProgram)(o, "#version 300 es\nlayout (location = 0) in vec2 a_unitquad;\nlayout (location = 1) in vec2 a_cellpos;\nlayout (location = 2) in vec2 a_offset;\nlayout (location = 3) in vec2 a_size;\nlayout (location = 4) in float a_texpage;\nlayout (location = 5) in vec2 a_texcoord;\nlayout (location = 6) in vec2 a_texsize;\n\nuniform mat4 u_projection;\nuniform vec2 u_resolution;\n\nout vec2 v_texcoord;\nflat out int v_texpage;\n\nvoid main() {\n  vec2 zeroToOne = (a_offset / u_resolution) + a_cellpos + (a_unitquad * a_size);\n  gl_Position = u_projection * vec4(zeroToOne, 0.0, 1.0);\n  v_texpage = int(a_texpage);\n  v_texcoord = a_texcoord + a_unitquad * a_texsize;\n}", function (e) {
               let t = "";
@@ -37,7 +38,22 @@
             this.register((0, n.toDisposable)(() => o.deleteBuffer(c))), o.bindBuffer(o.ARRAY_BUFFER, c), o.bufferData(o.ARRAY_BUFFER, h, o.STATIC_DRAW), o.enableVertexAttribArray(0), o.vertexAttribPointer(0, 2, this._gl.FLOAT, !1, 0, 0);
             const d = new Uint8Array([0, 1, 2, 3]),
               _ = o.createBuffer();
-            this.register((0, n.toDisposable)(() => o.deleteBuffer(_))), o.bindBuffer(o.ELEMENT_ARRAY_BUFFER, _), o.bufferData(o.ELEMENT_ARRAY_BUFFER, d, o.STATIC_DRAW), this._attributesBuffer = (0, s.throwIfFalsy)(o.createBuffer()), this.register((0, n.toDisposable)(() => o.deleteBuffer(this._attributesBuffer))), o.bindBuffer(o.ARRAY_BUFFER, this._attributesBuffer), o.enableVertexAttribArray(2), o.vertexAttribPointer(2, 2, o.FLOAT, !1, l, 0), o.vertexAttribDivisor(2, 1), o.enableVertexAttribArray(3), o.vertexAttribPointer(3, 2, o.FLOAT, !1, l, 2 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(3, 1), o.enableVertexAttribArray(4), o.vertexAttribPointer(4, 1, o.FLOAT, !1, l, 4 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(4, 1), o.enableVertexAttribArray(5), o.vertexAttribPointer(5, 2, o.FLOAT, !1, l, 5 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(5, 1), o.enableVertexAttribArray(6), o.vertexAttribPointer(6, 2, o.FLOAT, !1, l, 7 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(6, 1), o.enableVertexAttribArray(1), o.vertexAttribPointer(1, 2, o.FLOAT, !1, l, 9 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(1, 1), o.useProgram(this._program);
+            this.register((0, n.toDisposable)(() => o.deleteBuffer(_))), o.bindBuffer(o.ELEMENT_ARRAY_BUFFER, _), o.bufferData(o.ELEMENT_ARRAY_BUFFER, d, o.STATIC_DRAW), this._attributesBuffer = (0, s.throwIfFalsy)(o.createBuffer()), this.register((0, n.toDisposable)(() => o.deleteBuffer(this._attributesBuffer))), o.bindBuffer(o.ARRAY_BUFFER, this._attributesBuffer), o.enableVertexAttribArray(2), o.vertexAttribPointer(2, 2, o.FLOAT, !1, l, 0), o.vertexAttribDivisor(2, 1), o.enableVertexAttribArray(3), o.vertexAttribPointer(3, 2, o.FLOAT, !1, l, 2 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(3, 1), o.enableVertexAttribArray(4), o.vertexAttribPointer(4, 1, o.FLOAT, !1, l, 4 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(4, 1), o.enableVertexAttribArray(5), o.vertexAttribPointer(5, 2, o.FLOAT, !1, l, 5 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(5, 1), o.enableVertexAttribArray(6), o.vertexAttribPointer(6, 2, o.FLOAT, !1, l, 7 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(6, 1), o.enableVertexAttribArray(1), o.vertexAttribPointer(1, 2, o.FLOAT, !1, l, 9 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(1, 1);
+            // Dedicated VAO/VBO for out-of-band adapter glyph draws (block
+            // cursor inversion / software-caret restore) so they never clobber
+            // the cached full-viewport instance VBO.
+            this._transientVao = o.createVertexArray();
+            o.bindVertexArray(this._transientVao);
+            o.bindBuffer(o.ARRAY_BUFFER, c), o.enableVertexAttribArray(0), o.vertexAttribPointer(0, 2, this._gl.FLOAT, !1, 0, 0);
+            o.bindBuffer(o.ELEMENT_ARRAY_BUFFER, _);
+            this._transientAttributesBuffer = (0, s.throwIfFalsy)(o.createBuffer());
+            this.register((0, n.toDisposable)(() => {
+              o.deleteBuffer(this._transientAttributesBuffer);
+              o.deleteVertexArray?.(this._transientVao);
+              o.deleteVertexArray?.(this._vertexArrayObject);
+            }));
+            o.bindBuffer(o.ARRAY_BUFFER, this._transientAttributesBuffer), o.enableVertexAttribArray(2), o.vertexAttribPointer(2, 2, o.FLOAT, !1, l, 0), o.vertexAttribDivisor(2, 1), o.enableVertexAttribArray(3), o.vertexAttribPointer(3, 2, o.FLOAT, !1, l, 2 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(3, 1), o.enableVertexAttribArray(4), o.vertexAttribPointer(4, 1, o.FLOAT, !1, l, 4 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(4, 1), o.enableVertexAttribArray(5), o.vertexAttribPointer(5, 2, o.FLOAT, !1, l, 5 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(5, 1), o.enableVertexAttribArray(6), o.vertexAttribPointer(6, 2, o.FLOAT, !1, l, 7 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(6, 1), o.enableVertexAttribArray(1), o.vertexAttribPointer(1, 2, o.FLOAT, !1, l, 9 * Float32Array.BYTES_PER_ELEMENT), o.vertexAttribDivisor(1, 1);
+            o.bindVertexArray(this._vertexArrayObject), o.useProgram(this._program);
             const u = new Int32Array(r.TextureAtlas.maxAtlasPages);
             for (let e = 0; e < r.TextureAtlas.maxAtlasPages; e++) u[e] = e;
             o.uniform1iv(this._textureLocation, u), o.uniformMatrix4fv(this._projectionLocation, !1, a.PROJECTION_MATRIX), this._atlasTextures = [];
@@ -60,13 +76,19 @@
           atlasLayoutVersionDelta() {
             return this._atlas ? this._atlas.pageLayoutVersion - this._lastAtlasLayoutVersion : 0;
           }
+          invalidateVbo() {
+            this._vboDirty = !0;
+          }
           updateCell(e, t, i, s, r, o, n, a) {
+            this._vboDirty = !0;
             this._updateCell(this._vertices.attributes, e, t, i, s, r, o, n, a);
           }
           _updateCell(e, t, i, s, r, n, a, l, g) {
+            this._baseVertices && e === this._baseVertices.attributes && (this._vboDirty = !0);
             d = (i * this._terminal.cols + t) * h, s !== o.NULL_CELL_CODE && void 0 !== s ? this._atlas && (c = l && l.length > 1 ? this._atlas.getRasterizedGlyphCombinedChar(l, r, n, a, !1) : this._atlas.getRasterizedGlyph(s, r, n, a, !1), _ = Math.floor((this._dimensions.device.cell.width - this._dimensions.device.char.width) / 2), r !== g && c.offset.x > _ ? (u = c.offset.x - _, e[d] = -(c.offset.x - u) + this._dimensions.device.char.left, e[d + 1] = -c.offset.y + this._dimensions.device.char.top, e[d + 2] = (c.size.x - u) / this._dimensions.device.canvas.width, e[d + 3] = c.size.y / this._dimensions.device.canvas.height, e[d + 4] = c.texturePage, e[d + 5] = c.texturePositionClipSpace.x + u / this._atlas.pages[c.texturePage].canvas.width, e[d + 6] = c.texturePositionClipSpace.y, e[d + 7] = c.sizeClipSpace.x - u / this._atlas.pages[c.texturePage].canvas.width, e[d + 8] = c.sizeClipSpace.y) : (e[d] = -c.offset.x + this._dimensions.device.char.left, e[d + 1] = -c.offset.y + this._dimensions.device.char.top, e[d + 2] = c.size.x / this._dimensions.device.canvas.width, e[d + 3] = c.size.y / this._dimensions.device.canvas.height, e[d + 4] = c.texturePage, e[d + 5] = c.texturePositionClipSpace.x, e[d + 6] = c.texturePositionClipSpace.y, e[d + 7] = c.sizeClipSpace.x, e[d + 8] = c.sizeClipSpace.y)) : e.fill(0, d, d + h - 1 - 2);
           }
           clear() {
+            this._vboDirty = !0, this._uploadedInstanceCount = 0;
             const e = this._terminal,
               t = e.cols * e.rows * h;
             this._vertices.count !== t ? this._vertices.attributes = new Float32Array(t) : this._vertices.attributes.fill(0);
@@ -85,23 +107,58 @@
             // Direct adapter draws can restructure the atlas after the base
             // pass. Rebind stale textures without consuming the layout version
             // that the next full model rebuild still needs to observe.
-            this.atlasLayoutVersionDelta() > 0 && this.invalidateAtlasTextures();
-            t.useProgram(this._program), t.bindVertexArray(this._vertexArrayObject), this._activeBuffer = (this._activeBuffer + 1) % 2;
-            const i = this._vertices.attributesBuffers[this._activeBuffer];
-            let s = 0;
-            for (let t = 0; t < e.lineLengths.length; t++) {
-              const r = t * this._terminal.cols * h,
-                o = this._vertices.attributes.subarray(r, r + e.lineLengths[t] * h);
-              i.set(o, s), s += o.length;
+            const layoutChanged = this.atlasLayoutVersionDelta() > 0;
+            layoutChanged && this.invalidateAtlasTextures();
+            t.useProgram(this._program);
+            const isBaseVertices = Boolean(this._baseVertices) && this._vertices === this._baseVertices;
+            let instanceCount = 0;
+            if (isBaseVertices) {
+              t.bindVertexArray(this._vertexArrayObject);
+              const canReuseVbo = this._vboDirty === !1
+                && !layoutChanged
+                && this._uploadedModel === e
+                && this._uploadedLineLengthsCount === e.lineLengths.length;
+              if (canReuseVbo) {
+                instanceCount = this._uploadedInstanceCount;
+              } else {
+                this._activeBuffer = (this._activeBuffer + 1) % 2;
+                const i = this._vertices.attributesBuffers[this._activeBuffer];
+                let s = 0;
+                for (let r = 0; r < e.lineLengths.length; r++) {
+                  const o = r * this._terminal.cols * h,
+                    a = this._vertices.attributes.subarray(o, o + e.lineLengths[r] * h);
+                  i.set(a, s), s += a.length;
+                }
+                t.bindBuffer(t.ARRAY_BUFFER, this._attributesBuffer), t.bufferData(t.ARRAY_BUFFER, i.subarray(0, s), t.STREAM_DRAW);
+                instanceCount = s / h;
+                this._uploadedInstanceCount = instanceCount;
+                this._uploadedModel = e;
+                this._uploadedLineLengthsCount = e.lineLengths.length;
+                this._vboDirty = !1;
+              }
+            } else {
+              const useTransient = Boolean(this._transientVao && this._transientAttributesBuffer);
+              t.bindVertexArray(useTransient ? this._transientVao : this._vertexArrayObject);
+              this._activeBuffer = (this._activeBuffer + 1) % 2;
+              const i = this._vertices.attributesBuffers[this._activeBuffer];
+              let s = 0;
+              for (let r = 0; r < e.lineLengths.length; r++) {
+                const o = r * this._terminal.cols * h,
+                  a = this._vertices.attributes.subarray(o, o + e.lineLengths[r] * h);
+                i.set(a, s), s += a.length;
+              }
+              const buf = useTransient ? this._transientAttributesBuffer : this._attributesBuffer;
+              t.bindBuffer(t.ARRAY_BUFFER, buf), t.bufferData(t.ARRAY_BUFFER, i.subarray(0, s), t.STREAM_DRAW);
+              instanceCount = s / h;
+              useTransient || (this._vboDirty = !0);
             }
-            t.bindBuffer(t.ARRAY_BUFFER, this._attributesBuffer), t.bufferData(t.ARRAY_BUFFER, i.subarray(0, s), t.STREAM_DRAW);
-            for (let e = 0; e < this._atlas.pages.length; e++) this._atlas.pages[e].version !== this._atlasTextures[e].version && this._bindAtlasPageTexture(t, this._atlas, e);
-            t.drawElementsInstanced(t.TRIANGLE_STRIP, 4, t.UNSIGNED_BYTE, 0, s / h);
+            for (let r = 0; r < this._atlas.pages.length; r++) this._atlas.pages[r].version !== this._atlasTextures[r].version && this._bindAtlasPageTexture(t, this._atlas, r);
+            t.drawElementsInstanced(t.TRIANGLE_STRIP, 4, t.UNSIGNED_BYTE, 0, instanceCount);
           }
           setAtlas(e) {
             // A new atlas instance invalidates the observed layout version so
             // the next beginFrame forces a full-viewport rebuild.
-            this._atlas = e, this._lastAtlasLayoutVersion = -1;
+            this._atlas = e, this._lastAtlasLayoutVersion = -1, this._vboDirty = !0, this._uploadedInstanceCount = 0;
             this.invalidateAtlasTextures();
           }
           // Merges and atlas clears replace page objects wholesale, and a
@@ -145,7 +202,7 @@
           v = 0;
         class f extends r.Disposable {
           constructor(e, t, i, o) {
-            super(), this._terminal = e, this._gl = t, this._dimensions = i, this._themeService = o, this._vertices = new h(), this._verticesCursor = new h();
+            super(), this._terminal = e, this._gl = t, this._dimensions = i, this._themeService = o, this._vertices = new h(), this._verticesCursor = new h(), this._bgVboDirty = !0;
             const l = this._gl;
             this._program = (0, s.throwIfFalsy)((0, n.createProgram)(l, "#version 300 es\nlayout (location = 0) in vec2 a_position;\nlayout (location = 1) in vec2 a_size;\nlayout (location = 2) in vec4 a_color;\nlayout (location = 3) in vec2 a_unitquad;\n\nuniform mat4 u_projection;\n\nout vec4 v_color;\n\nvoid main() {\n  vec2 zeroToOne = a_position + (a_unitquad * a_size);\n  gl_Position = u_projection * vec4(zeroToOne, 0.0, 1.0);\n  v_color = a_color;\n}", "#version 300 es\nprecision lowp float;\n\nin vec4 v_color;\n\nout vec4 outColor;\n\nvoid main() {\n  outColor = v_color;\n}")), this.register((0, r.toDisposable)(() => l.deleteProgram(this._program))), this._projectionLocation = (0, s.throwIfFalsy)(l.getUniformLocation(this._program, "u_projection")), this._vertexArrayObject = l.createVertexArray(), l.bindVertexArray(this._vertexArrayObject);
             const c = new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]),
@@ -153,19 +210,48 @@
             this.register((0, r.toDisposable)(() => l.deleteBuffer(d))), l.bindBuffer(l.ARRAY_BUFFER, d), l.bufferData(l.ARRAY_BUFFER, c, l.STATIC_DRAW), l.enableVertexAttribArray(3), l.vertexAttribPointer(3, 2, this._gl.FLOAT, !1, 0, 0);
             const _ = new Uint8Array([0, 1, 2, 3]),
               u = l.createBuffer();
-            this.register((0, r.toDisposable)(() => l.deleteBuffer(u))), l.bindBuffer(l.ELEMENT_ARRAY_BUFFER, u), l.bufferData(l.ELEMENT_ARRAY_BUFFER, _, l.STATIC_DRAW), this._attributesBuffer = (0, s.throwIfFalsy)(l.createBuffer()), this.register((0, r.toDisposable)(() => l.deleteBuffer(this._attributesBuffer))), l.bindBuffer(l.ARRAY_BUFFER, this._attributesBuffer), l.enableVertexAttribArray(0), l.vertexAttribPointer(0, 2, l.FLOAT, !1, a, 0), l.vertexAttribDivisor(0, 1), l.enableVertexAttribArray(1), l.vertexAttribPointer(1, 2, l.FLOAT, !1, a, 2 * Float32Array.BYTES_PER_ELEMENT), l.vertexAttribDivisor(1, 1), l.enableVertexAttribArray(2), l.vertexAttribPointer(2, 4, l.FLOAT, !1, a, 4 * Float32Array.BYTES_PER_ELEMENT), l.vertexAttribDivisor(2, 1), this._updateCachedColors(o.colors), this.register(this._themeService.onChangeColors(e => {
+            this.register((0, r.toDisposable)(() => l.deleteBuffer(u))), l.bindBuffer(l.ELEMENT_ARRAY_BUFFER, u), l.bufferData(l.ELEMENT_ARRAY_BUFFER, _, l.STATIC_DRAW), this._attributesBuffer = (0, s.throwIfFalsy)(l.createBuffer()), this.register((0, r.toDisposable)(() => l.deleteBuffer(this._attributesBuffer))), l.bindBuffer(l.ARRAY_BUFFER, this._attributesBuffer), l.enableVertexAttribArray(0), l.vertexAttribPointer(0, 2, l.FLOAT, !1, a, 0), l.vertexAttribDivisor(0, 1), l.enableVertexAttribArray(1), l.vertexAttribPointer(1, 2, l.FLOAT, !1, a, 2 * Float32Array.BYTES_PER_ELEMENT), l.vertexAttribDivisor(1, 1), l.enableVertexAttribArray(2), l.vertexAttribPointer(2, 4, l.FLOAT, !1, a, 4 * Float32Array.BYTES_PER_ELEMENT), l.vertexAttribDivisor(2, 1);
+            // Dedicated VAO/VBO for cursor rectangles so per-frame cursor draws
+            // never clobber the cached background-rectangle VBO.
+            this._cursorVao = l.createVertexArray();
+            l.bindVertexArray(this._cursorVao);
+            l.bindBuffer(l.ARRAY_BUFFER, d), l.enableVertexAttribArray(3), l.vertexAttribPointer(3, 2, this._gl.FLOAT, !1, 0, 0);
+            l.bindBuffer(l.ELEMENT_ARRAY_BUFFER, u);
+            this._cursorAttributesBuffer = (0, s.throwIfFalsy)(l.createBuffer());
+            this.register((0, r.toDisposable)(() => {
+              l.deleteBuffer(this._cursorAttributesBuffer);
+              l.deleteVertexArray?.(this._cursorVao);
+              l.deleteVertexArray?.(this._vertexArrayObject);
+            }));
+            l.bindBuffer(l.ARRAY_BUFFER, this._cursorAttributesBuffer), l.enableVertexAttribArray(0), l.vertexAttribPointer(0, 2, l.FLOAT, !1, a, 0), l.vertexAttribDivisor(0, 1), l.enableVertexAttribArray(1), l.vertexAttribPointer(1, 2, l.FLOAT, !1, a, 2 * Float32Array.BYTES_PER_ELEMENT), l.vertexAttribDivisor(1, 1), l.enableVertexAttribArray(2), l.vertexAttribPointer(2, 4, l.FLOAT, !1, a, 4 * Float32Array.BYTES_PER_ELEMENT), l.vertexAttribDivisor(2, 1);
+            l.bindVertexArray(this._vertexArrayObject), this._updateCachedColors(o.colors), this.register(this._themeService.onChangeColors(e => {
               this._updateCachedColors(e), this._updateViewportRectangle();
             }));
           }
           renderBackgrounds() {
-            this._renderVertices(this._vertices);
+            const t = this._gl, e = this._vertices;
+            t.useProgram(this._program), t.bindVertexArray(this._vertexArrayObject), t.uniformMatrix4fv(this._projectionLocation, !1, n.PROJECTION_MATRIX);
+            if (this._bgVboDirty !== !1) {
+              t.bindBuffer(t.ARRAY_BUFFER, this._attributesBuffer);
+              t.bufferData(t.ARRAY_BUFFER, e.attributes.subarray(0, 8 * e.count), t.DYNAMIC_DRAW);
+              this._bgVboDirty = !1;
+            }
+            t.drawElementsInstanced(this._gl.TRIANGLE_STRIP, 4, t.UNSIGNED_BYTE, 0, e.count);
           }
           renderCursor() {
-            this._renderVertices(this._verticesCursor);
+            const e = this._verticesCursor;
+            if (!e || 0 === e.count) return;
+            if (this._cursorVao && this._cursorAttributesBuffer) {
+              const t = this._gl;
+              t.useProgram(this._program), t.bindVertexArray(this._cursorVao), t.uniformMatrix4fv(this._projectionLocation, !1, n.PROJECTION_MATRIX), t.bindBuffer(t.ARRAY_BUFFER, this._cursorAttributesBuffer), t.bufferData(t.ARRAY_BUFFER, e.attributes.subarray(0, 8 * e.count), t.DYNAMIC_DRAW), t.drawElementsInstanced(this._gl.TRIANGLE_STRIP, 4, t.UNSIGNED_BYTE, 0, e.count);
+              return;
+            }
+            this._bgVboDirty = !0;
+            this._renderVertices(e);
           }
           _renderVertices(e) {
             const t = this._gl;
-            t.useProgram(this._program), t.bindVertexArray(this._vertexArrayObject), t.uniformMatrix4fv(this._projectionLocation, !1, n.PROJECTION_MATRIX), t.bindBuffer(t.ARRAY_BUFFER, this._attributesBuffer), t.bufferData(t.ARRAY_BUFFER, e.attributes, t.DYNAMIC_DRAW), t.drawElementsInstanced(this._gl.TRIANGLE_STRIP, 4, t.UNSIGNED_BYTE, 0, e.count);
+            t.useProgram(this._program), t.bindVertexArray(this._vertexArrayObject), t.uniformMatrix4fv(this._projectionLocation, !1, n.PROJECTION_MATRIX), t.bindBuffer(t.ARRAY_BUFFER, this._attributesBuffer), t.bufferData(t.ARRAY_BUFFER, e.attributes.subarray(0, 8 * e.count), t.DYNAMIC_DRAW), t.drawElementsInstanced(this._gl.TRIANGLE_STRIP, 4, t.UNSIGNED_BYTE, 0, e.count);
           }
           handleResize() {
             this._updateViewportRectangle();
@@ -178,6 +264,7 @@
           }
           _updateViewportRectangle() {
             this._addRectangleFloat(this._vertices.attributes, 0, 0, 0, this._terminal.cols * this._dimensions.device.cell.width, this._terminal.rows * this._dimensions.device.cell.height, this._bgFloat);
+            this._bgVboDirty = !0;
           }
           updateBackgrounds(e) {
             const t = this._terminal,
@@ -199,6 +286,7 @@
               (0 !== a || l && 0 !== h) && (g = 8 * v++, this._updateRectangle(i, g, h, a, n, t.cols, s));
             }
             i.count = v;
+            this._bgVboDirty = !0;
           }
           updateCursor(e) {
             const t = this._verticesCursor,
@@ -287,7 +375,7 @@
             // theme/option listeners, or cursor blink timers so a context outage
             // aborts cleanly without leaking DOM nodes or timers.
             super();
-            this._terminal = e, this._characterJoinerService = t, this._charSizeService = i, this._coreBrowserService = n, this._coreService = d, this._decorationService = u, this._optionsService = g, this._themeService = v, this._core = this._terminal._core;
+            this._terminal = e, this._characterJoinerService = t, this._charSizeService = i, this._coreBrowserService = n, this._coreService = d, this._decorationService = u, this._optionsService = g, this._themeService = v, this._core = this._terminal._core, this._baseDirty = !0;
             this._canvas = this._coreBrowserService.mainDocument.createElement("canvas");
             const m = {
               antialias: !1,
@@ -298,11 +386,11 @@
             try {
               this._cursorBlinkStateManager = this.register(new c.MutableDisposable()), this._charAtlasDisposable = this.register(new c.MutableDisposable()), this._observerDisposable = this.register(new c.MutableDisposable()), this._model = new f.RenderModel(), this._workCell = new _.CellData(), this._rectangleRenderer = this.register(new c.MutableDisposable()), this._glyphRenderer = this.register(new c.MutableDisposable()), this._onChangeTextureAtlas = this.register(new l.EventEmitter()), this.onChangeTextureAtlas = this._onChangeTextureAtlas.event, this._onAddTextureAtlasCanvas = this.register(new l.EventEmitter()), this.onAddTextureAtlasCanvas = this._onAddTextureAtlasCanvas.event, this._onRemoveTextureAtlasCanvas = this.register(new l.EventEmitter()), this.onRemoveTextureAtlasCanvas = this._onRemoveTextureAtlasCanvas.event, this._onRequestRedraw = this.register(new l.EventEmitter()), this.onRequestRedraw = this._onRequestRedraw.event, this._onContextLoss = this.register(new l.EventEmitter()), this.onContextLoss = this._onContextLoss.event, this.register(this._themeService.onChangeColors(() => this._handleColorChange())), this._cellColorResolver = new r.CellColorResolver(this._terminal, this._optionsService, this._model.selection, this._decorationService, this._coreBrowserService, this._themeService), this._renderLayers = [new p.LinkRenderLayer(this._core.screenElement, 2, this._terminal, this._core.linkifier, this._coreBrowserService, g, this._themeService)], this.dimensions = (0, h.createRenderDimensions)(), this._devicePixelRatio = this._coreBrowserService.dpr, this._updateDimensions(), this._updateCursorBlink(), this.register(g.onOptionChange(() => this._handleOptionsChanged()));
               this.register((0, s.addDisposableDomListener)(this._canvas, "webglcontextlost", e => {
-                console.log("webglcontextlost event received"), e.preventDefault(), this._contextRestorationTimeout = setTimeout(() => {
+                this._baseDirty = !0, console.log("webglcontextlost event received"), e.preventDefault(), this._contextRestorationTimeout = setTimeout(() => {
                   this._contextRestorationTimeout = void 0, console.warn("webgl context not restored; firing onContextLoss"), this._onContextLoss.fire(e);
                 }, 3e3);
               })), this.register((0, s.addDisposableDomListener)(this._canvas, "webglcontextrestored", e => {
-                console.warn("webglcontextrestored event received"), clearTimeout(this._contextRestorationTimeout), this._contextRestorationTimeout = void 0, (0, o.removeTerminalFromCache)(this._terminal), this._initializeWebGLState(), this._requestRedrawViewport();
+                this._baseDirty = !0, console.warn("webglcontextrestored event received"), clearTimeout(this._contextRestorationTimeout), this._contextRestorationTimeout = void 0, (0, o.removeTerminalFromCache)(this._terminal), this._initializeWebGLState(), this._requestRedrawViewport();
               })), this._observerDisposable.value = (0, a.observeDevicePixelDimensions)(this._canvas, this._coreBrowserService.window, (e, t) => this._setCanvasDevicePixelDimensions(e, t)), this.register(this._coreBrowserService.onWindowChange(e => {
                 this._observerDisposable.value = (0, a.observeDevicePixelDimensions)(this._canvas, e, (e, t) => this._setCanvasDevicePixelDimensions(e, t));
               })), this._core.screenElement.appendChild(this._canvas), [this._rectangleRenderer.value, this._glyphRenderer.value] = this._initializeWebGLState(), this._isAttached = this._coreBrowserService.window.document.body.contains(this._core.screenElement), this.register((0, c.toDisposable)(() => {
@@ -325,13 +413,13 @@
             return this._charAtlas?.pages[0].canvas;
           }
           _handleColorChange() {
-            this._refreshCharAtlas(), this._clearModel(!0);
+            this._baseDirty = !0, this._refreshCharAtlas(), this._clearModel(!0);
           }
           handleDevicePixelRatioChange() {
-            this._devicePixelRatio !== this._coreBrowserService.dpr && (this._devicePixelRatio = this._coreBrowserService.dpr, this.handleResize(this._terminal.cols, this._terminal.rows));
+            this._devicePixelRatio !== this._coreBrowserService.dpr && (this._baseDirty = !0, this._devicePixelRatio = this._coreBrowserService.dpr, this.handleResize(this._terminal.cols, this._terminal.rows));
           }
           handleResize(e, t) {
-            this._updateDimensions(), this._model.resize(this._terminal.cols, this._terminal.rows);
+            this._baseDirty = !0, this._updateDimensions(), this._model.resize(this._terminal.cols, this._terminal.rows);
             for (const e of this._renderLayers) e.resize(this._terminal, this.dimensions);
             this._canvas.width = this.dimensions.device.canvas.width, this._canvas.height = this.dimensions.device.canvas.height, this._canvas.style.width = `${this.dimensions.css.canvas.width}px`, this._canvas.style.height = `${this.dimensions.css.canvas.height}px`, this._core.screenElement.style.width = `${this.dimensions.css.canvas.width}px`, this._core.screenElement.style.height = `${this.dimensions.css.canvas.height}px`, this._rectangleRenderer.value?.setDimensions(this.dimensions), this._rectangleRenderer.value?.handleResize(), this._glyphRenderer.value?.setDimensions(this.dimensions), this._glyphRenderer.value?.handleResize(), this._refreshCharAtlas(), this._clearModel(!1);
           }
@@ -339,14 +427,17 @@
             this.handleResize(this._terminal.cols, this._terminal.rows);
           }
           handleBlur() {
+            this._baseDirty = !0;
             for (const e of this._renderLayers) e.handleBlur(this._terminal);
             this._cursorBlinkStateManager.value?.pause(), this._requestRedrawViewport();
           }
           handleFocus() {
+            this._baseDirty = !0;
             for (const e of this._renderLayers) e.handleFocus(this._terminal);
             this._cursorBlinkStateManager.value?.resume(), this._requestRedrawViewport();
           }
           handleSelectionChanged(e, t, i) {
+            this._baseDirty = !0;
             for (const s of this._renderLayers) s.handleSelectionChanged(this._terminal, e, t, i);
             this._model.selection.update(this._core, e, t, i), this._requestRedrawViewport();
           }
@@ -355,24 +446,25 @@
             this._cursorBlinkStateManager.value?.restartBlinkAnimation();
           }
           _handleOptionsChanged() {
-            this._updateDimensions(), this._refreshCharAtlas(), this._updateCursorBlink();
+            this._baseDirty = !0, this._updateDimensions(), this._refreshCharAtlas(), this._updateCursorBlink();
           }
           _initializeWebGLState() {
-            return this._rectangleRenderer.value = new v.RectangleRenderer(this._terminal, this._gl, this.dimensions, this._themeService), this._glyphRenderer.value = new g.GlyphRenderer(this._terminal, this._gl, this.dimensions), this.handleCharSizeChanged(), [this._rectangleRenderer.value, this._glyphRenderer.value];
+            return this._baseDirty = !0, this._rectangleRenderer.value = new v.RectangleRenderer(this._terminal, this._gl, this.dimensions, this._themeService), this._glyphRenderer.value = new g.GlyphRenderer(this._terminal, this._gl, this.dimensions), this.handleCharSizeChanged(), [this._rectangleRenderer.value, this._glyphRenderer.value];
           }
           _refreshCharAtlas() {
+            this._baseDirty = !0;
             if (this.dimensions.device.char.width <= 0 && this.dimensions.device.char.height <= 0) return void (this._isAttached = !1);
             const e = (0, o.acquireTextureAtlas)(this._terminal, this._optionsService.rawOptions, this._themeService.colors, this.dimensions.device.cell.width, this.dimensions.device.cell.height, this.dimensions.device.char.width, this.dimensions.device.char.height, this._coreBrowserService.dpr);
             this._charAtlas !== e && (this._onChangeTextureAtlas.fire(e.pages[0].canvas), this._charAtlasDisposable.value = (0, c.getDisposeArrayDisposable)([(0, l.forwardEvent)(e.onAddTextureAtlasCanvas, this._onAddTextureAtlasCanvas), (0, l.forwardEvent)(e.onRemoveTextureAtlasCanvas, this._onRemoveTextureAtlasCanvas)])), this._charAtlas = e, this._charAtlas.warmUp(), this._glyphRenderer.value?.setAtlas(this._charAtlas);
           }
           _clearModel(e) {
-            this._model.clear(), e && this._glyphRenderer.value?.clear();
+            this._baseDirty = !0, this._model.clear(), this._glyphRenderer.value?.invalidateVbo?.(), e && this._glyphRenderer.value?.clear();
           }
           clearTextureAtlas() {
-            this._charAtlas?.clearTexture(), this._clearModel(!0), this._requestRedrawViewport();
+            this._baseDirty = !0, this._charAtlas?.clearTexture(), this._clearModel(!0), this._requestRedrawViewport();
           }
           clear() {
-            this._clearModel(!0);
+            this._baseDirty = !0, this._clearModel(!0);
             for (const e of this._renderLayers) e.reset(this._terminal);
             this._cursorBlinkStateManager.value?.restartBlinkAnimation(), this._updateCursorBlink();
           }
@@ -416,9 +508,27 @@
             // ones, force a full texture rebind before the glyph draw.
             r && (a.updateBackgrounds(this._model), n.invalidateAtlasTextures());
             a.renderBackgrounds(), n.render(this._model), this._cursorBlinkStateManager.value && !this._cursorBlinkStateManager.value.isCursorVisible || a.renderCursor();
+            this._baseDirty = Boolean(this._model.cursor || this._gl?.isContextLost?.() || n._vboDirty !== !1);
+          }
+          // Pure cursor-continuation fast-path: replays the already-uploaded
+          // background and glyph GPU VBOs without re-running _updateModel or
+          // re-copying/re-uploading the instance buffer. Fail-closed on any
+          // pending base/atlas/context/VBO invalidation so callers can fall
+          // back directly to full renderRows without consuming atlas versions.
+          renderCachedFrame() {
+            if (!this._isAttached || this._baseDirty !== !1) return !1;
+            if (this._gl?.isContextLost?.()) return !1;
+            const n = this._glyphRenderer.value,
+              a = this._rectangleRenderer.value;
+            if (!n || !a || !n._atlas) return !1;
+            if (0 !== n.atlasLayoutVersionDelta()) return !1;
+            if (n._vboDirty !== !1) return !1;
+            if (n.beginFrame()) return !1;
+            a.renderBackgrounds(), n.render(this._model), this._cursorBlinkStateManager.value && !this._cursorBlinkStateManager.value.isCursorVisible || a.renderCursor();
+            return !0;
           }
           _updateCursorBlink() {
-            this._terminal.options.cursorBlink ? this._cursorBlinkStateManager.value = new n.CursorBlinkStateManager(() => {
+            this._baseDirty = !0, this._terminal.options.cursorBlink ? this._cursorBlinkStateManager.value = new n.CursorBlinkStateManager(() => {
               this._requestRedrawCursor();
             }, this._coreBrowserService) : this._cursorBlinkStateManager.clear(), this._requestRedrawCursor();
           }
@@ -445,15 +555,20 @@
             let M = -1;
             const R = this._coreService.isCursorInitialized && !this._coreService.isCursorHidden && (!this._cursorBlinkStateManager.value || this._cursorBlinkStateManager.value.isCursorVisible);
             this._model.cursor = void 0;
-            let y = !1;
-            for (r = e; r <= t; r++) for (o = r + i.buffer.ydisp, n = i.buffer.lines.get(o), this._model.lineLengths[r] = 0, a = this._characterJoinerService.getJoinedCharacters(o), v = 0; v < i.cols; v++) if (s = this._cellColorResolver.result.bg, n.loadCell(v, C), 0 === v && (s = this._cellColorResolver.result.bg), h = !1, l = v, a.length > 0 && v === a[0][0] && (h = !0, c = a.shift(), C = new m(C, n.translateToString(!0, c[0], c[1]), c[1] - c[0]), l = c[1] - 1), d = C.getChars(), _ = C.getCode(), g = (r * i.cols + v) * f.RENDER_MODEL_INDICIES_PER_CELL, this._cellColorResolver.resolve(C, v, o, this.dimensions.device.cell.width), R && o === x && (v === b && (this._model.cursor = {
-              x: b,
-              y: w,
-              width: C.getWidth(),
-              style: this._coreBrowserService.isFocused ? i.options.cursorStyle || "block" : i.options.cursorInactiveStyle,
-              cursorWidth: i.options.cursorWidth,
-              dpr: this._devicePixelRatio
-            }, M = b + C.getWidth() - 1), v >= b && v <= M && (this._coreBrowserService.isFocused && "block" === (i.options.cursorStyle || "block") || !1 === this._coreBrowserService.isFocused && "block" === i.options.cursorInactiveStyle) && (this._cellColorResolver.result.fg = 50331648 | this._themeService.colors.cursorAccent.rgba >> 8 & 16777215, this._cellColorResolver.result.bg = 50331648 | this._themeService.colors.cursor.rgba >> 8 & 16777215)), _ !== u.NULL_CELL_CODE && (this._model.lineLengths[r] = v + 1), (this._model.cells[g] !== _ || this._model.cells[g + f.RENDER_MODEL_BG_OFFSET] !== this._cellColorResolver.result.bg || this._model.cells[g + f.RENDER_MODEL_FG_OFFSET] !== this._cellColorResolver.result.fg || this._model.cells[g + f.RENDER_MODEL_EXT_OFFSET] !== this._cellColorResolver.result.ext) && (y = !0, d.length > 1 && (_ |= f.COMBINED_CHAR_BIT_MASK), this._model.cells[g] = _, this._model.cells[g + f.RENDER_MODEL_BG_OFFSET] = this._cellColorResolver.result.bg, this._model.cells[g + f.RENDER_MODEL_FG_OFFSET] = this._cellColorResolver.result.fg, this._model.cells[g + f.RENDER_MODEL_EXT_OFFSET] = this._cellColorResolver.result.ext, this._glyphRenderer.value.updateCell(v, r, _, this._cellColorResolver.result.bg, this._cellColorResolver.result.fg, this._cellColorResolver.result.ext, d, s), h)) for (C = this._workCell, v++; v < l; v++) p = (r * i.cols + v) * f.RENDER_MODEL_INDICIES_PER_CELL, this._glyphRenderer.value.updateCell(v, r, u.NULL_CELL_CODE, 0, 0, 0, u.NULL_CELL_CHAR, 0), this._model.cells[p] = u.NULL_CELL_CODE, this._model.cells[p + f.RENDER_MODEL_BG_OFFSET] = this._cellColorResolver.result.bg, this._model.cells[p + f.RENDER_MODEL_FG_OFFSET] = this._cellColorResolver.result.fg, this._model.cells[p + f.RENDER_MODEL_EXT_OFFSET] = this._cellColorResolver.result.ext;
+            let y = !1, lineLenChanged = !1;
+            for (r = e; r <= t; r++) {
+              const prevLen = this._model.lineLengths[r];
+              for (o = r + i.buffer.ydisp, n = i.buffer.lines.get(o), this._model.lineLengths[r] = 0, a = this._characterJoinerService.getJoinedCharacters(o), v = 0; v < i.cols; v++) if (s = this._cellColorResolver.result.bg, n.loadCell(v, C), 0 === v && (s = this._cellColorResolver.result.bg), h = !1, l = v, a.length > 0 && v === a[0][0] && (h = !0, c = a.shift(), C = new m(C, n.translateToString(!0, c[0], c[1]), c[1] - c[0]), l = c[1] - 1), d = C.getChars(), _ = C.getCode(), g = (r * i.cols + v) * f.RENDER_MODEL_INDICIES_PER_CELL, this._cellColorResolver.resolve(C, v, o, this.dimensions.device.cell.width), R && o === x && (v === b && (this._model.cursor = {
+                x: b,
+                y: w,
+                width: C.getWidth(),
+                style: this._coreBrowserService.isFocused ? i.options.cursorStyle || "block" : i.options.cursorInactiveStyle,
+                cursorWidth: i.options.cursorWidth,
+                dpr: this._devicePixelRatio
+              }, M = b + C.getWidth() - 1), v >= b && v <= M && (this._coreBrowserService.isFocused && "block" === (i.options.cursorStyle || "block") || !1 === this._coreBrowserService.isFocused && "block" === i.options.cursorInactiveStyle) && (this._cellColorResolver.result.fg = 50331648 | this._themeService.colors.cursorAccent.rgba >> 8 & 16777215, this._cellColorResolver.result.bg = 50331648 | this._themeService.colors.cursor.rgba >> 8 & 16777215)), _ !== u.NULL_CELL_CODE && (this._model.lineLengths[r] = v + 1), (this._model.cells[g] !== _ || this._model.cells[g + f.RENDER_MODEL_BG_OFFSET] !== this._cellColorResolver.result.bg || this._model.cells[g + f.RENDER_MODEL_FG_OFFSET] !== this._cellColorResolver.result.fg || this._model.cells[g + f.RENDER_MODEL_EXT_OFFSET] !== this._cellColorResolver.result.ext) && (y = !0, d.length > 1 && (_ |= f.COMBINED_CHAR_BIT_MASK), this._model.cells[g] = _, this._model.cells[g + f.RENDER_MODEL_BG_OFFSET] = this._cellColorResolver.result.bg, this._model.cells[g + f.RENDER_MODEL_FG_OFFSET] = this._cellColorResolver.result.fg, this._model.cells[g + f.RENDER_MODEL_EXT_OFFSET] = this._cellColorResolver.result.ext, this._glyphRenderer.value.updateCell(v, r, _, this._cellColorResolver.result.bg, this._cellColorResolver.result.fg, this._cellColorResolver.result.ext, d, s), h)) for (C = this._workCell, v++; v < l; v++) p = (r * i.cols + v) * f.RENDER_MODEL_INDICIES_PER_CELL, this._glyphRenderer.value.updateCell(v, r, u.NULL_CELL_CODE, 0, 0, 0, u.NULL_CELL_CHAR, 0), this._model.cells[p] = u.NULL_CELL_CODE, this._model.cells[p + f.RENDER_MODEL_BG_OFFSET] = this._cellColorResolver.result.bg, this._model.cells[p + f.RENDER_MODEL_FG_OFFSET] = this._cellColorResolver.result.fg, this._model.cells[p + f.RENDER_MODEL_EXT_OFFSET] = this._cellColorResolver.result.ext;
+              this._model.lineLengths[r] !== prevLen && (lineLenChanged = !0);
+            }
+            (y || lineLenChanged || this._model.cursor) && this._glyphRenderer.value?.invalidateVbo?.();
             y && this._rectangleRenderer.value.updateBackgrounds(this._model), this._rectangleRenderer.value.updateCursor(this._model);
           }
           _updateDimensions() {
@@ -463,15 +578,17 @@
             // Fractional CSS geometry can round below the integer terminal
             // grid; keep glyphs and cursor scissor on that same grid.
             const width = this.dimensions.device.canvas.width, height = this.dimensions.device.canvas.height;
-            this._canvas.width === width && this._canvas.height === height || (this._canvas.width = width, this._canvas.height = height, this._requestRedrawViewport());
+            this._canvas.width === width && this._canvas.height === height || (this._baseDirty = !0, this._canvas.width = width, this._canvas.height = height, this._requestRedrawViewport());
           }
           _requestRedrawViewport() {
+            this._baseDirty = !0;
             this._onRequestRedraw.fire({
               start: 0,
               end: this._terminal.rows - 1
             });
           }
           _requestRedrawCursor() {
+            this._baseDirty = !0;
             const e = this._terminal.buffer.active.cursorY;
             this._onRequestRedraw.fire({
               start: e,
