@@ -13,6 +13,7 @@ const {
     countMatchingSshProfiles,
     parseSshSearchPrefill,
     sshDisplayModel,
+    sshProfileMatches,
 } = require('../src/renderer/ssh-display.js');
 
 const sshDisplaySrc = readFileSync(new URL('../src/renderer/ssh-display.js', import.meta.url), 'utf8');
@@ -195,8 +196,29 @@ test('parseSshSearchPrefill: bare IPv6 and bracketed IPv6 with optional user and
     assert.deepEqual(parseSshSearchPrefill('[2001:db8::1]'), {
         host: '2001:db8::1', user: '', port: '',
     });
+    assert.deepEqual(parseSshSearchPrefill('fe80::1%eth0'), {
+        host: 'fe80::1%eth0', user: '', port: '',
+    });
+    assert.deepEqual(parseSshSearchPrefill('[fe80::1%eth0]:22'), {
+        host: 'fe80::1%eth0', user: '', port: '22',
+    });
     assert.deepEqual(parseSshSearchPrefill('root@[2001:db8::1]:2200'), {
         host: '2001:db8::1', user: 'root', port: '2200',
+    });
+});
+
+test('parseSshSearchPrefill: non-host Chinese plain queries return name-only prefill and never set host', () => {
+    assert.deepEqual(parseSshSearchPrefill('生产'), {
+        name: '生产', host: '', user: '', port: '',
+    });
+    assert.deepEqual(parseSshSearchPrefill('  生产  '), {
+        name: '生产', host: '', user: '', port: '',
+    });
+    assert.deepEqual(parseSshSearchPrefill('生产-01'), {
+        name: '生产-01', host: '', user: '', port: '',
+    });
+    assert.deepEqual(parseSshSearchPrefill('测试集群'), {
+        name: '测试集群', host: '', user: '', port: '',
     });
 });
 
@@ -240,6 +262,28 @@ test('parseSshSearchPrefill: rejects empty, multi-word, malformed @, and malform
         '[::1]:0',
         '[::1]:abc',
         '[::1]extra',
+        'root@生产',
+        '[生产]',
+        '[生产]:22',
+        '生产:22',
+        '生产:2222',
+        '生产 服务器',
+        '///',
+        '???',
+        '!@#$',
+        '---',
+        '...',
+        ':::',
+        '___',
+        '%%%',
+        '.',
+        '-',
+        ':',
+        '_',
+        '%',
+        'root@---',
+        '[...]:22',
+        '---:22',
     ];
     for (const input of rejected) {
         assert.equal(parseSshSearchPrefill(input), null, `expected null for ${JSON.stringify(input)}`);
@@ -264,6 +308,53 @@ test('countMatchingSshProfiles reuses sshProfileMatches across all fields', () =
     assert.equal(countMatchingSshProfiles(profiles, '192.168.99.99'), 0);
     assert.equal(countMatchingSshProfiles([], '192.168.99.99'), 0);
     assert.equal(countMatchingSshProfiles(null, '192.168.99.99'), 0);
+});
+
+test('sshProfileMatches: structured endpoint matching for user@host, host:port, user@host:port, IPv6, UPN, and default port', () => {
+    const pBasic = { id: '1', name: 'Prod', host: '10.0.0.1', username: 'root', port: 22 };
+    assert.equal(sshProfileMatches(pBasic, 'root@10.0.0.1'), true);
+    assert.equal(sshProfileMatches(pBasic, 'ROOT@10.0.0.1'), true);
+    assert.equal(sshProfileMatches(pBasic, '10.0.0.1:22'), true);
+    assert.equal(sshProfileMatches(pBasic, 'root@10.0.0.1:22'), true);
+    assert.equal(sshProfileMatches(pBasic, '  ROOT@10.0.0.1:22  '), true);
+    assert.equal(sshProfileMatches(pBasic, '10.0.0.1:2222'), false);
+    assert.equal(sshProfileMatches(pBasic, 'admin@10.0.0.1'), false);
+    assert.equal(sshProfileMatches(pBasic, 'admin@10.0.0.1:22'), false);
+
+    // Default port omitted (effective port 22) matches explicit :22.
+    const pDefaultPort = { id: '2', name: 'Default', host: '10.0.0.1', username: 'root' };
+    assert.equal(sshProfileMatches(pDefaultPort, '10.0.0.1:22'), true);
+    assert.equal(sshProfileMatches(pDefaultPort, 'root@10.0.0.1:22'), true);
+    assert.equal(sshProfileMatches(pDefaultPort, '10.0.0.1:2222'), false);
+
+    // Bracketed IPv6 query matches both bare ::1 and bracketed [::1] stored hosts.
+    const pIpv6Bare = { id: '3', name: 'LoopBare', host: '::1', username: 'root', port: 22 };
+    const pIpv6Bracket = { id: '4', name: 'LoopBracket', host: '[::1]', username: 'root', port: 22 };
+    for (const p of [pIpv6Bare, pIpv6Bracket]) {
+        assert.equal(sshProfileMatches(p, '[::1]:22'), true);
+        assert.equal(sshProfileMatches(p, '[::1]'), true);
+        assert.equal(sshProfileMatches(p, 'root@[::1]:22'), true);
+        assert.equal(sshProfileMatches(p, 'root@::1'), true);
+        assert.equal(sshProfileMatches(p, '[::1]:2222'), false);
+    }
+
+    // UPN username (contains '@').
+    const pUpn = { id: '5', name: 'Corp', host: '10.0.0.1', username: 'alice@corp.local', port: 22 };
+    assert.equal(sshProfileMatches(pUpn, 'alice@corp.local@10.0.0.1'), true);
+    assert.equal(sshProfileMatches(pUpn, 'ALICE@CORP.LOCAL@10.0.0.1:22'), true);
+    assert.equal(sshProfileMatches(pUpn, 'bob@corp.local@10.0.0.1'), false);
+
+    // Structured matching requires exact host equality (no prefix collision with 10.0.0.10).
+    const pTen = { id: '6', name: 'Ten', host: '10.0.0.10', username: 'root', port: 22 };
+    assert.equal(sshProfileMatches(pTen, '10.0.0.1'), true, 'plain substring search still matches');
+    assert.equal(sshProfileMatches(pTen, 'root@10.0.0.1'), false);
+    assert.equal(sshProfileMatches(pTen, '10.0.0.1:22'), false);
+    assert.equal(sshProfileMatches(pTen, 'root@10.0.0.1:22'), false);
+
+    // countMatchingSshProfiles uses the same structured matching rules.
+    assert.equal(countMatchingSshProfiles([pBasic, pTen], 'root@10.0.0.1'), 1);
+    assert.equal(countMatchingSshProfiles([pTen], 'root@10.0.0.1'), 0);
+    assert.equal(countMatchingSshProfiles([pIpv6Bare, pIpv6Bracket], '[::1]:22'), 2);
 });
 
 // ── VM integration: startup auto-binding + both SSH manager search inputs ──
@@ -351,13 +442,144 @@ for (const entry of [
         const input = entry.pick(state);
         ctx.TabManager.sshProfiles = [];
 
-        for (const q of ['', '   \t  ', 'prod server', 'root@', '@192.168.1.10', '[2001:db8::1', '[]:99999']) {
+        for (const q of ['', '   \t  ', 'prod server', 'root@', '@192.168.1.10', '[2001:db8::1', '[]:99999', 'root@生产', '[生产]', '生产:22', '///', '---', '...', ':::', '___', '%%%', 'root@---', '[...]:22', '---:22']) {
             input.value = q;
             const ev = mkEvt({ key: 'Enter' });
             input.dispatch('keydown', ev);
             assert.equal(ev.defaultPrevented, false, `must ignore Enter for ${JSON.stringify(q)}`);
         }
         assert.deepEqual(ctx.__openedOverlays, []);
+    });
+
+    test(`${entry.label}: structured queries matching existing profiles render them and Enter does not open quick-add`, () => {
+        const state = loadRealSshManagerVm();
+        const { ctx } = state;
+        const input = entry.pick(state);
+        const list = ctx.document.getElementById(entry.listId);
+        ctx.TabManager.sshProfiles = [
+            { id: 'p1', name: 'Prod', host: '10.0.0.1', username: 'root', port: 22 },
+            { id: 'p2', name: 'DefaultPort', host: '10.0.0.2', username: 'ops' },
+            { id: 'p3', name: 'LoopBare', host: '::1', username: 'root', port: 22 },
+            { id: 'p4', name: 'LoopBracket', host: '[::1]', username: 'root', port: 22 },
+            { id: 'p5', name: 'Corp', host: '10.0.0.5', username: 'alice@corp.local', port: 22 },
+        ];
+
+        const cases = [
+            { q: 'root@10.0.0.1', expectedId: 'p1' },
+            { q: 'ROOT@10.0.0.1', expectedId: 'p1' },
+            { q: '10.0.0.1:22', expectedId: 'p1' },
+            { q: 'root@10.0.0.1:22', expectedId: 'p1' },
+            { q: '10.0.0.2:22', expectedId: 'p2' },
+            { q: '[::1]:22', expectedId: 'p3' },
+            { q: '[::1]:22', expectedId: 'p4' },
+            { q: 'alice@corp.local@10.0.0.5', expectedId: 'p5' },
+        ];
+        for (const { q, expectedId } of cases) {
+            ctx.filterSSHManager(entry.listId, q);
+            assert.ok(list.innerHTML.includes(`data-profile-id="${expectedId}"`), `expected ${expectedId} rendered for ${q}`);
+            assert.ok(!list.innerHTML.includes('没有匹配的连接'), `must not show empty state for ${q}`);
+
+            input.value = q;
+            const ev = mkEvt({ key: 'Enter' });
+            input.dispatch('keydown', ev);
+            assert.equal(ev.defaultPrevented, false, `Enter must not quick-add for matching ${q}`);
+        }
+        assert.deepEqual(ctx.__openedOverlays, []);
+    });
+
+    test(`${entry.label}: non-matching structured queries return 0 matches and open quick-add on Enter with parsed fields`, () => {
+        const cases = [
+            {
+                profiles: [{ id: 'p1', name: 'Prod', host: '10.0.0.1', username: 'root', port: 22 }],
+                query: '10.0.0.1:2222',
+                wantHost: '10.0.0.1',
+                wantUser: '',
+                wantPort: '2222',
+                wantFocusId: 'ssh-edit-user',
+            },
+            {
+                profiles: [{ id: 'p1', name: 'Prod', host: '10.0.0.1', username: 'root', port: 22 }],
+                query: 'admin@10.0.0.1',
+                wantHost: '10.0.0.1',
+                wantUser: 'admin',
+                wantPort: '22',
+                wantFocusId: 'ssh-edit-password',
+            },
+            {
+                profiles: [{ id: 'p10', name: 'Ten', host: '10.0.0.10', username: 'root', port: 22 }],
+                query: 'root@10.0.0.1',
+                wantHost: '10.0.0.1',
+                wantUser: 'root',
+                wantPort: '22',
+                wantFocusId: 'ssh-edit-password',
+            },
+        ];
+
+        for (const c of cases) {
+            const state = loadRealSshManagerVm();
+            const { ctx } = state;
+            const input = entry.pick(state);
+            const list = ctx.document.getElementById(entry.listId);
+            ctx.TabManager.sshProfiles = c.profiles;
+
+            ctx.filterSSHManager(entry.listId, c.query);
+            assert.match(list.innerHTML, /没有匹配的连接/);
+            assert.match(list.innerHTML, /按 Enter 直接添加该主机/);
+
+            input.value = c.query;
+            const ev = mkEvt({ key: 'Enter' });
+            input.dispatch('keydown', ev);
+            ctx.__advance(200);
+
+            assert.equal(ev.defaultPrevented, true, `Enter triggers quick-add for ${c.query}`);
+            assert.deepEqual(ctx.__openedOverlays, ['overlay-ssh-edit']);
+            assert.equal(ctx.document.getElementById('ssh-edit-name').value, c.wantHost);
+            assert.equal(ctx.document.getElementById('ssh-edit-host').value, c.wantHost);
+            assert.equal(ctx.document.getElementById('ssh-edit-user').value, c.wantUser);
+            assert.equal(ctx.document.getElementById('ssh-edit-port').value, c.wantPort);
+            assert.equal(ctx.document.activeElement, ctx.document.getElementById(c.wantFocusId));
+        }
+    });
+
+    test(`${entry.label}: non-host Chinese query shows name-prefill hint, fills name only, leaves host empty, and focuses host`, () => {
+        const state = loadRealSshManagerVm();
+        const { ctx } = state;
+        const input = entry.pick(state);
+        const list = ctx.document.getElementById(entry.listId);
+        ctx.TabManager.sshProfiles = [
+            { id: 'p1', name: 'Dev', host: '10.0.0.1', username: 'root', port: 22 },
+        ];
+
+        ctx.filterSSHManager(entry.listId, '生产');
+        assert.match(list.innerHTML, /没有匹配的连接/);
+        assert.match(list.innerHTML, /按 Enter 新建连接并预填名称，或调整\/清空搜索。/);
+        assert.ok(!list.innerHTML.includes('添加该主机'), 'Chinese query must not claim host quick-add');
+
+        input.value = '生产';
+        const ev = mkEvt({ key: 'Enter' });
+        input.dispatch('keydown', ev);
+        ctx.__advance(200);
+
+        const hostEl = ctx.document.getElementById('ssh-edit-host');
+        assert.equal(ev.defaultPrevented, true);
+        assert.deepEqual(ctx.__openedOverlays, ['overlay-ssh-edit']);
+        assert.equal(ctx.document.getElementById('ssh-edit-name').value, '生产');
+        assert.equal(hostEl.value, '', 'host must stay empty for Chinese name query');
+        assert.equal(ctx.document.getElementById('ssh-edit-user').value, '');
+        assert.equal(ctx.document.getElementById('ssh-edit-port').value, '22');
+        assert.equal(ctx.document.activeElement, hostEl, 'focus moves straight to host input');
+        assert.equal(hostEl.classList.contains('ssh-autofocus'), true);
+
+        hostEl.blur();
+        assert.equal(hostEl.classList.contains('ssh-autofocus'), false);
+
+        // Reopening blank add dialog without blurring clears ssh-autofocus on host too.
+        input.value = '生产';
+        input.dispatch('keydown', mkEvt({ key: 'Enter' }));
+        ctx.__advance(200);
+        assert.equal(hostEl.classList.contains('ssh-autofocus'), true);
+        ctx.openSSHEdit(true);
+        assert.equal(hostEl.classList.contains('ssh-autofocus'), false);
     });
 
     test(`${entry.label}: IME composing Enter does not trigger quick-add`, () => {
@@ -566,23 +788,45 @@ test('renderSSHManagerInto shows Enter hint only when quick-add is valid and nev
         { id: 'p1', name: 'Prod', host: '10.0.0.1', username: 'root', port: 22 },
     ];
 
-    // Whitespace-free hostile query exercises canQuickAdd === true with XSS payload.
+    // Valid host query shows host quick-add hint.
+    ctx.filterSSHManager('settings-ssh-list', '192.168.1.99');
+    assert.match(list.innerHTML, /没有匹配的连接/);
+    assert.match(list.innerHTML, /按 Enter 直接添加该主机，或调整\/清空搜索。/);
+
+    // Whitespace-free hostile non-host query uses name-prefill hint and never interpolates raw query.
     ctx.filterSSHManager('settings-ssh-list', '<script>alert(1)</script>');
     assert.match(list.innerHTML, /没有匹配的连接/);
-    assert.match(list.innerHTML, /按 Enter 直接添加该主机/);
+    assert.match(list.innerHTML, /按 Enter 新建连接并预填名称，或调整\/清空搜索。/);
     assert.ok(!list.innerHTML.includes('<script>'), 'raw query must never enter innerHTML');
 
-    // Multi-word non-host query falls back to the standard search hint (canQuickAdd === false).
-    ctx.filterSSHManager('settings-ssh-list', 'prod server');
+    // Non-host Chinese query uses name-prefill wording instead of host quick-add.
+    ctx.filterSSHManager('settings-ssh-list', '生产');
     assert.match(list.innerHTML, /没有匹配的连接/);
-    assert.match(list.innerHTML, /试试调整或清空搜索/);
-    assert.ok(!list.innerHTML.includes('按 Enter'));
+    assert.match(list.innerHTML, /按 Enter 新建连接并预填名称，或调整\/清空搜索。/);
+    assert.ok(!list.innerHTML.includes('添加该主机'));
 
-    // Zero-profile list: shows Enter hint for valid host query, restores DPAPI hint when cleared.
+    // Multi-word or malformed non-host endpoint queries fall back to the standard search hint.
+    for (const q of ['prod server', 'root@生产', '[生产]', '生产:22', '///', '---', '...', ':::', '___', '%%%', 'root@---', '[...]:22', '---:22']) {
+        ctx.filterSSHManager('settings-ssh-list', q);
+        assert.match(list.innerHTML, /没有匹配的连接/);
+        assert.match(list.innerHTML, /试试调整或清空搜索/);
+        assert.ok(!list.innerHTML.includes('按 Enter'), `no quick-add hint for ${JSON.stringify(q)}`);
+    }
+
+    // Zero-profile list: distinguishes host quick-add, name prefill, invalid query, and cleared search.
     ctx.TabManager.sshProfiles = [];
     ctx.filterSSHManager('settings-ssh-list', '192.168.1.99');
     assert.match(list.innerHTML, /暂无 SSH 连接/);
-    assert.match(list.innerHTML, /按 Enter 直接添加该主机/);
+    assert.match(list.innerHTML, /按 Enter 直接添加该主机，或点击下方按钮新建。/);
+
+    ctx.filterSSHManager('settings-ssh-list', '生产');
+    assert.match(list.innerHTML, /暂无 SSH 连接/);
+    assert.match(list.innerHTML, /按 Enter 新建连接并预填名称，或点击下方按钮新建。/);
+    assert.ok(!list.innerHTML.includes('添加该主机'));
+
+    ctx.filterSSHManager('settings-ssh-list', 'root@生产');
+    assert.match(list.innerHTML, /密码使用 Windows DPAPI 加密存储/);
+    assert.ok(!list.innerHTML.includes('按 Enter'));
 
     ctx.filterSSHManager('settings-ssh-list', '');
     assert.match(list.innerHTML, /密码使用 Windows DPAPI 加密存储/);

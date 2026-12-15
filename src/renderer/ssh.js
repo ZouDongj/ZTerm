@@ -584,7 +584,7 @@ function _parseSshSearchPrefill(rawQuery) {
 // Open the new-connection editor prefilled from an SSH manager search query.
 function openSSHQuickAddFromSearch(rawQuery) {
     const prefill = _parseSshSearchPrefill(rawQuery);
-    if (!prefill) return false;
+    if (!prefill || (!prefill.host && !prefill.name)) return false;
     closeSSHAddMenu(false);
     openSSHEdit(true, null, prefill);
     return true;
@@ -681,11 +681,13 @@ function renderSSHManagerInto(listEl, view) {
     const profiles = TabManager.sshProfiles || [];
     const snap = _sshFocusSnapshot(listEl);
     const querying = view.query.trim().length > 0;
-    const canQuickAdd = querying && !!_parseSshSearchPrefill(view.query);
+    const prefill = querying ? _parseSshSearchPrefill(view.query) : null;
     if (profiles.length === 0) {
-        const emptyHint = canQuickAdd
+        const emptyHint = prefill && prefill.host
             ? '按 Enter 直接添加该主机，或点击下方按钮新建。'
-            : '密码使用 Windows DPAPI 加密存储';
+            : (prefill && prefill.name
+                ? '按 Enter 新建连接并预填名称，或点击下方按钮新建。'
+                : '密码使用 Windows DPAPI 加密存储');
         listEl.innerHTML = `<div class="ssh-mgr-empty">暂无 SSH 连接
           <div class="ssh-mgr-empty-hint">${emptyHint}</div>
           <div class="ssh-mgr-empty-actions"><button class="btn-primary" onclick="openSSHEdit(true)">+ 添加第一个连接</button></div></div>`;
@@ -707,9 +709,11 @@ function renderSSHManagerInto(listEl, view) {
         const expanded = querying || !view.collapsed.has(gname);
         html += _sshGroupHtml(gname, matched, expanded);
     });
-    const noMatchHint = canQuickAdd
+    const noMatchHint = prefill && prefill.host
         ? '按 Enter 直接添加该主机，或调整/清空搜索。'
-        : '试试调整或清空搜索。';
+        : (prefill && prefill.name
+            ? '按 Enter 新建连接并预填名称，或调整/清空搜索。'
+            : '试试调整或清空搜索。');
     listEl.innerHTML = totalMatches === 0
         ? `<div class="ssh-mgr-empty">没有匹配的连接<div class="ssh-mgr-empty-hint">${noMatchHint}</div></div>`
         : html;
@@ -1371,12 +1375,18 @@ function _applySshEditPrefill(prefill) {
 // Default focus lands on connection name. When quick-add prefilled a host
 // without a username, jump straight to username; when both host and username
 // are already filled, focus the visible password input (falling back to name)
-// so typing the password and pressing Enter saves immediately.
+// so typing the password and pressing Enter saves immediately. When quick-add
+// only prefilled a connection name, focus the host input so the user can enter
+// the address right away.
 function _resolveSshEditFocusTarget(isNew, prefill) {
-    if (isNew && prefill && typeof prefill === 'object' && prefill.host) {
-        if (!prefill.user) return document.getElementById('ssh-edit-user');
-        const pwdEl = document.getElementById('ssh-edit-password');
-        if (pwdEl && !pwdEl.disabled && pwdEl.style.display !== 'none') return pwdEl;
+    if (isNew && prefill && typeof prefill === 'object') {
+        if (prefill.host) {
+            if (!prefill.user) return document.getElementById('ssh-edit-user');
+            const pwdEl = document.getElementById('ssh-edit-password');
+            if (pwdEl && !pwdEl.disabled && pwdEl.style.display !== 'none') return pwdEl;
+        } else if (prefill.name) {
+            return document.getElementById('ssh-edit-host');
+        }
     }
     return document.getElementById('ssh-edit-name');
 }
@@ -1395,11 +1405,13 @@ function openSSHEdit(isNew, profileId, prefill) {
 
     // Reset form
     const nameEl = document.getElementById('ssh-edit-name');
+    const hostEl = document.getElementById('ssh-edit-host');
     const userEl = document.getElementById('ssh-edit-user');
     const pwdEl = document.getElementById('ssh-edit-password');
     nameEl.value = '';
     nameEl.classList.remove('ssh-autofocus');
-    document.getElementById('ssh-edit-host').value = '';
+    hostEl.value = '';
+    hostEl.classList.remove('ssh-autofocus');
     document.getElementById('ssh-edit-port').value = '22';
     userEl.value = '';
     userEl.classList.remove('ssh-autofocus');
