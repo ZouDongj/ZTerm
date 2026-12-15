@@ -3836,7 +3836,10 @@ fn cwd_wrapper_files(
             "if [ -n \"${{ZDOTDIR:-}}\" ]; then exec env _ZT_ORIG_ZDOTDIR=\"$ZDOTDIR\" ZDOTDIR={dir} zsh -il; else exec env ZDOTDIR={dir} zsh -il; fi",
             dir = dir,
         );
-        Some((vec![(format!("{}/.zshenv", dir), zshenv.into_bytes())], exec))
+        Some((
+            vec![(format!("{}/.zshenv", dir), zshenv.into_bytes())],
+            exec,
+        ))
     } else {
         None
     }
@@ -5046,8 +5049,7 @@ pub async fn ssh_connect(
             // The login shell is running. Take the deployed paths for post-start
             // verification (disarming the prep drop guard); a confirmed rejection
             // while the fallback keeps running is discarded without blocking it.
-            let settled =
-                settle_cwd_wrapper(&mut wrapper, confirmed_wrapper_rejection, true).await;
+            let settled = settle_cwd_wrapper(&mut wrapper, confirmed_wrapper_rejection, true).await;
             (started, settled)
         }
         Err(error) => {
@@ -12532,7 +12534,10 @@ mod tests {
         let wrapper_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
 
         let settled = settle_cwd_wrapper(&mut wrapper, false, true).await;
-        assert!(wrapper.is_none(), "a started shell takes ownership of the wrapper");
+        assert!(
+            wrapper.is_none(),
+            "a started shell takes ownership of the wrapper"
+        );
         let settled = settled.expect("started shell returns DeployedWrapperPaths for verification");
         assert_eq!(settled.dirs[1], wrapper_dir);
         assert_eq!(settled.files.len(), 1);
@@ -15318,7 +15323,10 @@ mod tests {
 
         let mkdirs = failures.mkdir_calls();
         assert_eq!(mkdirs, vec![outer_dir.clone(), inner_dir.clone()]);
-        assert_eq!(deployed.cleanup.paths.files, vec![format!("{inner_dir}/rc")]);
+        assert_eq!(
+            deployed.cleanup.paths.files,
+            vec![format!("{inner_dir}/rc")]
+        );
         assert_eq!(
             deployed.exec,
             format!("exec bash --rcfile {inner_dir}/rc -i")
