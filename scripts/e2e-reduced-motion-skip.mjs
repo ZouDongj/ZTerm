@@ -3,10 +3,13 @@
 //
 // Only an authoritative native snapshot from ZTermReducedMotion
 // (source === 'native', backed by Win32 SPI_GETCLIENTAREAANIMATION and
-// SM_REMOTESESSION) may authorize skipping Phases E and F. Any missing,
-// malformed, inconsistent, or fallback snapshot (such as 'page-match-media'
-// or 'default') fails closed and returns { skip: false, reason: null } so a
-// broken native IPC gate fails loudly instead of being masked as SKIPPED.
+// SM_REMOTESESSION) with nativeAnimationsEnabled === false may authorize
+// skipping Phases E and F. This matches src/renderer/reduced-motion.js, which
+// gates smooth animations strictly on !nativeAnimationsEnabled rather than on
+// remoteSession. Any missing, malformed, inconsistent, or fallback snapshot
+// (such as 'page-match-media' or 'default') fails closed and returns
+// { skip: false, reason: null } so a broken native IPC gate fails loudly
+// instead of being masked as SKIPPED.
 export function classifyAnimationPhaseSkip(snapshot) {
   if (!snapshot || typeof snapshot !== 'object') {
     return { skip: false, reason: null };
@@ -24,20 +27,18 @@ export function classifyAnimationPhaseSkip(snapshot) {
   if (reducedMotion !== undefined && reducedMotion !== !nativeAnimationsEnabled) {
     return { skip: false, reason: null };
   }
-  if (nativeAnimationsEnabled === true && remoteSession === false) {
+  if (nativeAnimationsEnabled === true) {
     return { skip: false, reason: null };
   }
 
-  let condition;
-  if (remoteSession === true && nativeAnimationsEnabled === false) {
-    condition = 'remote desktop session with Windows client-area animations disabled';
-  } else if (remoteSession === true) {
-    condition = 'remote desktop session';
-  } else {
-    condition = 'Windows client-area animations disabled';
-  }
+  const condition = remoteSession
+    ? 'remote desktop session with Windows client-area animations disabled'
+    : 'Windows client-area animations disabled';
+  const guidance = remoteSession
+    ? 'enable Windows Settings → Accessibility → Visual effects → Animation effects (or mstsc Experience tab "Menu and window animations")'
+    : 'enable Windows Settings → Accessibility → Visual effects → Animation effects';
 
-  const reason = `${condition} (nativeAnimationsEnabled=${nativeAnimationsEnabled}, remoteSession=${remoteSession}); run from a local console session with Windows animation effects enabled`;
+  const reason = `${condition} (nativeAnimationsEnabled=${nativeAnimationsEnabled}, remoteSession=${remoteSession}); ${guidance}`;
   return { skip: true, reason };
 }
 

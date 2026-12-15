@@ -1,13 +1,13 @@
 # ZTerm
 
-A Windows terminal with SSH management, split panes, SFTP file transfer, and a Material-You-inspired interface. Built with Tauri 2, WebView2, xterm.js, and vanilla HTML/CSS/JavaScript.
+A Windows terminal with SSH management, split panes, SFTP file transfer, and a dark Luminous Ink interface. Built with Tauri 2, WebView2, xterm.js, and vanilla HTML/CSS/JavaScript.
 
 ## Features
 
-- Multi-tab local terminals with PowerShell, CMD, Git Bash, and WSL detection.
-- SSH profiles and groups, password or public-key authentication, reconnect actions, and Expect/Send login scripts.
+- Multi-tab local terminals with PowerShell, CMD, Git Bash, and WSL detection, plus smooth horizontal scrolling on overflowing tab strips.
+- SSH profiles and groups, password or public-key authentication, reconnect actions with working-directory restoration, and Expect/Send login scripts.
 - Horizontal and vertical split panes, resizing, maximizing, and drag reordering.
-- SFTP browsing, upload/download, drag-and-drop, progress, and cancellation. Right-click actions include file downloads, renaming, and deletion, plus directory opening, renaming, and empty-directory removal. Follow CWD uses shell directory reports; availability depends on the remote shell integration.
+- SFTP browsing, upload/download, drag-and-drop, progress, and cancellation, with explicit guidance and guarded SSH reconnect when the remote SFTP subsystem is refused. Right-click actions include file downloads, renaming, and deletion, plus directory opening, renaming, and empty-directory removal. Follow CWD uses shell directory reports; availability depends on the remote shell integration.
 - Terminal color schemes, grouped quick commands, keyword/regex highlights, and editable keyboard shortcuts.
 - Smooth cursors and conservative TUI software-caret recognition.
 
@@ -53,7 +53,7 @@ The [E2E runner](scripts/e2e-check.mjs) and the subsequent [WebGL context-recove
 
 Keep the configured test virtual desktop inactive before running E2E (desktop 2 by default). The runner verifies placement and keeps its test window non-activating, including during minimize and restore checks. Missing, stale, or conflicting isolation evidence stops the run; there is no foreground fallback, and the runner does not switch the user's desktop. The user may keep working normally while E2E runs, including locking the screen or letting the display turn off: non-interference is proven by the native host guard, the desktop-id continuity check and the owned-pid foreground/owner-chain checks; a missing foreground window (lock screen, UAC secure desktop, a window losing activation at the sampling instant) is treated as a valid sample, sampling races are skipped within the 1500ms freshness bound, and the observer holds a system-required (not display-required) execution state so idle sleep does not stop the run. A locked-screen run with the display off was validated on Windows 11 (S3 standby): both native E2E suites passed. Switching to another virtual desktop still stops the run safely. Normal application launches are unaffected.
 
-Phases E and F of the WebGL context-recovery suite (vim/WebGL animation classification and native reduced-motion override) require a local console session with Windows client-area animations enabled. When the native Windows animation query reports a Remote Desktop session or disabled Windows animation effects, Phases E and F are each reported as an explicit `SKIPPED` line with the native state rather than failing the run, while the WebGL context-recovery phases (A–D) still run; if the native query itself is unavailable or falls back to `matchMedia`, the suite fails closed instead of skipping. Run `npm run e2e` from a local session with Windows animation effects enabled to execute Phases E and F; a run with skipped groups does not establish animation coverage.
+Phases E and F of the WebGL context-recovery suite (vim/WebGL animation classification and native reduced-motion override) require Windows client-area animations to be enabled (in either a local console session or a Remote Desktop session with animations enabled). When the native Windows animation query confirms that client-area animations are disabled (`nativeAnimationsEnabled === false`), Phases E and F are each reported as an explicit `SKIPPED` line with the native state and instructions to enable Windows animation effects rather than failing the run, while the WebGL context-recovery phases (A–D) still run; if the native query itself is unavailable or falls back to `matchMedia`, the suite fails closed instead of skipping. Enable Windows animation effects (or Remote Desktop "Menu and window animations" in `mstsc`) and run `npm run e2e` to execute Phases E and F; a run with skipped groups does not establish animation coverage.
 
 ## Data and security
 
@@ -73,4 +73,4 @@ The Rust backend uses russh for SSH, russh-sftp for file transfer, portable-pty/
 
 ## License
 
-MIT © 2026 zoudongjie. See [LICENSE](LICENSE). Bundled xterm.js and addon notices are in [src/vendor](src/vendor).
+MIT © 2026 zoudongjie. See [LICENSE](LICENSE). Bundled xterm.js and addon notices are in [src/vendor](src/vendor); bundled JetBrainsMonoNL Nerd Font Mono notices (SIL OFL 1.1) are in [src/assets/fonts](src/assets/fonts).

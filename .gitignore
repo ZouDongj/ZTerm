@@ -3,6 +3,7 @@ dist/
 *.log
 .env*
 .codegraph/
+.zcode/
 
 # Local-only development notes repository (docs, design prototypes,
 # diagnostic probes, field evidence). Tracked by dev/.git, never pushed.
