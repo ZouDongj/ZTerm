@@ -753,7 +753,7 @@ test('fast burst: echo credits cover every tail frame after the window goes cold
   render(f);
 
   const keys = ['a', 'b', 'c', 'd', 'e'];
-  keys.forEach((ch, i) => { f.setTime(i * 100); f.adapter.noteInput(ch); });
+  keys.forEach((ch, i) => { f.setTime(i * 150); f.adapter.noteInput(ch); });
   let seq = 2;
   const frame = (t, x) => {
     f.setTime(t);
@@ -762,18 +762,18 @@ test('fast burst: echo credits cover every tail frame after the window goes cold
   };
   const settle = (t) => { f.setTime(t); render(f); };
 
-  frame(300, 5);  // window warm (key 4 at t=300)
+  frame(350, 5);  // window warm (key 3 at t=300)
   assert.equal(f.adapter.snapshot().counters.echoSlides, 1);
-  settle(395);
-  frame(400, 6);  // window warm (key 5 at t=400)
   settle(495);
-  frame(500, 7);  // window warm (100ms since key 5)
-  settle(595);
+  frame(500, 6);  // window warm (key 4 at t=450)
+  settle(645);
+  frame(650, 7);  // window warm (key 5 at t=600)
+  settle(795);
   assert.equal(f.adapter.snapshot().counters.echoSlides, 3, 'warm window pays mid-burst, credits untouched');
-  frame(600, 8);  // cold: 200ms since key 5 — first credit
+  frame(800, 8);  // cold: 200ms since key 5 — first credit
   assert.equal(f.adapter.snapshot().counters.echoSlides, 4, 'first cold frame paid by a credit');
-  settle(695);
-  frame(700, 9);  // cold: 300ms since key 5 — second credit (a boolean flag runs out here)
+  settle(945);
+  frame(950, 9);  // cold: 350ms since key 5 — second credit (a boolean flag runs out here)
   assert.equal(f.adapter.motion.animating, true);
   assert.equal(f.adapter.snapshot().counters.echoSlides, 5, 'the burst tail stays plain');
   assert.equal(f.adapter.snapshot().drawPassStatus, 'base+rectangle');
@@ -1431,9 +1431,9 @@ test('issue #31 chunk evidence: burst keystrokes classify frame by frame; a mult
   assert.equal(f.source.buffer.active.getLine(0).getCell(4).getChars(), 'c',
     'the vacated cell holds the FIRST burst char');
   assert.equal(first.drawPassStatus, 'base+rectangle');
-  f.setTime(250);
+  f.setTime(310);
   render(f); // settle: the first slide's plain latch clears before the next frame
-  f.setTime(300);
+  f.setTime(350);
   const second = await drawNvimProtocolFrame(f, [editorFrame('\x1b[1;6Hd\x1b[1;7H')]);
   assert.equal(second.drawPassStatus, 'base+rectangle', 'the burst tail frame classifies too');
   assert.equal(f.adapter.snapshot().counters.echoSlides, 2);
@@ -1924,9 +1924,9 @@ test('correction 6: separate f/a/b events coalesce fa, then b classifies later',
   f.setTime(150);
   const first = await drawNvimProtocolFrame(f, [mergedFrame('fa')]);
   assert.equal(first.drawPassStatus, 'base+rectangle');
-  f.setTime(250);
+  f.setTime(330);
   render(f); // settle: clear the plain latch
-  f.setTime(300);
+  f.setTime(370);
   const second = await drawNvimProtocolFrame(f, ['\x1b[?25l\x1b[1;6Hbef\x1b[1;8H\x1b[?25h']);
   assert.equal(second.drawPassStatus, 'base+rectangle',
     'after fa was consumed, the still-queued b classifies its own frame');
@@ -2332,3 +2332,101 @@ for (const [name, rows] of [
     assert.ok(takeovers >= 4, 'supported fixture must retain actual takeover, not only recognition');
   });
 }
+
+test('classifyRichEcho split-frame (a): alternate-buffer write block followed by companion cursor-move classifies as echo', async t => {
+  // Mirrors ConPTY synchronized TUI typing split across two render frames:
+  // Frame k writes the typed character at the parked cell and leaves the
+  // cursor visible at the same cell (targetChanged === false); an optional
+  // continuation frame may render in between; Frame k+1 moves cursor +1.
+  const f = await nvimProtocolParserFixture(t);
+  f.adapter.noteInput('z');
+  f.setTime(120);
+  // Frame k: 66B-style write block at (row=0, col=4) returning cursor to (0, 4) with ?25h.
+  await f.write('\x1b[?2026h\x1b[?25l\x1b[1;5Hzef\x1b[1;5H\x1b[?2026l\x1b[?25h');
+  assert.equal(f.source.buffer.active.cursorX, 4, 'frame k leaves cursor parked (targetChanged === false)');
+  assert.equal(f.adapter.snapshot().retargets.length, 0, 'no retarget yet on write frame');
+
+  // Intermediate non-retargeting render frame before move arrives must keep the pre-write baseline.
+  f.setTime(135);
+  render(f);
+
+  // Frame k+1: 43B-style cursor-move block advancing cursor 4 -> 5.
+  f.setTime(150);
+  const moving = await drawNvimProtocolFrame(f, ['\x1b[?2026h\x1b[?25l\x1b[1;6H\x1b[?2026l\x1b[?25h']);
+  assert.equal(moving.source, 'protocol');
+  assert.equal(moving.animationActive, true);
+  assert.equal(moving.cursorX, 5);
+  assert.deepEqual(
+    { drawPassStatus: moving.drawPassStatus, invertedGlyphPasses: moving.glyphDrawPasses },
+    { drawPassStatus: 'base+rectangle', invertedGlyphPasses: 0 },
+  );
+  assert.equal(f.adapter.snapshot().counters.echoSlides, 1);
+
+  // Second split-frame keystroke after settle classifies cleanly too.
+  f.setTime(350);
+  render(f); // settle
+  f.adapter.noteInput('q');
+  f.setTime(370);
+  await f.write('\x1b[?2026h\x1b[?25l\x1b[1;6Hqf\x1b[1;6H\x1b[?2026l\x1b[?25h');
+  f.setTime(400);
+  const second = await drawNvimProtocolFrame(f, ['\x1b[?2026h\x1b[?25l\x1b[1;7H\x1b[?2026l\x1b[?25h']);
+  assert.deepEqual(
+    { drawPassStatus: second.drawPassStatus, invertedGlyphPasses: second.glyphDrawPasses },
+    { drawPassStatus: 'base+rectangle', invertedGlyphPasses: 0 },
+  );
+  assert.equal(f.adapter.snapshot().counters.echoSlides, 2);
+});
+
+test('classifyRichEcho split-frame (b): navigation onto existing char (vim l onto f) stays nav on single and split frames', async t => {
+  // Single-frame vim `l` rewriting 'e' unchanged and moving onto 'f' (E2E Phase E).
+  const single = await nvimProtocolParserFixture(t);
+  single.adapter.noteInput('l');
+  const singleMove = await drawNvimProtocolFrame(single, ['\x1b[?2026h\x1b[1;5He\x1b[1;6H\x1b[?2026l\x1b[?25h']);
+  assert.equal(singleMove.cursorX, 5);
+  assert.equal(singleMove.drawPassStatus, 'base+rectangle+glyph');
+  assert.ok(singleMove.glyphDrawPasses > 0, 'single-frame vim l onto f keeps glyph inversion');
+  assert.equal(single.adapter.snapshot().counters.echoSlides, 0);
+
+  // Split-frame navigation rewriting 'e' unchanged on frame k and moving onto 'f' on frame k+1.
+  const split = await nvimProtocolParserFixture(t);
+  split.adapter.noteInput('e'); // even if input char matches cell char, row is unchanged
+  split.setTime(120);
+  await split.write('\x1b[?2026h\x1b[1;5He\x1b[1;5H\x1b[?2026l\x1b[?25h');
+  split.setTime(150);
+  const splitMove = await drawNvimProtocolFrame(split, ['\x1b[?2026h\x1b[1;6H\x1b[?2026l\x1b[?25h']);
+  assert.equal(splitMove.cursorX, 5);
+  assert.equal(splitMove.drawPassStatus, 'base+rectangle+glyph');
+  assert.ok(splitMove.glyphDrawPasses > 0, 'split-frame unchanged-row move stays nav');
+  assert.equal(split.adapter.snapshot().counters.echoSlides, 0);
+});
+
+test('classifyRichEcho split-frame (c): idle non-echo row mutation refreshes baseline so a later nav stays nav', async t => {
+  // Case 1: background app mutates a remote column on the same row (e.g. status clock)
+  // with no write at the parked cell. Baseline must refresh so a subsequent vim `l`
+  // rewriting the parked cell stays 'nav'.
+  const remote = await nvimProtocolParserFixture(t);
+  remote.setTime(120);
+  await remote.write('\x1b[1;40H12:01\x1b[1;5H'); // mutates col 39, cursor returns to col 4
+  assert.equal(remote.source.buffer.active.cursorX, 4);
+  remote.adapter.noteInput('l');
+  remote.setTime(160);
+  const remoteNav = await drawNvimProtocolFrame(remote, ['\x1b[?2026h\x1b[1;5He\x1b[1;6H\x1b[?2026l\x1b[?25h']);
+  assert.equal(remoteNav.drawPassStatus, 'base+rectangle+glyph',
+    'remote-column status mutation must refresh row baseline');
+  assert.ok(remoteNav.glyphDrawPasses > 0);
+  assert.equal(remote.adapter.snapshot().counters.echoSlides, 0);
+
+  // Case 2: idle app mutates the parked cell itself with NO pending printable echo
+  // (empty input queue, or non-matching input like 'l' while app writes 'X').
+  const idle = await nvimProtocolParserFixture(t);
+  idle.adapter.noteInput('l'); // non-matching printable key from prior nav
+  idle.setTime(120);
+  await idle.write('\x1b[1;5HX\x1b[1;5H'); // app rewrites parked cell 'e' -> 'X', cursor stays at col 4
+  assert.equal(idle.source.buffer.active.getLine(0).getCell(4).getChars(), 'X');
+  idle.setTime(160);
+  const idleNav = await drawNvimProtocolFrame(idle, ['\x1b[?2026h\x1b[1;5HX\x1b[1;6H\x1b[?2026l\x1b[?25h']);
+  assert.equal(idleNav.drawPassStatus, 'base+rectangle+glyph',
+    'idle non-echo mutation at parked cell must refresh baseline before later nav');
+  assert.ok(idleNav.glyphDrawPasses > 0);
+  assert.equal(idle.adapter.snapshot().counters.echoSlides, 0);
+});

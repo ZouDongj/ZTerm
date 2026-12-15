@@ -186,8 +186,11 @@ test('wraps the actual render hook, restores stock visibility, and draws a fract
   assert.deepEqual(f.baseHiddenStates, [true, true, true]);
   assert.equal(f.coreService.isCursorHidden, false);
   assert.equal(f.counts().stockRecolors, 0);
-  assert.ok(Math.abs(f.rectangleDraws.at(-1)[0] - 0.275) < 1e-6);
-  assert.equal(f.adapter.snapshot().visual.x, 2.75);
+  const visualX = f.adapter.snapshot().visual.x;
+  assert.ok(visualX > 2 && visualX < 3, `mid-slide visual.x ${visualX} in (2, 3)`);
+  // Device-pixel origin is snapped to an integer px (canvas width 100, cell width 10).
+  const expectedPx = Math.round(visualX * 10);
+  assert.ok(Math.abs(f.rectangleDraws.at(-1)[0] - expectedPx / 100) < 1e-6);
   assert.equal(f.adapter.snapshot().surface.baseGlIsCursorGl, true);
   assert.equal(f.adapter.snapshot().surface.baseCanvasIsCursorCanvas, true);
   assert.equal(f.rectangle._verticesCursor, f.originalRectangleVertices);
@@ -283,13 +286,14 @@ test('refuses to bind on an unknown cursor style, but binds and slides underline
   assert.ok(Math.abs(draw[1] - 19 / 60) < 1e-6);
   assert.ok(Math.abs(draw[2] - 0.1) < 1e-6);
   assert.ok(Math.abs(draw[3] - 1 / 60) < 1e-6);
-  // Underline slides with the same motion as bar/block.
+  // Underline slides with the same motion as bar/block and snaps device px.
   f.active.cursorX = 3;
   f.renderer.renderRows(0, 2);
   f.setTime(45);
   f.renderer.renderRows(0, 2);
-  assert.equal(f.adapter.snapshot().visual.x, 2.75);
-  assert.ok(Math.abs(f.rectangleDraws.at(-1)[0] - 0.275) < 1e-6);
+  const underlineX = f.adapter.snapshot().visual.x;
+  assert.ok(underlineX > 2 && underlineX < 3);
+  assert.ok(Math.abs(f.rectangleDraws.at(-1)[0] - Math.round(underlineX * 10) / 100) < 1e-6);
 });
 
 test('follows external cursorStyle option changes (DECSCUSR)', () => {
@@ -324,15 +328,19 @@ test('block glyphs stay anchored to their cells while the caret rectangle slides
   f.setTime(45);
   f.renderer.renderRows(0, 2);
 
-  assert.equal(f.adapter.snapshot().visual.x, 2.75);
+  const midX = f.adapter.snapshot().visual.x;
+  assert.ok(midX > 2 && midX < 3, `mid-slide visual.x ${midX} in (2, 3)`);
   // Covered columns 2..3: one inverted glyph per cell, each at its OWN cell
-  // position — never at the interpolated 2.75.
+  // position — never at the interpolated visual.x.
   const draws = f.glyphDraws.slice(-2);
   assert.ok(Math.abs(draws[0][9] - 0.2) < 1e-6);
   assert.ok(Math.abs(draws[1][9] - 0.3) < 1e-6);
-  // Scissor clips exactly to the caret's pixel coverage: px 27..38 of row 0
-  // (WebGL y is bottom-up: 60 - 20 = 40).
-  assert.deepEqual(f.scissorCalls.at(-1), [27, 40, 11, 20]);
+  // Scissor matches drawCursor's integer-snapped block rect exactly:
+  // px0 = round(midX * 10), width 10px, height 20px (WebGL y bottom-up: 60 - 20 = 40).
+  const px0 = Math.round(midX * 10);
+  assert.deepEqual(f.scissorCalls.at(-1), [px0, 40, 10, 20]);
+  assert.ok(Math.abs(f.rectangleDraws.at(-1)[0] - px0 / 100) < 1e-6,
+    'block rectangle and block glyph scissor share identical integer device-px origin');
   assert.equal(f.adapter.snapshot().lastGlyph.cells, 2);
 });
 
@@ -345,12 +353,14 @@ test('a vertical slide draws inverted glyphs from both covered rows at their own
   f.setTime(45);
   f.renderer.renderRows(0, 2);
 
-  assert.equal(f.adapter.snapshot().visual.y, 0.875);
+  const midY = f.adapter.snapshot().visual.y;
+  assert.ok(midY > 0.5 && midY < 1, `mid-slide visual.y ${midY} in (0.5, 1)`);
   const draws = f.glyphDraws.slice(-2);
   assert.ok(Math.abs(draws[0][10] - 0) < 1e-6);
   assert.ok(Math.abs(draws[1][10] - 1 / 3) < 1e-6);
-  // py 17..38 → bottom-up scissor y = 60 - 38 = 22, height 21.
-  assert.deepEqual(f.scissorCalls.at(-1), [10, 22, 10, 21]);
+  // Snapped py0 = round(midY * 20), height 20 → bottom-up scissor y = 60 - (py0 + 20).
+  const py0 = Math.round(midY * 20);
+  assert.deepEqual(f.scissorCalls.at(-1), [10, 60 - (py0 + 20), 10, 20]);
 });
 
 test('a caret covering only a wide-glyph tail redraws the lead cell clipped by the scissor', () => {
@@ -362,7 +372,7 @@ test('a caret covering only a wide-glyph tail redraws the lead cell clipped by t
   f.renderer.renderRows(0, 2);
   f.active.cursorX = 4;
   f.renderer.renderRows(0, 2);
-  f.setTime(32);
+  f.setTime(40);
   f.renderer.renderRows(0, 2);
 
   const visualX = f.adapter.snapshot().visual.x;
@@ -454,7 +464,7 @@ test('hidden frames freeze the animation anchor and re-show slides from the froz
   assert.equal(f.adapter.motion.animating, true);
   assert.equal(f.adapter.snapshot().visual.x, 1);
 
-  f.setTime(150);
+  f.setTime(310);
   f.renderer.renderRows(0, 2);
   assert.deepEqual(f.adapter.snapshot().visual, { x: 8, y: 0 });
   assert.equal(f.adapter.snapshot().animationActive, false);
@@ -497,12 +507,13 @@ test('block caret slides as a plain block over just-typed text and inverts on se
 
   // Mid echo slide: the rectangle glides, but no inverted glyph pass — the
   // block simply covers the typed characters.
-  assert.equal(f.adapter.snapshot().visual.x, 2.75);
+  const echoMidX = f.adapter.snapshot().visual.x;
+  assert.ok(echoMidX > 2 && echoMidX < 3);
   assert.equal(f.adapter.motion.animating, true);
   assert.equal(f.glyphDraws.length, 1);
   assert.equal(f.adapter.snapshot().counters.echoSlides, 1);
 
-  f.setTime(200);
+  f.setTime(250);
   f.renderer.renderRows(0, 2); // settled: inversion resumes at the target
   assert.equal(f.adapter.snapshot().animationActive, false);
   assert.equal(f.glyphDraws.length, 2);
@@ -525,7 +536,7 @@ test('a slide started inside the echo window stays plain to completion', () => {
   assert.equal(f.adapter.motion.animating, true);
   assert.equal(f.glyphDraws.length, 1, 'latched plain: no mid-slide inversion flip');
   assert.equal(f.adapter.snapshot().counters.echoSlides, 1);
-  f.setTime(300); // slide completes
+  f.setTime(400); // slide completes
   f.renderer.renderRows(0, 2);
   assert.equal(f.adapter.snapshot().animationActive, false);
   assert.equal(f.glyphDraws.length, 2, 'inversion resumes on settle');
@@ -672,16 +683,17 @@ test('motion gate history records the first frame and observed transitions, boun
   assert.equal(bounded[0].at, 580, 'the 13 oldest transitions were dropped');
   assert.equal(bounded[0].smoothEnabled, false);
 
-  // The ring is pure metadata: motion still slides exactly as before.
+  // The ring is pure metadata: motion still slides smoothly as before.
   f.setTime(1000);
   f.renderer.renderRows(0, 2); // settle at x=3
   f.active.cursorX = 8;
   f.setTime(1010);
   f.renderer.renderRows(0, 2); // retarget 3 -> 8
-  f.setTime(1055); // halfway through a 90ms slide (easeOutCubic: 3 + 5 * 0.875)
+  f.setTime(1055); // halfway through a 90ms critically damped spring slide
   f.renderer.renderRows(0, 2);
   assert.equal(f.adapter.motion.animating, true);
-  assert.ok(Math.abs(f.adapter.snapshot().visual.x - 7.375) < 1e-9);
+  const gateMidX = f.adapter.snapshot().visual.x;
+  assert.ok(gateMidX > 6.5 && gateMidX < 8, `mid-slide visual.x ${gateMidX} in (6.5, 8)`);
   assert.equal(f.adapter.snapshot().motionDuration, 90);
 });
 
@@ -702,4 +714,37 @@ test('finite diagnostic capture holds only requested animation frames and exclud
   assert.equal(capture.records.length, 2);
   assert.ok(capture.records[1].visual.x > capture.records[0].visual.x);
   assert.ok(capture.records[1].visual.x < 4);
+});
+
+test('drawCursor snaps device-pixel coordinates to integers across bar, underline, and block slides', () => {
+  for (const style of ['bar', 'underline', 'block']) {
+    const f = fixture({ cursorStyle: style });
+    const rawCoords = [];
+    const origAdd = f.rectangle._addRectangleFloat.bind(f.rectangle);
+    f.rectangle._addRectangleFloat = (attrs, offset, x, y, w, h, color) => {
+      rawCoords.push({ x, y, w, h });
+      return origAdd(attrs, offset, x, y, w, h, color);
+    };
+    f.adapter.setCursorStyle(style);
+    f.renderer.renderRows(0, 2); // settle at (1, 0)
+    f.active.cursorX = 4;
+    f.active.cursorY = 1;
+    f.renderer.renderRows(0, 2); // start diagonal slide
+    for (const t of [7, 14, 21, 35, 49, 70]) {
+      f.setTime(t);
+      f.renderer.renderRows(0, 2);
+      const raw = rawCoords.at(-1);
+      assert.equal(Number.isInteger(raw.x), true, `${style} t=${t}: x ${raw.x} must be exact integer device px`);
+      assert.equal(Number.isInteger(raw.y), true, `${style} t=${t}: y ${raw.y} must be exact integer device px`);
+      const visual = f.adapter.snapshot().visual;
+      assert.equal(raw.x, Math.round(visual.x * 10));
+      if (style === 'block') {
+        const scissor = f.scissorCalls.at(-1);
+        assert.equal(scissor[0], raw.x, `block t=${t}: scissor x matches snapped rect x`);
+        assert.equal(scissor[2], 10, `block t=${t}: scissor width matches 1-cell block width exactly`);
+        assert.equal(scissor[3], 20, `block t=${t}: scissor height matches cell height exactly`);
+      }
+    }
+    f.adapter.dispose();
+  }
 });

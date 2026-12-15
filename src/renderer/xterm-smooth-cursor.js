@@ -598,6 +598,23 @@
         && classifyMergedRunEcho(target)) return 'echo';
       return 'nav';
     }
+
+    // Detects a pending split-frame alternate-buffer typing echo at the
+    // currently parked cell (frame k wrote the typed char at lastTarget with
+    // targetChanged === false; frame k+1 will move the cursor past it). When
+    // true, the intermediate frame must preserve the pre-write lastTargetRowText
+    // baseline so frame k+1 sees the real row delta instead of false 'nav'.
+    // Idle or non-matching row mutations return false so lastTargetRowText
+    // refreshes cleanly and never poisons a later navigation move.
+    function hasPendingSplitEchoAtLastTarget(at) {
+      if (lastTarget === null || lastTargetRowText === null) return false;
+      if (terminal.buffer.active.type !== 'alternate' || echoChunkBufferType !== 'alternate') return false;
+      const entry = echoChunkCells.get(lastTarget.y + ':' + lastTarget.x);
+      if (!entry || entry.epoch !== echoChunkEpoch) return false;
+      if (at - entry.at > ECHO_WRITE_BATCH_MS) return false;
+      pruneInputQueue();
+      return echoInputQueue.some(item => item.ch === entry.char);
+    }
     // Once a slide starts inside the echo window it stays plain for the whole
     // animation run, even when app retargets or blink freezes stretch it past
     // the window — no mid-slide plain/inversion flip.
@@ -1196,6 +1213,7 @@
       const targetChanged = !lastTarget || cursorBeforeBase.x !== lastTarget.x || cursorBeforeBase.y !== lastTarget.y;
       motion.duration = smoothEnabled && !isReducedMotion() ? duration : 0;
       noteMotionGate();
+      const snapped = snapBeforeNextDraw;
       if (snapBeforeNextDraw) {
         // Correctness snaps (initial frame, resize, scroll, focus, reduced
         // motion change, smooth toggle) still land immediately.
@@ -1232,14 +1250,19 @@
         trim(instrumentation.retargets, MAX_TIMESTAMPS);
       }
       lastTarget = { x: cursorBeforeBase.x, y: cursorBeforeBase.y };
-      // Vacated-row baseline for the NEXT retarget's row-delta check: the
-      // row text as drawn under the target now, captured after every
-      // drawable pass on the alternate buffer (the only buffer where
-      // classifyRichEcho consumes it) — never at retarget time, which would
-      // already include the new frame's parsing (kept private; the public
-      // snapshot target stays {x,y}).
-      lastTargetRowText = terminal.buffer.active.type === 'alternate'
-        ? protocolRowText(lastTarget.y) : null;
+      // Vacated-row baseline for the NEXT retarget's row-delta check on the
+      // alternate buffer. Preserve the pre-write baseline across an
+      // intermediate non-retargeting frame when a split-frame echo already
+      // wrote the parked cell for fresh matching printable input; otherwise
+      // refresh so idle non-echo row mutations never misclassify later nav.
+      const preserveSplitEchoRowText = !snapped
+        && !targetChanged
+        && cursorBeforeBase.software !== true
+        && hasPendingSplitEchoAtLastTarget(at);
+      if (!preserveSplitEchoRowText) {
+        lastTargetRowText = terminal.buffer.active.type === 'alternate'
+          ? protocolRowText(lastTarget.y) : null;
+      }
       const visual = motion.tick(at);
       lastDrawElapsedMs = motion.animating ? Math.max(0, at - motion.startedAt) : null;
       // Narrow scope: the caret may have been painted on a row that xterm did
@@ -1530,10 +1553,11 @@
       const widthCells = cursorStyle === 'bar' ? 1 : cursor.width;
       // Geometry mirrors the stock WebGL caret (addon-webgl cursor pass): bar
       // is cursorWidth device px at the cell's left edge, underline is 1 dpr
-      // high at the cell bottom, block fills the cursor cells. Only the
-      // rectangle interpolates; block glyphs are redrawn on their own cells.
-      let x = visual.x * cellWidth;
-      let y = visual.y * cellHeight;
+      // high at the cell bottom, block fills the cursor cells. Snap device-
+      // pixel origins to integers to eliminate 1px bar wobble and match
+      // drawBlockGlyph's integer gl.scissor coverage.
+      let x = Math.round(visual.x * cellWidth);
+      let y = Math.round(visual.y * cellHeight);
       let widthPx;
       let heightPx = cellHeight;
       if (cursorStyle === 'block') {
@@ -1541,7 +1565,7 @@
       } else if (cursorStyle === 'underline') {
         widthPx = cursor.width * cellWidth;
         heightPx = renderer._devicePixelRatio;
-        y = (visual.y + 1) * cellHeight - renderer._devicePixelRatio;
+        y = Math.round((visual.y + 1) * cellHeight - renderer._devicePixelRatio);
       } else {
         widthPx = renderer._devicePixelRatio * terminal.options.cursorWidth;
       }
@@ -1645,17 +1669,21 @@
       const cursorBackground = RGB_COLOR_MODE | (colors.cursor.rgba >>> 8 & 0x00ffffff);
       const cursorForeground = RGB_COLOR_MODE | (colors.cursorAccent.rgba >>> 8 & 0x00ffffff);
 
-      const firstCol = Math.max(0, Math.floor(visual.x));
-      const lastCol = Math.min(terminal.cols - 1, Math.ceil(visual.x + cursor.width) - 1);
-      const firstRow = Math.max(0, Math.floor(visual.y));
-      const lastRow = Math.min(terminal.rows - 1, Math.ceil(visual.y + 1) - 1);
-      // Clip rect in device pixels, expanded outward so rounding never cuts a
-      // covered cell short. WebGL scissor counts y upward from the bottom.
-      const px0 = Math.floor(visual.x * cellWidth);
-      const px1 = Math.ceil((visual.x + cursor.width) * cellWidth);
-      const py0 = Math.floor(visual.y * cellHeight);
-      const py1 = Math.ceil((visual.y + 1) * cellHeight);
+      // Clip rect in integer device pixels matching drawCursor's snapped block
+      // geometry. WebGL scissor counts y upward from the bottom.
+      const px0 = Math.round(visual.x * cellWidth);
+      const px1 = Math.round(px0 + cursor.width * cellWidth);
+      const py0 = Math.round(visual.y * cellHeight);
+      const py1 = Math.round(py0 + cellHeight);
       const scissor = [px0, renderer._canvas.height - py1, px1 - px0, py1 - py0];
+      const firstCol = cellWidth > 0 ? Math.max(0, Math.floor(px0 / cellWidth)) : Math.max(0, Math.floor(visual.x));
+      const lastCol = cellWidth > 0
+        ? Math.min(terminal.cols - 1, Math.ceil(px1 / cellWidth) - 1)
+        : Math.min(terminal.cols - 1, Math.ceil(visual.x + cursor.width) - 1);
+      const firstRow = cellHeight > 0 ? Math.max(0, Math.floor(py0 / cellHeight)) : Math.max(0, Math.floor(visual.y));
+      const lastRow = cellHeight > 0
+        ? Math.min(terminal.rows - 1, Math.ceil(py1 / cellHeight) - 1)
+        : Math.min(terminal.rows - 1, Math.ceil(visual.y + 1) - 1);
 
       scratchGlyphVertices.attributes.fill(0);
       scratchGlyphVertices.attributesBuffers[0].fill(0);
