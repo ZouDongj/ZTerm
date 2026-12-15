@@ -299,6 +299,7 @@ function _disposeTerminal(owner, explicitTerm) {
     }
     if (!term) return;
     term._ztermDisposed = true;
+    _clearPendingLiveWrites(term);
     _releaseSearchOwner(term);
     _clearTerminalTimers(term);
     try {
@@ -1377,6 +1378,7 @@ function _sendInputForTerm(term, data) {
 // fires after a migration must address the terminal's CURRENT backend, and a
 // wrapper whose backend id is still pending sends nothing.
 function _sendResizeForTerm(term, cols, rows) {
+    if (!term || term._ztermReplayPending || term._ztermNeedsPostReplayFit) return;
     const resolved = _resolveTermOwner(term);
     if (!resolved) return;
     const owner = resolved.owner;
@@ -1593,6 +1595,259 @@ function _referenceViewportSize(excludeTab) {
     return null;
 }
 
+// Bounded FIFO live-write queue active only while a multi-segment restore
+// replay still has later segments to enqueue. Prevents live output, buffered
+// early bytes, or SSH status banners from interleaving between replay segments
+// in xterm's async WriteBuffer.
+const MAX_PENDING_LIVE_WRITES = 4096;
+const MAX_PENDING_LIVE_WRITE_CHARS = 1048576;
+const MAX_PENDING_OVERFLOW_CBS = 256;
+
+function _clearPendingLiveWrites(term) {
+    if (!term) return;
+    term._ztermReplayQueueing = false;
+    term._ztermPendingLiveWrites = null;
+    term._ztermPendingLiveWriteChars = 0;
+    term._ztermPendingOverflowCbs = null;
+    term._ztermPendingLiveWriteOverflowed = false;
+}
+
+// Retain bounded callbacks from evicted overflow entries so parser watermarks
+// (softwareCaretPort), background unread tracking, and diagnostics stay paired
+// without unbounded growth under pathological floods.
+function _recordPendingOverflowCb(term, cb) {
+    if (typeof cb !== 'function') return;
+    if (!Array.isArray(term._ztermPendingOverflowCbs)) {
+        term._ztermPendingOverflowCbs = [cb];
+        return;
+    }
+    const list = term._ztermPendingOverflowCbs;
+    if (list.length < MAX_PENDING_OVERFLOW_CBS) {
+        list.push(cb);
+    } else {
+        // Keep the earliest callbacks intact and always preserve the very
+        // latest evicted callback so monotonic watermarks advance completely.
+        list[list.length - 1] = cb;
+    }
+}
+
+// Advance past a leading lone low surrogate and partial first line after
+// overflow truncation/eviction so surviving output never starts mid-token.
+function _alignPendingOverflowHead(text) {
+    if (typeof text !== 'string' || !text) return '';
+    let next = text;
+    const first = next.charCodeAt(0);
+    if (first >= 0xDC00 && first <= 0xDFFF) next = next.slice(1);
+    const nl = next.indexOf('\n');
+    if (nl >= 0 && nl < next.length - 1) next = next.slice(nl + 1);
+    return next;
+}
+
+function _trimPendingOversizedChunk(text, targetCap) {
+    if (typeof text !== 'string' || !text) return '';
+    if (typeof _trimContentTail === 'function') {
+        return _trimContentTail(text, targetCap).text;
+    }
+    return text.length > targetCap ? _alignPendingOverflowHead(text.slice(-targetCap)) : text;
+}
+
+function _flushPendingLiveWrites(term) {
+    const queued = term && term._ztermPendingLiveWrites;
+    const overflowCbs = term && term._ztermPendingOverflowCbs;
+    const overflowed = !!(term && term._ztermPendingLiveWriteOverflowed);
+    if (term) {
+        term._ztermPendingLiveWrites = null;
+        term._ztermPendingLiveWriteChars = 0;
+        term._ztermPendingOverflowCbs = null;
+        term._ztermPendingLiveWriteOverflowed = false;
+        term._ztermReplayQueueing = false;
+    }
+    if (!term || _isTermDisposed(term)) return;
+    if (overflowCbs && overflowCbs.length > 0) {
+        const runOverflow = () => {
+            if (_isTermDisposed(term)) return;
+            for (let i = 0; i < overflowCbs.length; i++) {
+                try { overflowCbs[i](); } catch (e) {}
+            }
+        };
+        try { term.write('', runOverflow); } catch (e) {}
+    }
+    if (!queued || queued.length === 0) return;
+    for (let i = 0; i < queued.length; i++) {
+        const item = queued[i];
+        if (_isTermDisposed(term)) break;
+        const payload = (i === 0 && overflowed) ? ('\x1b[0m' + item.data) : item.data;
+        try { term.write(payload, item.cb); } catch (e) {}
+    }
+}
+
+function _writeOrQueueTerm(term, data, cb) {
+    if (!term || _isTermDisposed(term)) return;
+    if (term._ztermReplayQueueing) {
+        if (!Array.isArray(term._ztermPendingLiveWrites)) {
+            term._ztermPendingLiveWrites = [];
+            term._ztermPendingLiveWriteChars = 0;
+        }
+        const text = typeof data === 'string' ? data : String(data ?? '');
+        const queue = term._ztermPendingLiveWrites;
+        const last = queue.length > 0 ? queue[queue.length - 1] : null;
+        if (last && !last.cb && !cb) {
+            last.data += text;
+        } else {
+            queue.push({ data: text, cb });
+        }
+        term._ztermPendingLiveWriteChars = (term._ztermPendingLiveWriteChars || 0) + text.length;
+        let evicted = false;
+        while (queue.length > 1 && (queue.length > MAX_PENDING_LIVE_WRITES || term._ztermPendingLiveWriteChars > MAX_PENDING_LIVE_WRITE_CHARS)) {
+            const dropped = queue.shift();
+            term._ztermPendingLiveWriteChars = Math.max(0, term._ztermPendingLiveWriteChars - dropped.data.length);
+            _recordPendingOverflowCb(term, dropped.cb);
+            evicted = true;
+        }
+        if (queue.length === 1 && queue[0].data.length > MAX_PENDING_LIVE_WRITE_CHARS) {
+            const trimmed = _trimPendingOversizedChunk(queue[0].data, Math.floor(MAX_PENDING_LIVE_WRITE_CHARS / 2));
+            queue[0].data = trimmed;
+            term._ztermPendingLiveWriteChars = trimmed.length;
+            term._ztermPendingLiveWriteOverflowed = true;
+        } else if (evicted && queue.length > 0) {
+            const prevLen = queue[0].data.length;
+            const aligned = _alignPendingOverflowHead(queue[0].data);
+            queue[0].data = aligned;
+            term._ztermPendingLiveWriteChars = Math.max(0, term._ztermPendingLiveWriteChars - (prevLen - aligned.length));
+            term._ztermPendingLiveWriteOverflowed = true;
+        }
+        return;
+    }
+    term.write(data, cb);
+}
+
+// Build a single- or multi-segment replay plan for a restoring tab. Delegates
+// to `buildReplayPlan` (restore-content.js) with a safe fallback for minimal
+// VM harnesses that omit restore-content.js.
+function _buildTerminalReplayPlan(tab, viewportSize, charWidth) {
+    if (!_settingsConfig.restoreLocalContent || !tab || !tab._contentBuffer) return null;
+    if (typeof buildReplayPlan === 'function') {
+        return buildReplayPlan({
+            content: tab._contentBuffer,
+            savedCols: tab._contentCols,
+            savedRows: tab._contentRows,
+            savedSegments: tab._contentColSegments,
+            viewportCols: viewportSize?.cols,
+            viewportRows: viewportSize?.rows,
+            charWidth,
+        });
+    }
+    if (typeof replayPayload !== 'function') return null;
+    const replay = replayPayload(tab._contentBuffer);
+    if (!replay) return { cols: null, rows: null, segments: [], needsViewportCols: false, needsViewportRows: false };
+    const savedCols = typeof normalizeReplayCols === 'function'
+        ? normalizeReplayCols(tab._contentCols)
+        : (Number.isInteger(tab._contentCols) && tab._contentCols >= 2 ? tab._contentCols : null);
+    const savedRows = typeof normalizeReplayRows === 'function'
+        ? normalizeReplayRows(tab._contentRows)
+        : (Number.isInteger(tab._contentRows) && tab._contentRows >= 1 ? tab._contentRows : null);
+    const resolved = typeof resolveReplayDimensions === 'function'
+        ? resolveReplayDimensions({
+            savedCols,
+            savedRows,
+            viewportCols: viewportSize?.cols,
+            viewportRows: viewportSize?.rows,
+            replay,
+            charWidth,
+        })
+        : { cols: savedCols || viewportSize?.cols || null, rows: savedRows || viewportSize?.rows || null };
+    return {
+        cols: resolved.cols,
+        rows: resolved.rows,
+        segments: [{ text: replay, cols: resolved.cols }],
+        needsViewportCols: savedCols === null,
+        needsViewportRows: savedRows === null,
+    };
+}
+
+// Run a single- or multi-segment restore replay plan. Single-segment plans
+// write directly in one pass; multi-segment plans chain `term.resize(seg.cols)`
+// through xterm's WriteBuffer callbacks so each segment parses at its exact
+// captured column width while live writes queue in FIFO order until the final
+// segment is enqueued.
+function _runReplayPlan(term, plan, onReplayDone) {
+    const segments = plan && Array.isArray(plan.segments) ? plan.segments : [];
+    if (!term || segments.length === 0) return false;
+    term._ztermReplayPending = true;
+    term._ztermNeedsPostReplayFit = true;
+
+    const finishDone = () => {
+        term._ztermReplayPending = false;
+        onReplayDone();
+    };
+
+    if (segments.length === 1) {
+        try {
+            term.write(segments[0].text, finishDone);
+        } catch (e) {
+            term._ztermReplayPending = false;
+            try { onReplayDone(); } catch (e2) {}
+        }
+        return true;
+    }
+
+    term._ztermReplayQueueing = true;
+    term._ztermPendingLiveWrites = [];
+    term._ztermPendingLiveWriteChars = 0;
+    term._ztermPendingOverflowCbs = null;
+    term._ztermPendingLiveWriteOverflowed = false;
+
+    const hadOwnDispose = Object.prototype.hasOwnProperty.call(term, 'dispose');
+    const origDispose = typeof term.dispose === 'function' ? term.dispose : null;
+    const restoreDispose = () => {
+        if (!origDispose || term.dispose !== guardedDispose) return;
+        if (hadOwnDispose) term.dispose = origDispose;
+        else delete term.dispose;
+    };
+    const guardedDispose = function (...args) {
+        _clearPendingLiveWrites(term);
+        term._ztermReplayPending = false;
+        restoreDispose();
+        return origDispose.apply(this, args);
+    };
+    if (origDispose) term.dispose = guardedDispose;
+
+    const abortReplay = () => {
+        restoreDispose();
+        term._ztermReplayPending = false;
+        try { onReplayDone(); } catch (e2) {}
+        _flushPendingLiveWrites(term);
+    };
+
+    const writeSegment = (idx) => {
+        if (_isTermDisposed(term)) {
+            restoreDispose();
+            _clearPendingLiveWrites(term);
+            term._ztermReplayPending = false;
+            return;
+        }
+        const seg = segments[idx];
+        try {
+            if (idx > 0 && seg.cols && seg.cols !== term.cols) {
+                term.resize(seg.cols, term.rows);
+            }
+            if (idx === segments.length - 1) {
+                restoreDispose();
+                term._ztermReplayQueueing = false;
+                term.write(seg.text, finishDone);
+                _flushPendingLiveWrites(term);
+            } else {
+                term.write(seg.text, () => writeSegment(idx + 1));
+            }
+        } catch (e) {
+            abortReplay();
+        }
+    };
+
+    writeSegment(0);
+    return true;
+}
+
 // ── Terminal wiring (shared by PTY and SSH) ──
 function wireTerminal(tab, tabId) {
     tab.tabId = tabId;
@@ -1612,31 +1867,27 @@ function wireTerminal(tab, tabId) {
     }
     document.getElementById('main-area').appendChild(wrap);
 
-    const replay = (_settingsConfig.restoreLocalContent && tab._contentBuffer)
-        ? replayPayload(tab._contentBuffer)
-        : '';
     const termOpts = _buildTerminalOptions();
     const wcwidthFn = typeof window !== 'undefined' ? window.__unicodeWidth?.wcwidth : undefined;
-    const savedReplayCols = typeof normalizeReplayCols === 'function'
-        ? normalizeReplayCols(tab._contentCols)
-        : (Number.isInteger(tab._contentCols) && tab._contentCols >= 2 ? tab._contentCols : null);
-    const savedReplayRows = typeof normalizeReplayRows === 'function'
-        ? normalizeReplayRows(tab._contentRows)
-        : (Number.isInteger(tab._contentRows) && tab._contentRows >= 1 ? tab._contentRows : null);
-    if (replay) {
-        const refSize = (!savedReplayCols || !savedReplayRows) ? _referenceViewportSize(tab) : null;
-        const replaySize = typeof resolveReplayDimensions === 'function'
-            ? resolveReplayDimensions({
-                savedCols: savedReplayCols,
-                savedRows: savedReplayRows,
-                viewportCols: refSize?.cols,
-                viewportRows: refSize?.rows,
-                replay,
-                charWidth: wcwidthFn,
-            })
-            : { cols: savedReplayCols || refSize?.cols || null, rows: savedReplayRows || refSize?.rows || null };
-        if (replaySize.cols) termOpts.cols = replaySize.cols;
-        if (replaySize.rows) termOpts.rows = replaySize.rows;
+    let replayPlan = null;
+    if (_settingsConfig.restoreLocalContent && tab._contentBuffer) {
+        const savedReplayCols = typeof normalizeReplayCols === 'function'
+            ? normalizeReplayCols(tab._contentCols)
+            : (Number.isInteger(tab._contentCols) && tab._contentCols >= 2 ? tab._contentCols : null);
+        const savedReplayRows = typeof normalizeReplayRows === 'function'
+            ? normalizeReplayRows(tab._contentRows)
+            : (Number.isInteger(tab._contentRows) && tab._contentRows >= 1 ? tab._contentRows : null);
+        const normSavedSegs = typeof normalizeColSegments === 'function'
+            ? normalizeColSegments(tab._contentColSegments, tab._contentBuffer.length)
+            : [];
+        const hasUntrackedPrefix = normSavedSegs.length > 0 && normSavedSegs[0].offset > 0;
+        const needRefSize = hasUntrackedPrefix || (!savedReplayCols && normSavedSegs.length === 0) || !savedReplayRows;
+        const refSize = needRefSize ? _referenceViewportSize(tab) : null;
+        replayPlan = _buildTerminalReplayPlan(tab, refSize, wcwidthFn);
+        if (replayPlan && replayPlan.segments.length > 0) {
+            if (replayPlan.cols) termOpts.cols = replayPlan.cols;
+            if (replayPlan.rows) termOpts.rows = replayPlan.rows;
+        }
     }
 
     const term = new Terminal(termOpts);
@@ -1651,30 +1902,25 @@ function wireTerminal(tab, tabId) {
     _wireSearchAddon(term, searchAddon);
 
     term.open(inner);
-    // For a visible tab restoring legacy scrollback without stored dimensions,
-    // adopt the live viewport grid synchronously before writing replay bytes
-    // (term.open() has already measured cell dimensions) without narrowing
-    // below stored or inferred in-place redraw columns.
-    if (replay && (!savedReplayCols || !savedReplayRows)
+    // For a visible tab restoring scrollback missing saved width/height (legacy
+    // saves or untracked legacy prefix), adopt the live viewport grid
+    // synchronously before writing replay bytes without narrowing below stored
+    // or inferred in-place redraw columns.
+    if (replayPlan && replayPlan.segments.length > 0
+        && (replayPlan.needsViewportCols || replayPlan.needsViewportRows)
         && inner.clientWidth > 0 && inner.clientHeight > 0
         && fitAddon && typeof fitAddon.proposeDimensions === 'function') {
         try {
             const proposed = fitAddon.proposeDimensions();
             if (proposed && proposed.cols >= 2 && proposed.rows >= 1) {
-                const liveReplaySize = typeof resolveReplayDimensions === 'function'
-                    ? resolveReplayDimensions({
-                        savedCols: savedReplayCols,
-                        savedRows: savedReplayRows,
-                        viewportCols: proposed.cols,
-                        viewportRows: proposed.rows,
-                        replay,
-                        charWidth: wcwidthFn,
-                    })
-                    : { cols: savedReplayCols || proposed.cols, rows: savedReplayRows || proposed.rows };
-                const targetCols = liveReplaySize.cols || term.cols;
-                const targetRows = liveReplaySize.rows || term.rows;
-                if (targetCols !== term.cols || targetRows !== term.rows) {
-                    term.resize(targetCols, targetRows);
+                const livePlan = _buildTerminalReplayPlan(tab, proposed, wcwidthFn);
+                if (livePlan && livePlan.segments.length > 0) {
+                    replayPlan = livePlan;
+                    const targetCols = replayPlan.cols || term.cols;
+                    const targetRows = replayPlan.rows || term.rows;
+                    if (targetCols !== term.cols || targetRows !== term.rows) {
+                        term.resize(targetCols, targetRows);
+                    }
                 }
             }
         } catch (e) {}
@@ -1709,12 +1955,14 @@ function wireTerminal(tab, tabId) {
 
     term.onResize(({ cols, rows }) => {
         if (_isTermDisposed(term)) return;
+        // Intermediate resizes during segmented replay must never leak to pty-resize.
+        if (term._ztermReplayPending) return;
         if (TabManager._maximizing) return;
         if (TabManager._layoutTime && (Date.now() - TabManager._layoutTime) < 300) return;
         clearTimeout(term._ztermResizeDebounceTimer);
         term._ztermResizeDebounceTimer = setTimeout(() => {
             term._ztermResizeDebounceTimer = null;
-            if (_isTermDisposed(term)) return;
+            if (_isTermDisposed(term) || term._ztermReplayPending) return;
             // Owner resolved at FIRE time: the terminal may have migrated to
             // another wrapper during the debounce window, and a closure-captured
             // tabId would send the size to a dead or foreign session
@@ -1781,12 +2029,8 @@ function wireTerminal(tab, tabId) {
     });
 
     let historyReplay = false;
-    if (replay) {
-        historyReplay = true;
-        term._ztermReplayPending = true;
-        term._ztermNeedsPostReplayFit = true;
+    if (replayPlan && replayPlan.segments.length > 0) {
         const onReplayDone = () => {
-            term._ztermReplayPending = false;
             if (_isTermDisposed(term)) return;
             const resolved = _resolveTermOwner(term);
             if (!resolved) return;
@@ -1800,22 +2044,20 @@ function wireTerminal(tab, tabId) {
             }
             if (owner.fitAddon) _fitTermSync(term, owner.fitAddon, parentEl);
         };
-        try {
-            term.write(replay, onReplayDone);
-        } catch (e) {
-            term._ztermReplayPending = false;
-        }
+        historyReplay = _runReplayPlan(term, replayPlan, onReplayDone);
     }
 
-    // Both writes share xterm's ordered queue. History is display-only, so
-    // live input remains usable while it parses and live output follows it.
+    // Both writes share xterm's ordered queue (and multi-segment replays hold
+    // live writes in FIFO order until the final segment enters WriteBuffer).
+    // History is display-only, so live input remains usable while it parses
+    // and live output follows it.
     if (ptyBuffers[tabId]) {
         const pending = ptyBuffers[tabId];
         delete ptyBuffers[tabId];
         if (typeof _writeBufferedOutput === 'function') {
             _writeBufferedOutput(tab, tab, pending, { conservative: historyReplay });
         } else {
-            term.write(pending);
+            _writeOrQueueTerm(term, pending);
         }
     }
 
@@ -2014,13 +2256,14 @@ function wireTerminalToPane(tab, pane) {
 
     term.onResize(({ cols, rows }) => {
         if (_isTermDisposed(term)) return;
+        if (term._ztermReplayPending) return;
         if (TabManager._maximizing) return;
         // Intermediate sizes during the split layout animation (200ms) are not sent; send once the animation has settled
         if (TabManager._layoutTime && (Date.now() - TabManager._layoutTime) < 300) return;
         clearTimeout(term._ztermResizeDebounceTimer);
         term._ztermResizeDebounceTimer = setTimeout(() => {
             term._ztermResizeDebounceTimer = null;
-            if (_isTermDisposed(term)) return;
+            if (_isTermDisposed(term) || term._ztermReplayPending) return;
             // Owner resolved at FIRE time: extract/drag migration may have moved
             // this terminal onto another wrapper during the debounce window
             _sendResizeForTerm(term, cols, rows);

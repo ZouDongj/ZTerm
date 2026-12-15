@@ -1063,9 +1063,14 @@ function saveTerminal() {
 
     TabManager.tabs.forEach(t => {
         if (!restoreLocalContent) {
-            if (t._contentBuffer) t._contentBuffer = '';
-            t._contentCols = 0;
-            t._contentRows = 0;
+            if (typeof clearTabCapture === 'function') {
+                clearTabCapture(t);
+            } else {
+                t._contentBuffer = '';
+                delete t._contentCols;
+                delete t._contentRows;
+                delete t._contentColSegments;
+            }
         }
         if (t.term) {
             t.term.options.cursorBlink = cursorBlink;
