@@ -24,28 +24,64 @@ test('first target is positioned immediately with zero velocity', () => {
     assert.deepEqual(motion.velocity, { x: 0, y: 0 });
 });
 
-test('adjacent movement interpolates monotonically, reaches ~98.3% at 90ms, and settles cleanly', () => {
+test('adjacent movement from rest launches snappily (~27%/49% at 120Hz, ~49%/77% at 60Hz) with zero overshoot and clean settle', () => {
+    const omega = _springOmega(90);
     const motion = new SmoothCursorMotion({ duration: 90 });
     motion.reposition(0, 0, 0);
     motion.setTarget(1, 0, 0);
+    // Rest-launch initializes moving axis to v0 = -0.5 * omega * e0 and keeps stationary axis exact +0.
+    assert.ok(Math.abs(motion.vx - 0.5 * omega) < 1e-9, `rest-launch vx=${motion.vx}`);
+    assert.equal(Object.is(motion.vy, 0), true, 'stationary axis stays +0');
+
+    // 120Hz frame 1 (~8.33ms -> ~27%) and frame 2 / 60Hz frame 1 (~16.67ms -> ~49%)
+    // and 60Hz frame 2 (~33.33ms -> ~77%).
+    const closedForm = dtMs => {
+        const wt = omega * (dtMs / 1000);
+        return 1 - Math.exp(-wt) * (1 + 0.5 * wt);
+    };
+    const f120_1 = motion.tick(1000 / 120);
+    assert.ok(Math.abs(f120_1.x - closedForm(1000 / 120)) < 1e-9);
+    assert.ok(f120_1.x > 0.25 && f120_1.x < 0.29, `120Hz frame 1 ~27%: ${f120_1.x}`);
+
+    const f120_2 = motion.tick(2000 / 120);
+    assert.ok(Math.abs(f120_2.x - closedForm(2000 / 120)) < 1e-9);
+    assert.ok(f120_2.x > 0.47 && f120_2.x < 0.51, `120Hz frame 2 / 60Hz frame 1 ~49%: ${f120_2.x}`);
+
+    const f60_2 = motion.tick(2000 / 60);
+    assert.ok(Math.abs(f60_2.x - closedForm(2000 / 60)) < 1e-9);
+    assert.ok(f60_2.x > 0.75 && f60_2.x < 0.79, `60Hz frame 2 ~77%: ${f60_2.x}`);
+
+    // Within ~60ms remaining error is below 0.5px on a 9px cell (~0.055 cells).
+    const at60 = motion.tick(60);
+    assert.ok(1 - at60.x < 0.5 / 9, `sub-0.5px remaining error at 60ms: ${1 - at60.x}`);
+
+    // At 90ms: exact closed-form 1 - 4*exp(-6) (~99.01%), then settles cleanly.
+    const at90 = motion.tick(90);
+    assert.ok(Math.abs(at90.x - (1 - 4 * Math.exp(-6))) < 1e-6, `exact ~99.01% at durationMs: ${at90.x}`);
+    const settled = motion.tick(110);
+    assert.deepEqual(settled, { x: 1, y: 0 });
+    assert.equal(motion.animating, false);
+    assert.deepEqual(motion.velocity, { x: 0, y: 0 });
+
+    // Fine sweep proves strictly monotonic progress and 0.000% overshoot.
+    const sweep = new SmoothCursorMotion({ duration: 90 });
+    sweep.reposition(0, 0, 0);
+    sweep.setTarget(1, 0, 0);
     let prev = 0;
-    for (let t = 7; t <= 160; t += 7) {
-        const p = motion.tick(t);
+    for (let t = 1; t <= 160; t += 1) {
+        const p = sweep.tick(t);
         assert.ok(p.x >= prev, `monotonic progress at t=${t}: ${p.x} >= ${prev}`);
         assert.ok(p.x <= 1, `zero overshoot at t=${t}: ${p.x} <= 1`);
         prev = p.x;
     }
-    const motion2 = new SmoothCursorMotion({ duration: 90 });
-    motion2.reposition(0, 0, 0);
-    motion2.setTarget(1, 0, 0);
-    const mid = motion2.tick(45);
-    assert.ok(mid.x > 0.5 && mid.x < 1, `midpoint progress ${mid.x}`);
-    const at90 = motion2.tick(90);
-    assert.ok(Math.abs(at90.x - (1 - 7 * Math.exp(-6))) < 1e-6, 'exact critically damped ~98.26% at durationMs');
-    const settled = motion2.tick(110);
-    assert.deepEqual(settled, { x: 1, y: 0 });
-    assert.equal(motion2.animating, false);
-    assert.deepEqual(motion2.velocity, { x: 0, y: 0 });
+
+    // Diagonal rest-launch stays collinear across both moving axes with zero overshoot.
+    const diag = new SmoothCursorMotion({ duration: 90 });
+    diag.reposition(0, 0, 0);
+    diag.setTarget(2, 1, 0);
+    const dp = diag.tick(1000 / 120);
+    assert.ok(Math.abs(dp.x - 2 * dp.y) < 1e-9, `collinear diagonal launch: (${dp.x}, ${dp.y})`);
+    assert.ok(dp.x <= 2 && dp.y <= 1);
 });
 
 test('large cursor jumps are immediate and reset velocity to zero', () => {
@@ -59,17 +95,21 @@ test('large cursor jumps are immediate and reset velocity to zero', () => {
     assert.deepEqual(motion.velocity, { x: 0, y: 0 });
 });
 
-test('new target carries live C1 velocity on key repeat without velocity spikes or overshoot', () => {
+test('new target carries live C1 velocity on key repeat without rest-launch reset or overshoot', () => {
+    const omega = _springOmega(90);
     const motion = new SmoothCursorMotion({ duration: 90 });
     motion.reposition(0, 0, 0);
     motion.setTarget(1, 0, 0);
     const before = { ...motion.tick(30) };
     const vxBefore = motion.vx;
     assert.ok(vxBefore > 0, 'live velocity before retarget');
+    assert.equal(motion.animating, true);
     motion.setTarget(2, 0, 30);
     assert.deepEqual(motion.from, before);
-    // Remaining distance > 1 cell and vxBefore < omega * |e0|: exact C1 continuity.
+    // Mid-flight retarget preserves exact live C1 velocity instead of re-applying rest-launch.
     assert.ok(Math.abs(motion.vx - vxBefore) < 1e-9, 'C1 velocity preserved across retarget');
+    const hypotheticalRestLaunch = -0.5 * omega * (before.x - 2);
+    assert.ok(Math.abs(motion.vx - hypotheticalRestLaunch) > 1, 'mid-flight retarget did not apply rest launch');
     // Sample finely through settle: strictly monotonic, 0.000% overshoot past x=2.
     let prevX = before.x;
     for (let t = 31; t <= 280; t += 1) {
@@ -80,6 +120,10 @@ test('new target carries live C1 velocity on key repeat without velocity spikes 
     }
     assert.deepEqual(motion.position, { x: 2, y: 0 });
     assert.equal(motion.animating, false);
+
+    // Once settled (after an idle gap), the next tap starts from rest with snappy launch velocity.
+    motion.setTarget(3, 0, 500);
+    assert.ok(Math.abs(motion.vx - 0.5 * omega) < 1e-9, 'post-settle tap resumes rest-launch velocity');
 });
 
 test('no-overshoot velocity clamp prevents overshoot when retargeting close ahead or on an aligned axis', () => {

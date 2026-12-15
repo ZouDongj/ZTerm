@@ -180,6 +180,8 @@
       const viewportY = finite(active?.viewportY, terminal._core?.buffer?.ydisp);
       const baseY = finite(active?.baseY, terminal._core?.buffer?.ybase);
       return {
+        active: active || null,
+        coreActive: terminal._core?.buffers?.active || null,
         type: active?.type || 'normal',
         viewportY,
         baseY,
@@ -1223,6 +1225,8 @@
         && cursorBeforeBase.y === lastTarget.y;
       const currentBuf = bufferGeometrySnapshot();
       const bufferSame = lastCleanBufferState !== null
+        && currentBuf.active === lastCleanBufferState.active
+        && currentBuf.coreActive === lastCleanBufferState.coreActive
         && currentBuf.type === lastCleanBufferState.type
         && currentBuf.viewportY === lastCleanBufferState.viewportY
         && currentBuf.baseY === lastCleanBufferState.baseY

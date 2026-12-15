@@ -4,10 +4,15 @@
 const _smoothCursorRoot = typeof globalThis !== 'undefined' ? globalThis : this;
 
 // Critically damped (zeta = 1) spring calibration:
-// omega0 = 6.0 / (durationMs / 1000) reaches 1 - 7*exp(-6) ~= 98.26% at
-// durationMs (~66.67 rad/s at 90ms) with zero overshoot, and settles cleanly
-// once position/velocity fall below the sub-pixel thresholds or at the hard cap.
+// omega0 = 6.0 / (durationMs / 1000) (~66.67 rad/s at 90ms). From rest, each
+// moving axis launches with v0 = -0.5 * omega0 * e0 (well inside the
+// |v0| <= omega0 * |e0| zero-overshoot bound), matching easeOutCubic's snappy
+// single-step launch (~27%/49% at 120Hz frame 1/2, ~49%/77% at 60Hz, <0.5px
+// by ~60ms) while preserving exact C1 live velocity handoff on mid-flight
+// retargets. Settles cleanly once position/velocity fall below sub-pixel
+// thresholds or at the hard cap.
 const SPRING_OMEGA_FACTOR = 6.0;
+const SPRING_REST_LAUNCH_RATIO = 0.5;
 const SPRING_SETTLE_POS_EPS = 0.01;
 const SPRING_SETTLE_VEL_EPS = 0.5;
 const SPRING_HARD_CAP_MULTIPLIER = 2.5;
@@ -121,8 +126,13 @@ class SmoothCursorMotion {
             this.animating = false;
         } else {
             const omega = _springOmega(duration);
-            const vx0 = _clampSpringVelocity(this.from.x - target.x, this.velocity.x, omega);
-            const vy0 = _clampSpringVelocity(this.from.y - target.y, this.velocity.y, omega);
+            const ex = this.from.x - target.x;
+            const ey = this.from.y - target.y;
+            const fromRest = !this.animating && this.velocity.x === 0 && this.velocity.y === 0;
+            const rawVx = fromRest ? -SPRING_REST_LAUNCH_RATIO * omega * ex : this.velocity.x;
+            const rawVy = fromRest ? -SPRING_REST_LAUNCH_RATIO * omega * ey : this.velocity.y;
+            const vx0 = _clampSpringVelocity(ex, rawVx, omega);
+            const vy0 = _clampSpringVelocity(ey, rawVy, omega);
             this._initialVelocity = { x: vx0, y: vy0 };
             this.velocity = { x: vx0, y: vy0 };
             this.animating = true;

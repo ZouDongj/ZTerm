@@ -935,3 +935,127 @@ test('cursor-scope vertical slide replays cleanly from cached VBO across row tra
     h.adapter.dispose();
   }
 });
+
+for (const mode of ['alternate-buffer-switch', 'same-type-buffer-swap']) {
+  test(`bufferSame invalidation: ${mode} falls back to full render even when _baseDirty stays false`, () => {
+    const h = createRealWebglHarness({ cols: 12, rows: 4, cursorStyle: 'bar', renderScope: 'cursor' });
+    try {
+      // Prime clean base and start a slide so a pure continuation is queued.
+      h.renderService.refreshRows(0, 3, false);
+      h.drainNextVsync();
+      h.active.cursorX = 4;
+      h.renderService.refreshRows(0, 0, false);
+      h.setTime(10);
+      h.drainNextVsync();
+      assert.equal(h.adapter.motion.animating, true);
+
+      // Positive control: cached replay works before the buffer identity switches.
+      h.setTime(18);
+      h.drainNextVsync();
+      assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses, 1);
+      assert.equal(h.renderer._baseDirty, false, 'precondition: renderer _baseDirty is false');
+      assert.equal(h.rafQueue.length, 1);
+
+      const glyphVbo = h.glyphRenderer._attributesBuffer;
+      const cachedBefore = h.adapter.snapshot().counters.cachedBaseDrawPasses;
+      const updateBefore = h.getUpdateModelCalls();
+      const glyphUploadsBefore = h.countUploadsFor(glyphVbo);
+
+      // Mutate backing cell so _updateModel produces a VBO diff, then swap buffer.active
+      // identity WITHOUT marking renderer._baseDirty or calling refreshRows(false).
+      h.grid[0][0].code = 90;
+      h.grid[0][0].chars = 'Z';
+      const replacementBuffer = {
+        ...h.active,
+        type: mode === 'alternate-buffer-switch' ? 'alternate' : h.active.type,
+      };
+      h.terminal.buffer.active = replacementBuffer;
+      h.terminal._core.buffers.active = replacementBuffer;
+      assert.equal(h.renderer._baseDirty, false, 'renderer._baseDirty stayed false across buffer identity swap');
+
+      h.setTime(28);
+      assert.equal(h.drainNextVsync(), 1);
+      assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses, cachedBefore,
+        `${mode}: bufferSame must reject cached replay`);
+      assert.ok(h.getUpdateModelCalls() > updateBefore, `${mode}: full _updateModel ran`);
+      assert.ok(h.countUploadsFor(glyphVbo) > glyphUploadsBefore, `${mode}: glyph VBO re-uploaded`);
+    } finally {
+      h.adapter.dispose();
+    }
+  });
+}
+
+test('cursorDrawable() respects movement-aware blink hold during clearSoftwareVisual stale-row repaint', () => {
+  const h = createRealWebglHarness({ cols: 12, rows: 4, cursorStyle: 'bar', renderScope: 'cursor' });
+  try {
+    const blinkManager = { isCursorVisible: true };
+    h.terminal.options.cursorBlink = true;
+    h.renderer._cursorBlinkStateManager = { value: blinkManager };
+
+    const hiddenDuringUpdateModel = [];
+    const origUpdateModel = h.renderer._updateModel.bind(h.renderer);
+    h.renderer._updateModel = function (start, end) {
+      hiddenDuringUpdateModel.push(h.coreService.isCursorHidden);
+      return origUpdateModel(start, end);
+    };
+
+    const INVERSE_ATTR_FLAG = 0x04000000;
+    const engageSoftwareCaret = (col, seqBase, atMs) => {
+      h.grid[0][col].fg = INVERSE_ATTR_FLAG;
+      h.grid[0][col].bg = 0;
+      h.coreService.isCursorHidden = true;
+      const p = h.adapter.softwareCaretPort;
+      p.candidate({ x: col, y: 0, char: h.grid[0][col].chars, width: 1, style: 'reverse', chunkSeq: seqBase });
+      p.parsed(seqBase);
+      p.candidate({ x: col, y: 0, char: h.grid[0][col].chars, width: 1, style: 'reverse', chunkSeq: seqBase + 1 });
+      p.parsed(seqBase + 1);
+      h.setTime(atMs);
+      h.renderService.refreshRows(0, 3, false);
+      h.drainNextVsync();
+      assert.equal(h.adapter.snapshot().caretOwnership.active, true);
+    };
+
+    // Part A: engage software caret at (2, 0), then slide to (3, 0) at t=10 so
+    // motion.animating and the 220ms move blink hold are active.
+    engageSoftwareCaret(2, 1, 0);
+    h.grid[0][2].fg = 0;
+    h.grid[0][3].fg = INVERSE_ATTR_FLAG;
+    h.grid[0][3].bg = 0;
+    h.adapter.softwareCaretPort.candidate({ x: 3, y: 0, char: 'D', width: 1, style: 'reverse', chunkSeq: 3 });
+    h.adapter.softwareCaretPort.parsed(3);
+    h.setTime(10);
+    h.renderService.refreshRows(0, 0, false);
+    h.drainNextVsync();
+    assert.equal(h.adapter.motion.animating, true);
+
+    // Protocol cursor becomes visible while blink manager is OFF, still inside active blink hold.
+    // Revoking software ownership triggers clearSoftwareVisual() -> currentlyOwnsCursor() ->
+    // cursorDrawable(). Because blink hold is active, cursorDrawable() must return true so
+    // clearSoftwareVisual() suppresses coreService.isCursorHidden during originalRenderRows.
+    blinkManager.isCursorVisible = false;
+    h.coreService.isCursorHidden = false;
+    h.setTime(30);
+    hiddenDuringUpdateModel.length = 0;
+    h.adapter.softwareCaretPort.invalidate('session-reset');
+    assert.ok(hiddenDuringUpdateModel.length >= 1, 'clearSoftwareVisual repainted stale row via originalRenderRows');
+    assert.equal(hiddenDuringUpdateModel[0], true,
+      'cursorDrawable() kept cursor owned under active blink hold (suppressing native flash during stale-row clear)');
+    assert.equal(h.coreService.isCursorHidden, false, 'clearSoftwareVisual restored coreService.isCursorHidden');
+
+    // Part B (negative control): once idle past the 220ms move hold with blink OFF,
+    // cursorDrawable() must return false so clearSoftwareVisual() does not suppress.
+    blinkManager.isCursorVisible = true;
+    engageSoftwareCaret(2, 10, 400);
+    assert.equal(h.adapter.motion.animating, false, 'software caret settled without active slide');
+    blinkManager.isCursorVisible = false;
+    h.coreService.isCursorHidden = false;
+    h.setTime(400);
+    hiddenDuringUpdateModel.length = 0;
+    h.adapter.softwareCaretPort.invalidate('session-reset');
+    assert.ok(hiddenDuringUpdateModel.length >= 1, 'idle clearSoftwareVisual repainted stale row');
+    assert.equal(hiddenDuringUpdateModel[0], false,
+      'cursorDrawable() returns false once idle past blink hold with isCursorVisible === false');
+  } finally {
+    h.adapter.dispose();
+  }
+});
