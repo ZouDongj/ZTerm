@@ -5785,6 +5785,71 @@ pub fn window_close(app: AppHandle) {
     }
 }
 
+/// Restore, show (if hidden), and focus the window before presenting a
+/// quit-blocking modal prompt (such as active-transfer or save-failure
+/// confirmation) so closing from the Windows taskbar while minimized never
+/// leaves the prompt stranded off-screen.
+///
+/// Verified against tao 0.35.3 (`platform_impl/windows/{window,window_state,event_loop}.rs`):
+/// - `unminimize()` (`set_minimized(false)`) syncs `WindowFlags::MINIMIZED`
+///   in-place from Win32 `IsIconic(hwnd)` before diffing to `false`. When the
+///   window is not iconic (including a currently maximized window), `old_flags
+///   == new_flags` so `WindowFlags::apply_diff` returns early with zero
+///   `ShowWindow` calls (never calling `SW_RESTORE` on a maximized window).
+///   When iconic, `apply_diff` runs `ShowWindow(SW_RESTORE)` (restoring a
+///   previously maximized window back to maximized via `WPF_RESTORETOMAXIMIZED`).
+///   Calling `unminimize()` unconditionally also heals stale cached
+///   `WindowFlags::MINIMIZED` flags left behind by OS restore paths (`Win+D`,
+///   `Win+Shift+M`, `SetWindowPlacement`, or `WM_SYSCOMMAND` with low-4-bit
+///   flags), which would otherwise make `set_focus()` silently skip
+///   `force_window_active(hwnd)`.
+/// - `is_visible()` queries Win32 `IsWindowVisible(hwnd)`. `show()` diffs
+///   `WindowFlags::VISIBLE` and uses `ShowWindow(SW_SHOW)` (and `SW_MAXIMIZE`
+///   when `MAXIMIZED` is set, never `SW_RESTORE`). Checking visibility strictly
+///   after `unminimize()` also covers a hidden+minimized window, because tao's
+///   `apply_diff` calls `ShowWindow(SW_HIDE)` whenever `VISIBLE` is false.
+/// - `set_focus()` calls `force_window_active(hwnd)` only when tao observes
+///   `VISIBLE && !MINIMIZED`, so it runs last.
+fn reveal_window_for_prompt_with<Unmin, IsVis, Show, Focus>(
+    unminimize: Unmin,
+    is_visible: IsVis,
+    show: Show,
+    set_focus: Focus,
+) where
+    Unmin: FnOnce(),
+    IsVis: FnOnce() -> bool,
+    Show: FnOnce(),
+    Focus: FnOnce(),
+{
+    unminimize();
+    if !is_visible() {
+        show();
+    }
+    set_focus();
+}
+
+#[tauri::command]
+pub fn reveal_window_for_prompt(app: AppHandle) -> Result<(), String> {
+    if crate::background_e2e::enabled() {
+        return Ok(());
+    }
+    if let Some(w) = app.get_webview_window("main") {
+        reveal_window_for_prompt_with(
+            || {
+                let _ = w.unminimize();
+            },
+            || w.is_visible().unwrap_or(false),
+            || {
+                let _ = w.show();
+            },
+            || {
+                let _ = w.set_focus();
+            },
+        );
+    }
+    Ok(())
+}
+
 // ── Quick Commands ──
 
 #[tauri::command]
@@ -19796,5 +19861,46 @@ mod tests {
         assert!(!t.should_emit(2024, 1000, t0 + std::time::Duration::from_millis(75)));
         // Final EOF tail beyond total is still caught by needs_final_emit.
         assert!(t.needs_final_emit(2024));
+    }
+
+    #[test]
+    fn reveal_window_for_prompt_visible_window_unminimizes_then_focuses_without_show() {
+        // Always runs unminimize() before querying visibility and focusing so
+        // tao heals any stale cached WindowFlags::MINIMIZED while returning
+        // early with zero ShowWindow calls when the window is not iconic.
+        let actions = std::cell::RefCell::new(Vec::new());
+        reveal_window_for_prompt_with(
+            || actions.borrow_mut().push("unminimize"),
+            || {
+                actions.borrow_mut().push("is_visible");
+                true
+            },
+            || actions.borrow_mut().push("show"),
+            || actions.borrow_mut().push("set_focus"),
+        );
+        assert_eq!(
+            *actions.borrow(),
+            vec!["unminimize", "is_visible", "set_focus"]
+        );
+    }
+
+    #[test]
+    fn reveal_window_for_prompt_hidden_window_unminimizes_then_shows_then_focuses() {
+        // Confirms is_visible() is checked strictly after unminimize(), so a
+        // hidden window (including hidden+minimized) runs show() before focus.
+        let actions = std::cell::RefCell::new(Vec::new());
+        reveal_window_for_prompt_with(
+            || actions.borrow_mut().push("unminimize"),
+            || {
+                actions.borrow_mut().push("is_visible");
+                false
+            },
+            || actions.borrow_mut().push("show"),
+            || actions.borrow_mut().push("set_focus"),
+        );
+        assert_eq!(
+            *actions.borrow(),
+            vec!["unminimize", "is_visible", "show", "set_focus"]
+        );
     }
 }

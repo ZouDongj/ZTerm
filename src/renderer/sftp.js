@@ -1167,13 +1167,17 @@ const SFTP = {
     },
 
     // Count in-flight SFTP transfers currently bound to backend sessionId.
-    // Completed, cancelled, and failed/errored transfers are excluded.
+    // Delegates to SftpTransferGuard when loaded so active-transfer semantics
+    // stay single-sourced across close and reconnect guards.
     _countActiveTransfers(sessionId) {
-        if (!sessionId || typeof TransferManager === 'undefined' || !Array.isArray(TransferManager._transfers)) {
+        if (!sessionId || typeof sessionId !== 'string' || typeof TransferManager === 'undefined' || !Array.isArray(TransferManager._transfers)) {
             return 0;
         }
+        if (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.countActiveTransfers) {
+            return SftpTransferGuard.countActiveTransfers(TransferManager._transfers, [sessionId]);
+        }
         return TransferManager._transfers.filter(
-            t => t && t.tabId === sessionId && !t.done && !t.cancelled && !t.failed && !t.error
+            t => t && typeof t === 'object' && t.tabId === sessionId && !t.done && !t.cancelled && !t.failed && !t.error
         ).length;
     },
 
@@ -1187,13 +1191,17 @@ const SFTP = {
         const onDismiss = isFn ? opts : (opts && typeof opts.onDismiss === 'function' ? opts.onDismiss : undefined);
         const reason = !isFn && opts && typeof opts.reason === 'string' ? opts.reason : '';
         const activeTransfers = this._countActiveTransfers(sessionId);
-        const consequence = activeTransfers > 0
-            ? '重连会断开当前终端会话，终端里正在运行的程序会被结束，且该会话上正在进行的 ' + activeTransfers + ' 个 SFTP 传输会被取消。'
-            : '重连会断开当前终端会话，终端里正在运行的程序会被结束。';
-        const msg = consequence + reason + '确定重连？';
-        return showConfirm(msg, () => {
+        const spec = (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.formatTransferReconnectConfirm)
+            ? SftpTransferGuard.formatTransferReconnectConfirm(activeTransfers, reason)
+            : {
+                message: (activeTransfers > 0
+                    ? '重连会断开当前终端会话，终端里正在运行的程序会被结束，且该会话上正在进行的 ' + activeTransfers + ' 个 SFTP 传输会被取消。'
+                    : '重连会断开当前终端会话，终端里正在运行的程序会被结束。') + reason + '确定重连？',
+                okText: '重连',
+            };
+        return showConfirm(spec.message, () => {
             if (typeof onConfirm === 'function') onConfirm();
-        }, '重连', undefined, onDismiss);
+        }, spec.okText, undefined, onDismiss);
     },
 
     // Validate panel binding, view generation, active dock target, and live
@@ -1227,10 +1235,13 @@ const SFTP = {
         const owner = this._validateBoundReconnect(sessionId, expectedEpoch, expectedSeq);
         if (!owner) return false;
         const { tab, pane } = owner;
+        // Confirmation already happened in _reconnectBoundSession via
+        // _confirmSshReconnect; skip the downstream transfer prompt so the user
+        // never sees a second modal for the same reconnect action.
         if (pane) {
-            TabManager._reconnectPane(tab.id, pane.id);
+            TabManager._reconnectPane(tab.id, pane.id, { skipTransferConfirm: true });
         } else {
-            TabManager.reconnectTab(tab.id);
+            TabManager.reconnectTab(tab.id, { skipTransferConfirm: true });
         }
         return true;
     },

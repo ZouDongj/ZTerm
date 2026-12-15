@@ -1434,7 +1434,66 @@ const TabManager = {
         if (typeof SFTP !== 'undefined' && SFTP._tabId && ids.indexOf(SFTP._tabId) >= 0) SFTP.closeForTab(tab.id, opts);
     },
 
-    closeTab(id) {
+    // Count active SFTP transfers bound to any of the given backend session IDs.
+    _countActiveTransfersForSessions(sessionIds) {
+        if (typeof TransferManager === 'undefined' || !Array.isArray(TransferManager._transfers)) return 0;
+        if (!Array.isArray(sessionIds) || sessionIds.length === 0) return 0;
+        if (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.countActiveTransfers) {
+            return SftpTransferGuard.countActiveTransfers(TransferManager._transfers, sessionIds);
+        }
+        const allowed = new Set(sessionIds.filter(id => typeof id === 'string' && id.length > 0));
+        if (allowed.size === 0) return 0;
+        return TransferManager._transfers.filter(
+            t => t && typeof t === 'object' && !t.done && !t.cancelled && !t.failed && !t.error
+                && typeof t.tabId === 'string' && allowed.has(t.tabId)
+        ).length;
+    },
+
+    // Count active SFTP transfers across all sessions owned by the given tabs
+    // (including every non-closing pane of any split tab).
+    _countActiveTransfersForTabs(tabs) {
+        if (typeof TransferManager === 'undefined' || !Array.isArray(TransferManager._transfers)) return 0;
+        const sessionIds = (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.collectTabSessionIds)
+            ? SftpTransferGuard.collectTabSessionIds(tabs, getAllPanes)
+            : (Array.isArray(tabs) ? tabs : []).flatMap(t => {
+                if (!t || t.type === 'settings') return [];
+                if (t.splitRoot) return getAllPanes(t).filter(p => p && !p._closing && p.tabId).map(p => p.tabId);
+                return t.tabId ? [t.tabId] : [];
+            });
+        return this._countActiveTransfersForSessions(sessionIds);
+    },
+
+    // Open the shared danger-tone confirmation modal before closing targets
+    // with in-flight SFTP transfers. Returns true when a prompt was opened.
+    _confirmCloseWithTransfers(activeCount, onConfirm) {
+        if (activeCount <= 0 || typeof showConfirm !== 'function') return false;
+        const spec = (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.formatTransferCloseConfirm)
+            ? SftpTransferGuard.formatTransferCloseConfirm(activeCount)
+            : { message: '有 ' + activeCount + ' 个传输正在进行，关闭后会被取消。确定关闭？', okText: '关闭' };
+        showConfirm(spec.message, onConfirm, spec.okText);
+        return true;
+    },
+
+    // Open the unified SSH reconnect confirmation modal when the target session
+    // has in-flight SFTP transfers, delegating to SFTP._confirmSshReconnect so
+    // all reconnect prompts share one phrasing and button contract.
+    _confirmReconnectWithTransfers(sessionId, activeCount, onConfirm) {
+        if (activeCount <= 0 || typeof showConfirm !== 'function') return false;
+        if (typeof SFTP !== 'undefined' && typeof SFTP._confirmSshReconnect === 'function') {
+            SFTP._confirmSshReconnect(sessionId, onConfirm);
+            return true;
+        }
+        const spec = (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.formatTransferReconnectConfirm)
+            ? SftpTransferGuard.formatTransferReconnectConfirm(activeCount)
+            : {
+                message: '重连会断开当前终端会话，终端里正在运行的程序会被结束，且该会话上正在进行的 ' + activeCount + ' 个 SFTP 传输会被取消。确定重连？',
+                okText: '重连',
+            };
+        showConfirm(spec.message, onConfirm, spec.okText);
+        return true;
+    },
+
+    closeTab(id, opts) {
         // Idempotent: a rapid shortcut burst hits the same tab repeatedly
         // while its exit animation runs — re-closing would re-add the exit
         // class, re-switch tabs and stack extra deferred removals.
@@ -1499,6 +1558,15 @@ const TabManager = {
         const idx = this.tabs.findIndex(t => t.id === id);
         if (idx < 0) return;
         const tab = this.tabs[idx];
+        if (!(opts && opts.skipTransferConfirm) && tab.type !== 'settings') {
+            const activeCount = this._countActiveTransfersForTabs([tab]);
+            if (activeCount > 0 && this._confirmCloseWithTransfers(activeCount, () => {
+                if (this._closingTabs.has(id) || !this.tabs.some(t => t.id === id)) return;
+                this.closeTab(id, { skipTransferConfirm: true });
+            })) {
+                return;
+            }
+        }
         const wasActive = this.activeId === id;
         // If the tab being closed had the SFTP dock open, its per-tab open
         // state and its sessions' directory memory go with it (other tabs'
@@ -1755,7 +1823,7 @@ const TabManager = {
         }
     },
 
-    reconnectTab(id) {
+    reconnectTab(id, opts) {
         const tab = this.tabs.find(t => t.id === id);
         if (!tab || tab.type !== 'ssh') return;
 
@@ -1765,8 +1833,33 @@ const TabManager = {
             // reconnecting a local pane would clear its terminal and open a
             // silent SSH session inside it (the pane header gates the same way).
             const focused = getAllPanes(tab).find(p => p.focused);
-            if (focused && focused.type === 'ssh') this._reconnectPane(tab.id, focused.id);
+            if (focused && focused.type === 'ssh') this._reconnectPane(tab.id, focused.id, opts);
             return;
+        }
+
+        // In-flight reconnect dedupe (pre-attempt window): between initiation
+        // and the 500ms fire there is no attempt identity yet to cancel, so a
+        // second trigger (double click on the tab / reconnect button, the
+        // switchTo re-entry) would stack a second timer and start a second
+        // full connect — the loser's session gets orphaned. Merge: the
+        // pending reconnect carries on for both triggers. Checked before the
+        // transfer guard and retry-token bump so a pending or cancelled prompt
+        // never mutates tab state.
+        if (tab._reconnectPending) return;
+        if (!(opts && opts.skipTransferConfirm) && !this._closingTabs.has(id) && tab.tabId) {
+            const expectedSessionId = tab.tabId;
+            const activeCount = this._countActiveTransfersForSessions([expectedSessionId]);
+            if (activeCount > 0 && this._confirmReconnectWithTransfers(expectedSessionId, activeCount, () => {
+                const current = this.tabs.find(t => t.id === id);
+                if (!current || current.type !== 'ssh' || current.splitRoot
+                    || this._closingTabs.has(id) || current._reconnectPending
+                    || current.tabId !== expectedSessionId) {
+                    return;
+                }
+                this.reconnectTab(id, { skipTransferConfirm: true });
+            })) {
+                return;
+            }
         }
 
         // Supersede any pending ssh-error retry timer owned by THIS tab (a
@@ -1776,16 +1869,6 @@ const TabManager = {
         tab._sshRetryToken = typeof nextSshRetryToken === 'function'
             ? nextSshRetryToken()
             : ((tab._sshRetryToken || 0) + 1);
-
-        // In-flight reconnect dedupe (pre-attempt window): between initiation
-        // and the 500ms fire there is no attempt identity yet to cancel, so a
-        // second trigger (double click on the tab / reconnect button, the
-        // switchTo re-entry) would stack a second timer and start a second
-        // full connect — the loser's session gets orphaned. Merge: the
-        // pending reconnect carries on for both triggers. Once the timer
-        // fires, the created attempt owns supersede semantics again (a later
-        // trigger cancels it by identity below as before).
-        if (tab._reconnectPending) return;
         if (typeof _clearTabResizeTimers === 'function') _clearTabResizeTimers(tab);
         else if (tab._resizeSettleTimer) { clearTimeout(tab._resizeSettleTimer); tab._resizeSettleTimer = null; }
         tab._reconnectPending = true;
@@ -1869,7 +1952,7 @@ const TabManager = {
         }, 500);
     },
 
-    _reconnectPane(tabId, paneId) {
+    _reconnectPane(tabId, paneId, opts) {
         const tab = this.tabs.find(t => t.id === tabId);
         if (!tab) return;
         const pane = findPane(tab, paneId);
@@ -1883,6 +1966,22 @@ const TabManager = {
         // second trigger inside the pre-attempt window has no attempt
         // identity to supersede — merging keeps one connect per pane.
         if (pane._reconnectPending) return;
+        if (!(opts && opts.skipTransferConfirm) && !this._closingTabs.has(tabId) && !pane._closing && pane.tabId) {
+            const expectedSessionId = pane.tabId;
+            const activeCount = this._countActiveTransfersForSessions([expectedSessionId]);
+            if (activeCount > 0 && this._confirmReconnectWithTransfers(expectedSessionId, activeCount, () => {
+                const currentTab = this.tabs.find(t => t.id === tabId);
+                if (!currentTab || !currentTab.splitRoot || this._closingTabs.has(tabId)) return;
+                const currentPane = findPane(currentTab, paneId);
+                if (!currentPane || currentPane.type !== 'ssh' || currentPane._closing
+                    || currentPane._reconnectPending || currentPane.tabId !== expectedSessionId) {
+                    return;
+                }
+                this._reconnectPane(tabId, paneId, { skipTransferConfirm: true });
+            })) {
+                return;
+            }
+        }
         // Cancel only THIS pane's pending automatic retry (both would enqueue
         // a connect; the loser's session gets orphaned).
         pane._sshRetryToken = typeof nextSshRetryToken === 'function'
@@ -3021,7 +3120,7 @@ const TabManager = {
         this._paneDragState = null;
     },
 
-    _closePane(tabId, paneId) {
+    _closePane(tabId, paneId, opts) {
         const tab = this.tabs.find(t => t.id === tabId);
         if (!tab || !tab.splitRoot) return;
         const pane = findPane(tab, paneId);
@@ -3033,6 +3132,18 @@ const TabManager = {
         // the late one would close the whole tab and kill the survivor's
         // live session.
         if (pane._closing) return;
+        if (!(opts && opts.skipTransferConfirm) && !this._closingTabs.has(tabId) && pane.tabId) {
+            const activeCount = this._countActiveTransfersForSessions([pane.tabId]);
+            if (activeCount > 0 && this._confirmCloseWithTransfers(activeCount, () => {
+                const currentTab = this.tabs.find(t => t.id === tabId);
+                if (!currentTab || !currentTab.splitRoot || this._closingTabs.has(tabId)) return;
+                const currentPane = findPane(currentTab, paneId);
+                if (!currentPane || currentPane._closing) return;
+                this._closePane(tabId, paneId, { skipTransferConfirm: true });
+            })) {
+                return;
+            }
+        }
         pane._closing = true;
         if (typeof ZTermExecutionTrust !== 'undefined') ZTermExecutionTrust.cancelOwner(pane);
         if (tab._maximizedPaneId === paneId) tab._maximizedPaneId = null;
@@ -4468,8 +4579,23 @@ const TabManager = {
     },
 
     closeOtherTabs(keepId) {
-        const toClose = this.tabs.filter(t => t.id !== keepId && t.type !== 'settings');
-        toClose.forEach(t => this.closeTab(t.id));
+        const toClose = this.tabs.filter(t => t.id !== keepId && t.type !== 'settings' && !this._closingTabs.has(t.id));
+        if (!toClose.length) return;
+        // Aggregate active transfers across every tab targeted by this batch
+        // close so the user confirms once instead of facing one modal per tab.
+        const activeCount = this.aliveCount() > 1 ? this._countActiveTransfersForTabs(toClose) : 0;
+        if (activeCount > 0 && typeof showConfirm === 'function') {
+            const targetIds = toClose.map(t => t.id);
+            this._confirmCloseWithTransfers(activeCount, () => {
+                for (const id of targetIds) {
+                    const target = this.tabs.find(t => t.id === id);
+                    if (!target || target.type === 'settings' || this._closingTabs.has(id)) continue;
+                    this.closeTab(id, { skipTransferConfirm: true });
+                }
+            });
+            return;
+        }
+        toClose.forEach(t => this.closeTab(t.id, { skipTransferConfirm: true }));
     },
 
     cloneTab(tabId) {
