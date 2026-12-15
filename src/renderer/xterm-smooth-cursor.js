@@ -8,6 +8,11 @@
   // inversion), so just-typed characters are covered, never flashed. This
   // time signal serves the protocol-cursor path (shell echo is prompt).
   const ECHO_PLAIN_WINDOW_MS = 200;
+  // Movement-aware blink hold when cursorBlink is enabled: keep the cursor
+  // steady while animating and briefly after movement or typing so blink-off
+  // never hides a sliding caret mid-flight, then resume normal idle blinking.
+  const BLINK_HOLD_MOVE_MS = 220;
+  const BLINK_HOLD_TYPING_MS = 400;
   // Stale-credit bound for the software-caret echo classification (see the
   // echoInputCredits declaration): covers the tail frames of a burst in the
   // measured multiplexer latency band, caps misclassification of later
@@ -120,6 +125,7 @@
     const subscriptions = [];
     const instrumentation = {
       baseDrawPasses: 0,
+      cachedBaseDrawPasses: 0,
       cursorDrawPasses: 0,
       rectangleDrawPasses: 0,
       glyphDrawPasses: 0,
@@ -153,10 +159,83 @@
         if (disposed || value === cursorStyle) return;
         if (value !== 'bar' && value !== 'block' && value !== 'underline') return;
         cursorStyle = value;
+        invalidateCleanBase();
         scheduleContinuation();
       }));
     }
     let continuationQueued = false;
+    let pendingPureContinuation = false;
+    let cleanBaseReady = false;
+    let lastCleanBaseGlyph = null;
+    let lastCleanBaseRect = null;
+    let lastCleanBufferState = null;
+
+    function invalidateCleanBase() {
+      cleanBaseReady = false;
+      pendingPureContinuation = false;
+    }
+
+    function bufferGeometrySnapshot() {
+      const active = terminal.buffer?.active;
+      const viewportY = finite(active?.viewportY, terminal._core?.buffer?.ydisp);
+      const baseY = finite(active?.baseY, terminal._core?.buffer?.ybase);
+      return {
+        active: active || null,
+        coreActive: terminal._core?.buffers?.active || null,
+        type: active?.type || 'normal',
+        viewportY,
+        baseY,
+        cols: finite(terminal.cols, 0),
+        rows: finite(terminal.rows, 0),
+      };
+    }
+
+    function canUseRenderDebouncer() {
+      return typeof renderService?.refreshRows === 'function'
+        && Boolean(renderService._renderDebouncer)
+        && typeof renderService._renderDebouncer.refresh === 'function';
+    }
+
+    function continuationRowRange() {
+      const maxRow = Math.max(0, finite(terminal.rows, 1) - 1);
+      if (renderScope === 'cursor') {
+        // The painted caret spans floor(y)..floor(y)+1 (the rectangle
+        // crosses into the next row mid vertical slide); re-render the
+        // union of the previous and current spans.
+        const posY = finite(motion.position?.y, 0);
+        const currentFrom = Math.floor(posY);
+        const currentTo = Math.min(maxRow, Math.ceil(posY + 1) - 1);
+        const previousFrom = lastDrawnRow === null ? currentFrom : Math.floor(lastDrawnRow);
+        const previousTo = lastDrawnRow === null ? currentTo : Math.min(maxRow, previousFrom + 1);
+        const from = Math.max(0, Math.min(previousFrom, currentFrom));
+        const to = Math.min(maxRow, Math.max(previousTo, currentTo));
+        return [from, to];
+      }
+      return [0, maxRow];
+    }
+
+    function nonPureRowRange() {
+      const maxRow = Math.max(0, finite(terminal.rows, 1) - 1);
+      if (!enabled || snapBeforeNextDraw || renderScope === 'full') {
+        return [0, maxRow];
+      }
+      let [from, to] = continuationRowRange();
+      const active = terminal.buffer?.active;
+      if (active) {
+        const viewportY = finite(active.viewportY, terminal._core?.buffer?.ydisp);
+        const protoY = active.baseY + active.cursorY - viewportY;
+        if (Number.isInteger(protoY) && protoY >= 0 && protoY <= maxRow) {
+          from = Math.min(from, protoY);
+          to = Math.max(to, protoY);
+        }
+      }
+      if (sw.active && sw.published && Number.isInteger(sw.published.y)
+          && sw.published.y >= 0 && sw.published.y <= maxRow) {
+        from = Math.min(from, sw.published.y);
+        to = Math.max(to, sw.published.y);
+      }
+      return [from, to];
+    }
     // Continuation render scope. 'full' re-renders the whole viewport on
     // every animation frame; 'cursor' re-renders only the rows the caret
     // spans, which is 1-2 rows instead of ~30.
@@ -172,6 +251,49 @@
     // the caret may cover the just-typed characters but must not flash them
     // inverted, so the glyph pass is skipped for the slide's duration.
     let lastPrintableInputAt = -Infinity;
+    let lastCursorMoveAt = -Infinity;
+    let blinkHoldTimer = null;
+
+    function isBlinkHoldActive(at) {
+      if (terminal.options?.cursorBlink !== true) return false;
+      if (motion.animating) return true;
+      if (at >= lastCursorMoveAt && at - lastCursorMoveAt < BLINK_HOLD_MOVE_MS) return true;
+      if (at >= lastPrintableInputAt && at - lastPrintableInputAt < BLINK_HOLD_TYPING_MS) return true;
+      return false;
+    }
+
+    function isBlinkOff(at) {
+      if (renderer._cursorBlinkStateManager?.value?.isCursorVisible !== false) return false;
+      return !isBlinkHoldActive(at);
+    }
+
+    function cancelBlinkHoldTimer() {
+      if (blinkHoldTimer !== null) {
+        if (typeof root.clearTimeout === 'function') {
+          try { root.clearTimeout(blinkHoldTimer); } catch (e) {}
+        }
+        blinkHoldTimer = null;
+      }
+    }
+
+    function armBlinkHoldExpiry(at) {
+      if (disposed || typeof root.setTimeout !== 'function') return;
+      let holdUntil = at;
+      if (at >= lastCursorMoveAt && at - lastCursorMoveAt < BLINK_HOLD_MOVE_MS) {
+        holdUntil = Math.max(holdUntil, lastCursorMoveAt + BLINK_HOLD_MOVE_MS);
+      }
+      if (at >= lastPrintableInputAt && at - lastPrintableInputAt < BLINK_HOLD_TYPING_MS) {
+        holdUntil = Math.max(holdUntil, lastPrintableInputAt + BLINK_HOLD_TYPING_MS);
+      }
+      const delay = Math.ceil(holdUntil - at);
+      if (delay <= 0) return;
+      cancelBlinkHoldTimer();
+      blinkHoldTimer = root.setTimeout(function () {
+        blinkHoldTimer = null;
+        if (!disposed) scheduleContinuation();
+      }, delay);
+      if (typeof blinkHoldTimer?.unref === 'function') blinkHoldTimer.unref();
+    }
     // Pending-echo credits for the software-caret path. The time window
     // alone cannot classify echo there: an agent TUI behind a multiplexer
     // renders asynchronously, and the measured keystroke→frame latency in
@@ -549,6 +671,23 @@
         && classifyMergedRunEcho(target)) return 'echo';
       return 'nav';
     }
+
+    // Detects a pending split-frame alternate-buffer typing echo at the
+    // currently parked cell (frame k wrote the typed char at lastTarget with
+    // targetChanged === false; frame k+1 will move the cursor past it). When
+    // true, the intermediate frame must preserve the pre-write lastTargetRowText
+    // baseline so frame k+1 sees the real row delta instead of false 'nav'.
+    // Idle or non-matching row mutations return false so lastTargetRowText
+    // refreshes cleanly and never poisons a later navigation move.
+    function hasPendingSplitEchoAtLastTarget(at) {
+      if (lastTarget === null || lastTargetRowText === null) return false;
+      if (terminal.buffer.active.type !== 'alternate' || echoChunkBufferType !== 'alternate') return false;
+      const entry = echoChunkCells.get(lastTarget.y + ':' + lastTarget.x);
+      if (!entry || entry.epoch !== echoChunkEpoch) return false;
+      if (at - entry.at > ECHO_WRITE_BATCH_MS) return false;
+      pruneInputQueue();
+      return echoInputQueue.some(item => item.ch === entry.char);
+    }
     // Once a slide starts inside the echo window it stays plain for the whole
     // animation run, even when app retargets or blink freezes stretch it past
     // the window — no mid-slide plain/inversion flip.
@@ -675,7 +814,7 @@
     }
 
     function cursorDrawable() {
-      if (renderer._cursorBlinkStateManager?.value?.isCursorVisible === false) return false;
+      if (isBlinkOff(clock())) return false;
       if (softwareCaretSuspended()) return false;
       return protocolCursorDrawable().drawable;
     }
@@ -686,6 +825,7 @@
 
     function clearSoftwareVisual() {
       if (sw.lastRestoreRow === null) return;
+      invalidateCleanBase();
       const staleRows = new Set([sw.lastRestoreRow, lastDrawnRow]);
       sw.lastRestoreRow = null;
       lastDrawnRow = null;
@@ -862,6 +1002,7 @@
       // grammar matched (ADR-0007).
       parsed(seq) {
         if (disposed) return;
+        invalidateCleanBase();
         // Advance only through a chunk the live observer actually enqueued:
         // _inkFeed always enqueues a chunk before writing it, so a seq above
         // enqueued can only be a stale write callback from a previous
@@ -978,13 +1119,14 @@
         const focused = renderer._coreBrowserService?.isFocused === true;
         if ((sw.active && focused)
           || (enabled && motion.animating && !softwareCaretSuspended()
-            && renderer._cursorBlinkStateManager?.value?.isCursorVisible !== false
+            && !isBlinkOff(clock())
             && protocolCursorDrawable().drawable)) {
           scheduleContinuation();
         }
       },
       invalidate(reason) {
         if (disposed) return;
+        invalidateCleanBase();
         sw.generation += 1;
         // Coordinate space changed: write evidence from before the boundary
         // would classify against cells that no longer mean the same thing.
@@ -1048,6 +1190,12 @@
 
     renderer.renderRows = function smoothCursorRenderRows(start, end) {
       if (disposed) return originalRenderRows.call(renderer, start, end);
+      const isPureContinuation = pendingPureContinuation;
+      pendingPureContinuation = false;
+      if (continuationKind === 'debouncer') {
+        continuationQueued = false;
+        continuationKind = null;
+      }
       instrumentation.frameId += 1;
       instrumentation.drawTimestamps.push(clock());
       trim(instrumentation.drawTimestamps, MAX_TIMESTAMPS);
@@ -1072,10 +1220,45 @@
           if (ownsCursor) coreService.isCursorHidden = hiddenBefore;
         }
       };
+      const targetSame = lastTarget !== null
+        && cursorBeforeBase.x === lastTarget.x
+        && cursorBeforeBase.y === lastTarget.y;
+      const currentBuf = bufferGeometrySnapshot();
+      const bufferSame = lastCleanBufferState !== null
+        && currentBuf.active === lastCleanBufferState.active
+        && currentBuf.coreActive === lastCleanBufferState.coreActive
+        && currentBuf.type === lastCleanBufferState.type
+        && currentBuf.viewportY === lastCleanBufferState.viewportY
+        && currentBuf.baseY === lastCleanBufferState.baseY
+        && currentBuf.cols === lastCleanBufferState.cols
+        && currentBuf.rows === lastCleanBufferState.rows;
+      const debouncerRedrawOnly = !canUseRenderDebouncer()
+        || renderService._isNextRenderRedrawOnly === true;
+      const canTryCachedBase = isPureContinuation
+        && cleanBaseReady
+        && ownsCursor
+        && !snapBeforeNextDraw
+        && frozenElapsedMs === null
+        && targetSame
+        && bufferSame
+        && debouncerRedrawOnly
+        && cursorBeforeBase.software !== true
+        && sw.active !== true
+        && sw.lastRestoreRow === null
+        && typeof renderer.renderCachedFrame === 'function'
+        && renderer._gl?.isContextLost?.() !== true
+        && renderer._glyphRenderer.value === lastCleanBaseGlyph
+        && renderer._rectangleRenderer.value === lastCleanBaseRect;
       instrumentation.drawPassStatus = 'base';
       instrumentation.customDrawSource = 'none';
+      let usedCachedBase = false;
       try {
-        originalRenderRows.call(renderer, start, end);
+        if (canTryCachedBase && renderer.renderCachedFrame()) {
+          usedCachedBase = true;
+          instrumentation.cachedBaseDrawPasses += 1;
+        } else {
+          originalRenderRows.call(renderer, start, end);
+        }
         instrumentation.baseDrawPasses += 1;
         if (ownsCursor) instrumentation.stockSuppressedPasses += 1;
       } finally {
@@ -1088,6 +1271,8 @@
         // Neither the motion state nor the tracked target moves, so a later
         // re-show slides from the frozen position toward the new cursor cell
         // instead of landing there.
+        cancelBlinkHoldTimer();
+        cleanBaseReady = false;
         if (frozenElapsedMs === null) frozenElapsedMs = lastDrawElapsedMs;
         instrumentation.drawPassStatus = 'base-only';
         return;
@@ -1104,6 +1289,7 @@
       const targetChanged = !lastTarget || cursorBeforeBase.x !== lastTarget.x || cursorBeforeBase.y !== lastTarget.y;
       motion.duration = smoothEnabled && !isReducedMotion() ? duration : 0;
       noteMotionGate();
+      const snapped = snapBeforeNextDraw;
       if (snapBeforeNextDraw) {
         // Correctness snaps (initial frame, resize, scroll, focus, reduced
         // motion change, smooth toggle) still land immediately.
@@ -1131,6 +1317,7 @@
         // This retarget closes the current frame: later writes belong to the
         // next frame.
         echoChunkEpoch += 1;
+        lastCursorMoveAt = at;
         motion.setTarget(cursorBeforeBase.x, cursorBeforeBase.y, at);
         instrumentation.retargets.push({
           at,
@@ -1140,14 +1327,19 @@
         trim(instrumentation.retargets, MAX_TIMESTAMPS);
       }
       lastTarget = { x: cursorBeforeBase.x, y: cursorBeforeBase.y };
-      // Vacated-row baseline for the NEXT retarget's row-delta check: the
-      // row text as drawn under the target now, captured after every
-      // drawable pass on the alternate buffer (the only buffer where
-      // classifyRichEcho consumes it) — never at retarget time, which would
-      // already include the new frame's parsing (kept private; the public
-      // snapshot target stays {x,y}).
-      lastTargetRowText = terminal.buffer.active.type === 'alternate'
-        ? protocolRowText(lastTarget.y) : null;
+      // Vacated-row baseline for the NEXT retarget's row-delta check on the
+      // alternate buffer. Preserve the pre-write baseline across an
+      // intermediate non-retargeting frame when a split-frame echo already
+      // wrote the parked cell for fresh matching printable input; otherwise
+      // refresh so idle non-echo row mutations never misclassify later nav.
+      const preserveSplitEchoRowText = !snapped
+        && !targetChanged
+        && cursorBeforeBase.software !== true
+        && hasPendingSplitEchoAtLastTarget(at);
+      if (!preserveSplitEchoRowText) {
+        lastTargetRowText = terminal.buffer.active.type === 'alternate'
+          ? protocolRowText(lastTarget.y) : null;
+      }
       const visual = motion.tick(at);
       lastDrawElapsedMs = motion.animating ? Math.max(0, at - motion.startedAt) : null;
       // Narrow scope: the caret may have been painted on a row that xterm did
@@ -1156,7 +1348,7 @@
       // is floor(y)..floor(y)+1 because the caret rectangle crosses into the
       // next row mid-slide. The software-caret restore overlay needs the same
       // treatment for its previous row.
-      if (renderScope === 'cursor' && lastDrawnRow !== null) {
+      if (!usedCachedBase && renderScope === 'cursor' && lastDrawnRow !== null) {
         const currentRow = Math.floor(finite(visual?.y, lastDrawnRow));
         for (const stale of [Math.floor(lastDrawnRow), Math.floor(lastDrawnRow) + 1]) {
           if (stale !== currentRow && stale !== currentRow + 1) {
@@ -1171,10 +1363,19 @@
         }
         drawRestoreCell(cursorBeforeBase);
         sw.lastRestoreRow = restoreRow;
+        cleanBaseReady = false;
       } else if (sw.lastRestoreRow !== null) {
         const stale = Math.floor(sw.lastRestoreRow);
         sw.lastRestoreRow = null;
         renderStaleRow(stale);
+        cleanBaseReady = false;
+      } else if (renderer._gl?.isContextLost?.() !== true) {
+        cleanBaseReady = true;
+        lastCleanBaseGlyph = renderer._glyphRenderer.value;
+        lastCleanBaseRect = renderer._rectangleRenderer.value;
+        lastCleanBufferState = currentBuf;
+      } else {
+        cleanBaseReady = false;
       }
       drawCursor(cursorBeforeBase, visual);
       lastDrawnRow = Math.floor(finite(visual?.y, 0));
@@ -1197,7 +1398,25 @@
           canvasHeight: renderer._canvas.height,
         });
       }
-      if (motion.animating && !diagnostic.held) scheduleContinuation();
+      if (motion.animating && !diagnostic.held) {
+        cancelBlinkHoldTimer();
+        scheduleContinuation({
+          pure: cleanBaseReady && cursorBeforeBase.software !== true && sw.lastRestoreRow === null,
+        });
+      } else if (renderer._cursorBlinkStateManager?.value?.isCursorVisible === false) {
+        if (isBlinkHoldActive(at)) {
+          armBlinkHoldExpiry(at);
+        } else {
+          // The cursor just settled on a frame where blink-off had already
+          // started and the post-move/typing hold has expired. Schedule one
+          // follow-up pass so the settled cursor transitions cleanly to
+          // base-only instead of staying lit until the next 600ms blink tick.
+          cancelBlinkHoldTimer();
+          scheduleContinuation();
+        }
+      } else {
+        cancelBlinkHoldTimer();
+      }
     };
 
     addSubscription(terminal.onScroll?.(function () { softwareCaretPort.invalidate('scroll'); requestSnap(); }));
@@ -1224,6 +1443,7 @@
 
     function requestSnap() {
       if (disposed) return;
+      invalidateCleanBase();
       snapBeforeNextDraw = true;
       diagnostic.held = false;
       motion.animating = false;
@@ -1234,12 +1454,16 @@
     let continuationKind = null;
 
     function cancelContinuation() {
-      if (continuationHandle === null) return;
+      continuationQueued = false;
+      pendingPureContinuation = false;
+      if (continuationHandle === null) {
+        continuationKind = null;
+        return;
+      }
       const handle = continuationHandle;
       const kind = continuationKind;
       continuationHandle = null;
       continuationKind = null;
-      continuationQueued = false;
       if (kind === 'raf' && typeof root.cancelAnimationFrame === 'function') {
         try { root.cancelAnimationFrame(handle); } catch (e) {}
       } else if (kind === 'timeout' && typeof root.clearTimeout === 'function') {
@@ -1247,47 +1471,72 @@
       }
     }
 
-    function scheduleContinuation() {
-      if (disposed || continuationQueued || diagnostic.held) return;
+    function scheduleContinuation(opts) {
+      if (disposed || diagnostic.held) return;
+      const pureRequest = opts?.pure === true;
+      if (canUseRenderDebouncer()) {
+        const debouncer = renderService._renderDebouncer;
+        const hasPendingFrame = Boolean(debouncer._animationFrame);
+        if (pureRequest && continuationQueued && hasPendingFrame) return;
+        const [from, to] = pureRequest ? continuationRowRange() : nonPureRowRange();
+        if (pureRequest) {
+          // Unify cursor continuations onto xterm's RenderDebouncer (single rAF
+          // per vsync): mid-frame term.write refreshes coalesce into the same
+          // animation frame with zero double-draws, and occlusion (_isPaused) is
+          // respected automatically.
+          pendingPureContinuation = !hasPendingFrame;
+          continuationKind = 'debouncer';
+          continuationHandle = null;
+          instrumentation.continuationRequests += 1;
+          renderService.refreshRows(from, to, true);
+          continuationQueued = Boolean(debouncer._animationFrame);
+        } else {
+          // Non-pure transition (setEnabled, setRenderScope, requestSnap,
+          // revokeSoftware, setCursorStyle, parsed, blink-hold settle): always
+          // widen the debouncer dirty range and clear _isNextRenderRedrawOnly.
+          // RenderDebouncer.refresh is O(1) idempotent when an animation frame
+          // is already queued (0 extra rAFs, unions [_rowStart, _rowEnd]).
+          pendingPureContinuation = false;
+          continuationKind = 'debouncer';
+          continuationHandle = null;
+          instrumentation.continuationRequests += 1;
+          renderService.refreshRows(from, to, false);
+          continuationQueued = Boolean(debouncer._animationFrame);
+        }
+        return;
+      }
+      if (continuationQueued) {
+        if (!pureRequest) pendingPureContinuation = false;
+        return;
+      }
       continuationQueued = true;
-      // Drive animation frames directly — one rAF, one synchronous
-      // renderRows. The alternative (rAF → _requestRedrawViewport → the
-      // render debouncer's own rAF) lands a draw only every other display
-      // frame (~7 draws per 90ms slide at 144Hz); a direct per-vsync render
-      // restores the full ~13, one draw per vsync. Fallbacks keep
-      // non-browser (test) environments on a microtask path, where synthetic
-      // clocks cannot pump real timers.
+      pendingPureContinuation = pureRequest;
+      // Fallback for headless test harnesses lacking RenderService._renderDebouncer:
+      // drive animation frames on requestAnimationFrame, or microtask/timeout
+      // when rAF is unavailable.
       let fired = false;
       const run = function () {
         fired = true;
         continuationQueued = false;
         continuationHandle = null;
         continuationKind = null;
-        if (disposed || diagnostic.held) return;
+        if (disposed || diagnostic.held) {
+          pendingPureContinuation = false;
+          return;
+        }
         instrumentation.continuationRequests += 1;
         if (typeof root.requestAnimationFrame === 'function') {
           try {
-            if (renderScope === 'cursor') {
-              // The painted caret spans floor(y)..floor(y)+1 (the rectangle
-              // crosses into the next row mid vertical slide); re-render the
-              // union of the previous and current spans.
-              const posY = finite(motion.position?.y, 0);
-              const currentFrom = Math.floor(posY);
-              const currentTo = Math.min(terminal.rows - 1, Math.ceil(posY + 1) - 1);
-              const previousFrom = lastDrawnRow === null ? currentFrom : Math.floor(lastDrawnRow);
-              const previousTo = lastDrawnRow === null ? currentTo : Math.min(terminal.rows - 1, previousFrom + 1);
-              const from = Math.max(0, Math.min(previousFrom, currentFrom));
-              const to = Math.min(terminal.rows - 1, Math.max(previousTo, currentTo));
-              renderer.renderRows(from, to);
-            } else {
-              renderer.renderRows(0, terminal.rows - 1);
-            }
+            const [from, to] = continuationRowRange();
+            renderer.renderRows(from, to);
             return;
           } catch (error) {
+            pendingPureContinuation = false;
             // Fall through to the redraw request if the direct render path
             // throws (e.g. mid-dispose).
           }
         }
+        pendingPureContinuation = false;
         renderer._requestRedrawViewport();
       };
       if (typeof root.requestAnimationFrame === 'function') {
@@ -1308,10 +1557,10 @@
     function readCursor() {
       // The stock blink state manager (cursorBlink option) keeps toggling
       // underneath the takeover and re-renders the cursor rows on every
-      // phase flip. Its off phase makes the caret not drawable here, which
-      // routes through the same freeze/base-only path as any other hidden
-      // period — without it the adapter repaints a lit cursor every pass.
-      if (renderer._cursorBlinkStateManager?.value?.isCursorVisible === false) {
+      // phase flip. Its off phase makes the caret not drawable once idle
+      // outside any active movement/typing blink hold, routing through the
+      // same freeze/base-only path as any other hidden period.
+      if (isBlinkOff(clock())) {
         return { drawable: false };
       }
       if (softwareCaretSuspended()) {
@@ -1408,10 +1657,11 @@
       const widthCells = cursorStyle === 'bar' ? 1 : cursor.width;
       // Geometry mirrors the stock WebGL caret (addon-webgl cursor pass): bar
       // is cursorWidth device px at the cell's left edge, underline is 1 dpr
-      // high at the cell bottom, block fills the cursor cells. Only the
-      // rectangle interpolates; block glyphs are redrawn on their own cells.
-      let x = visual.x * cellWidth;
-      let y = visual.y * cellHeight;
+      // high at the cell bottom, block fills the cursor cells. Snap device-
+      // pixel origins to integers to eliminate 1px bar wobble and match
+      // drawBlockGlyph's integer gl.scissor coverage.
+      let x = Math.round(visual.x * cellWidth);
+      let y = Math.round(visual.y * cellHeight);
       let widthPx;
       let heightPx = cellHeight;
       if (cursorStyle === 'block') {
@@ -1419,7 +1669,7 @@
       } else if (cursorStyle === 'underline') {
         widthPx = cursor.width * cellWidth;
         heightPx = renderer._devicePixelRatio;
-        y = (visual.y + 1) * cellHeight - renderer._devicePixelRatio;
+        y = Math.round((visual.y + 1) * cellHeight - renderer._devicePixelRatio);
       } else {
         widthPx = renderer._devicePixelRatio * terminal.options.cursorWidth;
       }
@@ -1523,17 +1773,21 @@
       const cursorBackground = RGB_COLOR_MODE | (colors.cursor.rgba >>> 8 & 0x00ffffff);
       const cursorForeground = RGB_COLOR_MODE | (colors.cursorAccent.rgba >>> 8 & 0x00ffffff);
 
-      const firstCol = Math.max(0, Math.floor(visual.x));
-      const lastCol = Math.min(terminal.cols - 1, Math.ceil(visual.x + cursor.width) - 1);
-      const firstRow = Math.max(0, Math.floor(visual.y));
-      const lastRow = Math.min(terminal.rows - 1, Math.ceil(visual.y + 1) - 1);
-      // Clip rect in device pixels, expanded outward so rounding never cuts a
-      // covered cell short. WebGL scissor counts y upward from the bottom.
-      const px0 = Math.floor(visual.x * cellWidth);
-      const px1 = Math.ceil((visual.x + cursor.width) * cellWidth);
-      const py0 = Math.floor(visual.y * cellHeight);
-      const py1 = Math.ceil((visual.y + 1) * cellHeight);
+      // Clip rect in integer device pixels matching drawCursor's snapped block
+      // geometry. WebGL scissor counts y upward from the bottom.
+      const px0 = Math.round(visual.x * cellWidth);
+      const px1 = Math.round(px0 + cursor.width * cellWidth);
+      const py0 = Math.round(visual.y * cellHeight);
+      const py1 = Math.round(py0 + cellHeight);
       const scissor = [px0, renderer._canvas.height - py1, px1 - px0, py1 - py0];
+      const firstCol = cellWidth > 0 ? Math.max(0, Math.floor(px0 / cellWidth)) : Math.max(0, Math.floor(visual.x));
+      const lastCol = cellWidth > 0
+        ? Math.min(terminal.cols - 1, Math.ceil(px1 / cellWidth) - 1)
+        : Math.min(terminal.cols - 1, Math.ceil(visual.x + cursor.width) - 1);
+      const firstRow = cellHeight > 0 ? Math.max(0, Math.floor(py0 / cellHeight)) : Math.max(0, Math.floor(visual.y));
+      const lastRow = cellHeight > 0
+        ? Math.min(terminal.rows - 1, Math.ceil(py1 / cellHeight) - 1)
+        : Math.min(terminal.rows - 1, Math.ceil(visual.y + 1) - 1);
 
       scratchGlyphVertices.attributes.fill(0);
       scratchGlyphVertices.attributesBuffers[0].fill(0);
@@ -1767,17 +2021,20 @@
       },
       setEnabled(value) {
         enabled = value !== false;
+        invalidateCleanBase();
         snapBeforeNextDraw = true;
         diagnostic.held = false;
         scheduleContinuation();
       },
       setRenderScope(value) {
         renderScope = value === 'cursor' ? 'cursor' : 'full';
+        invalidateCleanBase();
         snapBeforeNextDraw = true;
         scheduleContinuation();
       },
       setSmooth(value) {
         smoothEnabled = value !== false;
+        invalidateCleanBase();
         if (!smoothEnabled) snapBeforeNextDraw = true;
         scheduleContinuation();
       },
@@ -1787,6 +2044,7 @@
         }
         cursorStyle = value;
         terminal.options.cursorStyle = value;
+        invalidateCleanBase();
         snapBeforeNextDraw = true;
         scheduleContinuation();
       },
@@ -1869,6 +2127,7 @@
           })(),
           counters: {
             baseDrawPasses: instrumentation.baseDrawPasses,
+            cachedBaseDrawPasses: instrumentation.cachedBaseDrawPasses,
             cursorDrawPasses: instrumentation.cursorDrawPasses,
             rectangleDrawPasses: instrumentation.rectangleDrawPasses,
             glyphDrawPasses: instrumentation.glyphDrawPasses,
@@ -1919,6 +2178,7 @@
         if (disposed) return;
         disposed = true;
         cancelContinuation();
+        cancelBlinkHoldTimer();
         postParse?.reset('dispose');
         diagnostic.held = false;
         diagnostic.remaining = 0;

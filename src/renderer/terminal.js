@@ -377,7 +377,7 @@ function setupWrapResizeObserver(wrap, tab) {
     wrap._resizeObserver = ro;
 }
 
-// WebGL-layer smooth cursor (flterm parity: 90ms easeOutCubic, >8-cell jump).
+// WebGL-layer smooth cursor (90ms critically damped 2D spring, >8-cell jump).
 // Wraps the adapter so settings hot-reload keeps the overlay-era interface
 // (setOptions/dispose). The Motion class comes from smooth-cursor-overlay.js.
 // Falls back to the bare native caret if the adapter cannot bind to this
