@@ -524,6 +524,10 @@ pub struct SshSession {
     /// command paths race, and losing the race must not print a second
     /// "[SSH Disconnected]" line or a second reason.
     pub disconnected_announced: Arc<AtomicBool>,
+    /// Post-start followCwd wrapper verifier: probes whether the remote shell
+    /// consumed its uploaded wrapper and cleans up any unconsumed residue
+    /// before the SSH transport disconnects on early session teardown.
+    wrapper_verifier: Option<CwdWrapperVerifier>,
 }
 
 pub enum SessionType {
@@ -3696,18 +3700,22 @@ fn cwd_wrapper_files(
         let rc_path = format!("{}/rc", dir);
         // bash --rcfile starts a NON-login interactive shell: it reads neither
         // /etc/profile (RHEL/CentOS keep their PATH setup in /etc/profile.d/*.sh,
-        // sourced from there) nor the user's login profile / ~/.bashrc. Source
-        // /etc/profile first, then use if/elif to source only the first existing
-        // user login profile (matching bash login semantics: a non-zero exit
-        // status from ~/.bash_profile must not fall through to ~/.bash_login or
-        // ~/.profile), with ~/.bashrc as the final fallback when no login
-        // profile exists.
+        // sourced from there) nor the user's login profile / ~/.bashrc. Remove
+        // the temporary rcfile and private directories first (symmetric with
+        // zsh; GNU bash reads --rcfile into memory before executing line 1), so
+        // slow or early-exiting profiles neither leak temp files nor trigger a
+        // false post-start residue alert. Source /etc/profile next, then use
+        // if/elif to source only the first existing user login profile (matching
+        // bash login semantics: a non-zero exit status from ~/.bash_profile must
+        // not fall through to ~/.bash_login or ~/.profile), with ~/.bashrc as
+        // the final fallback when no login profile exists.
         //
         // When a validated reconnect startDir is provided, run `builtin cd --
         // '<dir>' 2>/dev/null || :` after profile/rc loading so user `cd`
-        // aliases/functions are bypassed and `set -e` cannot skip temp-dir
-        // cleanup; if the directory was deleted or lacks permission, `cd` fails
-        // silently and the first PROMPT_COMMAND OSC 7 reports $HOME.
+        // aliases/functions are bypassed and `set -e` cannot abort startup or
+        // leave a non-zero exit status; if the directory was deleted or lacks
+        // permission, `cd` fails silently and the first PROMPT_COMMAND OSC 7
+        // reports $HOME.
         let start_dir_cmd = match safe_start_dir {
             Some(target) => format!(
                 "builtin cd -- {} 2>/dev/null || :\n",
@@ -3717,6 +3725,8 @@ fn cwd_wrapper_files(
         };
         let rc = format!(
             concat!(
+                "rm -f {rc_path}\n",
+                "rmdir {dir} {outer} 2>/dev/null || :\n",
                 "[ -f /etc/profile ] && . /etc/profile\n",
                 "if [ -f ~/.bash_profile ]; then . ~/.bash_profile\n",
                 "elif [ -f ~/.bash_login ]; then . ~/.bash_login\n",
@@ -3727,8 +3737,6 @@ fn cwd_wrapper_files(
                 "PROMPT_COMMAND=\"_zt_cwd;${{PROMPT_COMMAND}}\"\n",
                 "export COLORTERM=truecolor\n",
                 "{start_dir_cmd}",
-                "rm -f {rc_path}\n",
-                "rmdir {dir} {outer} 2>/dev/null || :\n",
             ),
             rc_path = rc_path,
             dir = dir,
@@ -3750,6 +3758,25 @@ fn cwd_wrapper_files(
         // .zprofile, .zshrc, .zlogin, and .zlogout from $HOME (or the user's
         // own ZDOTDIR) and prevents child processes (tmux, screen, etc.) from
         // inheriting /tmp.
+        //
+        // Conditional /etc/zshenv preservation (issue #75): hosts with XDG-style
+        // `export ZDOTDIR="${ZDOTDIR:-$HOME/.config/zsh}"` in /etc/zshenv (or
+        // PAM environment) set ZDOTDIR in the outer `zsh -c` shell before exec.
+        // Capture that non-empty outer ZDOTDIR into `_ZT_ORIG_ZDOTDIR` so our
+        // wrapper can still unset the temporary `/tmp` ZDOTDIR on line 1, clear
+        // `_ZT_ORIG_ZDOTDIR` before forwarding `~/.zshenv`, and restore the
+        // outer ZDOTDIR (plus source `"$ZDOTDIR/.zshenv"` when distinct from
+        // `$HOME` after trailing-slash normalization) if `~/.zshenv` did not
+        // set ZDOTDIR itself. Guard each dot-source with `|| :` so a user
+        // dotfile ending with a non-zero status never aborts restoration or
+        // kills the shell under `setopt ERR_EXIT` / `ERR_RETURN`. Because
+        // OpenSSH `exec` launches an outer `zsh -c`, a host with both a
+        // conditional `/etc/zshenv` and a pre-existing `~/.zshenv` that leaves
+        // `ZDOTDIR` unset will source `~/.zshenv` before falling back to
+        // `$ZDOTDIR/.zshenv` (unavoidable without knowing which file set the
+        // outer `ZDOTDIR`). Hosts whose /etc/zshenv unconditionally overwrites
+        // ZDOTDIR bypass this file altogether and are detected and cleaned up
+        // by `CwdWrapperVerifier`.
         //
         // Register _zt_cwd on both precmd_functions and chpwd_functions (plus
         // COLORTERM) under an interactive guard before forwarding ~/.zshenv so
@@ -3787,16 +3814,29 @@ fn cwd_wrapper_files(
                 "  export COLORTERM=truecolor\n",
                 "{start_dir_cmd}",
                 "fi\n",
-                "[ -f ~/.zshenv ] && . ~/.zshenv\n",
+                "if [ -n \"${{_ZT_ORIG_ZDOTDIR:-}}\" ] && [ \"$_ZT_ORIG_ZDOTDIR\" != \"{dir}\" ]; then\n",
+                "  _zt_orig=\"$_ZT_ORIG_ZDOTDIR\"\n",
+                "  unset _ZT_ORIG_ZDOTDIR\n",
+                "  if [ -f ~/.zshenv ]; then . ~/.zshenv || :; fi\n",
+                "  if [ -z \"${{ZDOTDIR:-}}\" ]; then\n",
+                "    export ZDOTDIR=\"$_zt_orig\"\n",
+                "    if [ \"${{ZDOTDIR%/}}\" != \"${{HOME%/}}\" ] && [ -f \"$ZDOTDIR/.zshenv\" ]; then . \"$ZDOTDIR/.zshenv\" || :; fi\n",
+                "  fi\n",
+                "  unset _zt_orig\n",
+                "else\n",
+                "  unset _ZT_ORIG_ZDOTDIR\n",
+                "  if [ -f ~/.zshenv ]; then . ~/.zshenv || :; fi\n",
+                "fi\n",
             ),
             dir = dir,
             outer = outer,
             start_dir_cmd = start_dir_cmd,
         );
-        Some((
-            vec![(format!("{}/.zshenv", dir), zshenv.into_bytes())],
-            format!("exec env ZDOTDIR={} zsh -il", dir),
-        ))
+        let exec = format!(
+            "if [ -n \"${{ZDOTDIR:-}}\" ]; then exec env _ZT_ORIG_ZDOTDIR=\"$ZDOTDIR\" ZDOTDIR={dir} zsh -il; else exec env ZDOTDIR={dir} zsh -il; fi",
+            dir = dir,
+        );
+        Some((vec![(format!("{}/.zshenv", dir), zshenv.into_bytes())], exec))
     } else {
         None
     }
@@ -3823,6 +3863,9 @@ enum CwdFollowUnavailable {
     /// The wrapped shell could not be started over the exec channel; the
     /// session falls back to a plain shell request on the same channel.
     WrapperStartFailed,
+    /// The deployed wrapper stayed on disk after shell startup (e.g., system
+    /// /etc/zshenv unconditionally overwrote ZDOTDIR) and was cleaned up over SFTP.
+    WrapperNotLoaded,
 }
 
 impl CwdFollowUnavailable {
@@ -3835,7 +3878,60 @@ impl CwdFollowUnavailable {
             Self::WrapperUploadFailed => "目录跟随组件部署失败",
             Self::PrepTimedOut => "目录跟随组件准备超时",
             Self::WrapperStartFailed => "目录跟随组件启动失败",
+            Self::WrapperNotLoaded => "目录跟随组件未被远程 Shell 加载",
         }
+    }
+}
+
+fn emit_cwd_follow_unavailable(
+    app: &AppHandle,
+    tab_id: &str,
+    renderer_id: &str,
+    cause: &CwdFollowUnavailable,
+) {
+    let _ = app.emit(
+        "sftp-cwd-follow-unavailable",
+        json!({
+            "tabId": tab_id,
+            "rendererId": renderer_id,
+            "reason": cause.reason(),
+        }),
+    );
+}
+
+/// Remote paths deployed for a followCwd RC wrapper, paired with the SFTP
+/// session used to probe or remove them.
+struct DeployedWrapperPaths {
+    sftp: Arc<russh_sftp::client::SftpSession>,
+    /// Directories ordered deepest-first (`[inner, outer]`) for sequential rmdir.
+    dirs: Vec<String>,
+    files: Vec<String>,
+}
+
+impl DeployedWrapperPaths {
+    fn new(
+        sftp: Arc<russh_sftp::client::SftpSession>,
+        dirs: Vec<String>,
+        files: Vec<String>,
+    ) -> Self {
+        Self { sftp, dirs, files }
+    }
+
+    fn take_paths(&mut self) -> Self {
+        Self {
+            sftp: Arc::clone(&self.sftp),
+            dirs: std::mem::take(&mut self.dirs),
+            files: std::mem::take(&mut self.files),
+        }
+    }
+}
+
+impl std::fmt::Debug for DeployedWrapperPaths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeployedWrapperPaths")
+            .field("dirs", &self.dirs)
+            .field("files", &self.files)
+            .finish()
     }
 }
 
@@ -3875,9 +3971,7 @@ async fn prepare_cwd_wrapper(
     // handle into `slot`. It is disarmed once the caller owns the paths or an
     // inline error runs bounded cleanup directly.
     let mut cleanup = CwdWrapperCleanup {
-        sftp: Arc::clone(&sftp),
-        dirs: Vec::new(),
-        files: Vec::new(),
+        paths: DeployedWrapperPaths::new(Arc::clone(&sftp), Vec::new(), Vec::new()),
         cleanup_slot: Some(Arc::clone(&slot)),
         active: false,
     };
@@ -3886,7 +3980,7 @@ async fn prepare_cwd_wrapper(
     if sftp.create_dir(&outer_dir).await.is_err() {
         return Err(CwdFollowUnavailable::WrapperUploadFailed);
     }
-    cleanup.dirs = vec![outer_dir.clone()];
+    cleanup.paths.dirs = vec![outer_dir.clone()];
     cleanup.active = true;
     // Step 2: lock the outer directory to 0700 BEFORE creating the inner
     // wrapper directory. Even on hosts with umask 002/000, no non-owner can
@@ -3896,7 +3990,12 @@ async fn prepare_cwd_wrapper(
         .await
         .is_err()
     {
-        cleanup_cwd_wrapper(Arc::clone(&sftp), vec![outer_dir], Vec::new()).await;
+        cleanup_cwd_wrapper(DeployedWrapperPaths::new(
+            Arc::clone(&sftp),
+            vec![outer_dir],
+            Vec::new(),
+        ))
+        .await;
         cleanup.active = false;
         return Err(CwdFollowUnavailable::WrapperUploadFailed);
     }
@@ -3908,19 +4007,29 @@ async fn prepare_cwd_wrapper(
     // chmod, create_dir fails with EEXIST and aborts; any other planted file in
     // `outer_dir` is ignored because ZDOTDIR/rcfile point only to `inner_dir`.
     let dirs_deepest_first = vec![inner_dir.clone(), outer_dir.clone()];
-    cleanup.dirs = dirs_deepest_first.clone();
+    cleanup.paths.dirs = dirs_deepest_first.clone();
     if sftp.create_dir(&inner_dir).await.is_err() {
-        cleanup_cwd_wrapper(Arc::clone(&sftp), vec![outer_dir], Vec::new()).await;
+        cleanup_cwd_wrapper(DeployedWrapperPaths::new(
+            Arc::clone(&sftp),
+            vec![outer_dir],
+            Vec::new(),
+        ))
+        .await;
         cleanup.active = false;
         return Err(CwdFollowUnavailable::WrapperUploadFailed);
     }
-    cleanup.files = file_paths.clone();
+    cleanup.paths.files = file_paths.clone();
     if sftp
         .set_metadata(&inner_dir, cwd_wrapper_dir_attributes())
         .await
         .is_err()
     {
-        cleanup_cwd_wrapper(Arc::clone(&sftp), dirs_deepest_first, Vec::new()).await;
+        cleanup_cwd_wrapper(DeployedWrapperPaths::new(
+            Arc::clone(&sftp),
+            dirs_deepest_first,
+            Vec::new(),
+        ))
+        .await;
         cleanup.active = false;
         return Err(CwdFollowUnavailable::WrapperUploadFailed);
     }
@@ -3928,7 +4037,12 @@ async fn prepare_cwd_wrapper(
         if sftp_write_private_file(&sftp, path, content).await.is_err() {
             // Fail closed: run bounded cleanup to remove any uploaded files
             // and both directories, then degrade to a plain shell.
-            cleanup_cwd_wrapper(Arc::clone(&sftp), dirs_deepest_first, file_paths).await;
+            cleanup_cwd_wrapper(DeployedWrapperPaths::new(
+                Arc::clone(&sftp),
+                dirs_deepest_first,
+                file_paths,
+            ))
+            .await;
             cleanup.active = false;
             return Err(CwdFollowUnavailable::WrapperUploadFailed);
         }
@@ -3948,25 +4062,16 @@ struct CwdWrapper {
 }
 
 impl CwdWrapper {
-    /// The shell accepted the exec and its rc files delete themselves.
+    #[cfg(test)]
     fn disarm(&mut self) {
         self.cleanup.active = false;
     }
 
-    /// Stop guarding and hand the paths to an explicit cleanup.
-    fn take_cleanup(
-        &mut self,
-    ) -> (
-        Arc<russh_sftp::client::SftpSession>,
-        Vec<String>,
-        Vec<String>,
-    ) {
+    /// Stop guarding and hand the deployed paths to an explicit cleanup or
+    /// post-start residue verifier.
+    fn take_cleanup(&mut self) -> DeployedWrapperPaths {
         self.cleanup.active = false;
-        (
-            Arc::clone(&self.cleanup.sftp),
-            std::mem::take(&mut self.cleanup.dirs),
-            std::mem::take(&mut self.cleanup.files),
-        )
+        self.cleanup.paths.take_paths()
     }
 }
 
@@ -3974,15 +4079,13 @@ impl CwdWrapper {
 /// or the shell never starts. Cleanup is best effort: the SFTP channel may
 /// already be unusable, and it must never delay the fallback to a plain shell.
 ///
-/// Two cases stay uncovered by design: a cancel before the server's outer mkdir
-/// reply can leave a directory this process never learned about, and a shell
-/// killed between the exec reply and sourcing its rc leaves residue the shell
-/// owns.
+/// Only one case stays uncovered by design: a cancel before the server's outer
+/// mkdir reply can leave a directory this process never learned about. Once
+/// shell startup succeeds, `CwdWrapperVerifier` covers both wrappers bypassed
+/// by remote startup files (e.g., unconditional ZDOTDIR in /etc/zshenv) and
+/// shells killed or closed before sourcing their rc.
 struct CwdWrapperCleanup {
-    sftp: Arc<russh_sftp::client::SftpSession>,
-    /// Directories ordered deepest-first (`[inner, outer]`) for sequential rmdir.
-    dirs: Vec<String>,
-    files: Vec<String>,
+    paths: DeployedWrapperPaths,
     cleanup_slot: Option<WrapperSlot>,
     active: bool,
 }
@@ -3990,8 +4093,7 @@ struct CwdWrapperCleanup {
 impl std::fmt::Debug for CwdWrapperCleanup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CwdWrapperCleanup")
-            .field("dirs", &self.dirs)
-            .field("files", &self.files)
+            .field("paths", &self.paths)
             .field("active", &self.active)
             .finish()
     }
@@ -4002,11 +4104,7 @@ impl Drop for CwdWrapperCleanup {
         if !self.active {
             return;
         }
-        let handle = spawn_cwd_wrapper_cleanup(
-            Arc::clone(&self.sftp),
-            std::mem::take(&mut self.dirs),
-            std::mem::take(&mut self.files),
-        );
+        let handle = spawn_cwd_wrapper_cleanup(self.paths.take_paths());
         if let Some(slot) = self.cleanup_slot.take() {
             *slot.lock() = handle;
         }
@@ -4017,8 +4115,7 @@ impl Drop for CwdWrapperCleanup {
 /// running, so remote file removal must not gate it.
 fn discard_cwd_wrapper(wrapper: &mut Option<CwdWrapper>) {
     if let Some(mut deployed) = wrapper.take() {
-        let (sftp, dirs, files) = deployed.take_cleanup();
-        spawn_cwd_wrapper_cleanup(sftp, dirs, files);
+        spawn_cwd_wrapper_cleanup(deployed.take_cleanup());
     }
 }
 
@@ -4026,34 +4123,37 @@ fn discard_cwd_wrapper(wrapper: &mut Option<CwdWrapper>) {
 /// never sources and the wrapper would otherwise stay on the host).
 async fn discard_cwd_wrapper_awaited(wrapper: &mut Option<CwdWrapper>) {
     if let Some(mut deployed) = wrapper.take() {
-        let (sftp, dirs, files) = deployed.take_cleanup();
-        cleanup_cwd_wrapper(sftp, dirs, files).await;
+        cleanup_cwd_wrapper(deployed.take_cleanup()).await;
     }
 }
 
 /// Settle the deployed wrapper once the shell-start outcome is known.
 ///
-/// A running shell owns its rc files (the rc deletes them), a rejected exec is
-/// discarded while the fallback shell keeps running, and a failed start is
-/// cleaned up before the session closes. A confirmed rejection with a failed
-/// start takes the awaited path, because no shell survives to wait on it.
-async fn settle_cwd_wrapper(wrapper: &mut Option<CwdWrapper>, rejected: bool, started: bool) {
+/// A running shell's deployed paths are returned (with the drop guard disarmed)
+/// for post-start residue verification, a rejected exec is discarded while the
+/// fallback shell keeps running, and a failed start is cleaned up before the
+/// session closes. A confirmed rejection with a failed start takes the awaited
+/// path, because no shell survives to wait on it.
+async fn settle_cwd_wrapper(
+    wrapper: &mut Option<CwdWrapper>,
+    rejected: bool,
+    started: bool,
+) -> Option<DeployedWrapperPaths> {
     if !started {
         discard_cwd_wrapper_awaited(wrapper).await;
+        None
     } else if rejected {
         discard_cwd_wrapper(wrapper);
-    } else if let Some(mut deployed) = wrapper.take() {
-        deployed.disarm();
+        None
+    } else {
+        wrapper.take().map(|mut deployed| deployed.take_cleanup())
     }
 }
 
-/// Remove a wrapper the shell never took ownership of. Callers either await it
+/// Remove a wrapper the shell never consumed. Callers either await it
 /// (bounded) before closing the SFTP channel or let it run detached.
-async fn cleanup_cwd_wrapper(
-    sftp: Arc<russh_sftp::client::SftpSession>,
-    dirs: Vec<String>,
-    files: Vec<String>,
-) {
+async fn cleanup_cwd_wrapper(paths: DeployedWrapperPaths) {
+    let DeployedWrapperPaths { sftp, dirs, files } = paths;
     let _ = tokio::time::timeout(SSH_SHELL_CLEANUP_TIMEOUT, async move {
         // Remove the files concurrently, then remove each directory deepest-first.
         let mut removals = tokio::task::JoinSet::new();
@@ -4073,13 +4173,176 @@ async fn cleanup_cwd_wrapper(
 
 /// Start a detached cleanup when a runtime is available. Without one (process
 /// teardown) the paths are skipped silently.
-fn spawn_cwd_wrapper_cleanup(
-    sftp: Arc<russh_sftp::client::SftpSession>,
-    dirs: Vec<String>,
-    files: Vec<String>,
-) -> Option<tokio::task::JoinHandle<()>> {
+fn spawn_cwd_wrapper_cleanup(paths: DeployedWrapperPaths) -> Option<tokio::task::JoinHandle<()>> {
     let runtime = tokio::runtime::Handle::try_current().ok()?;
-    Some(runtime.spawn(cleanup_cwd_wrapper(sftp, dirs, files)))
+    Some(runtime.spawn(cleanup_cwd_wrapper(paths)))
+}
+
+/// Delay after shell startup before probing whether the remote shell consumed
+/// and deleted its followCwd wrapper. Both bash and zsh wrappers remove their
+/// own files on lines 1-2 before loading user profiles, so residue still on
+/// disk after this window indicates the shell bypassed the wrapper.
+const SSH_CWD_WRAPPER_VERIFY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapperProbeState {
+    Present,
+    Absent,
+    Indeterminate,
+}
+
+/// Result of checking whether the remote shell consumed its deployed wrapper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapperVerifyOutcome {
+    /// Every deployed wrapper file returned SFTP NoSuchFile (self-deleted).
+    Consumed,
+    /// At least one wrapper file remained on disk on a live session with no
+    /// observed CWD report; the leftover wrapper was cleaned up over SFTP.
+    BypassedAndCleaned,
+    /// Probe was inconclusive (SFTP error/timeout, session ending early, or a
+    /// valid CWD report already arrived). Confirmed residue is still cleaned up
+    /// silently without surfacing a user notification.
+    Inconclusive,
+}
+
+async fn probe_deployed_wrapper_files(paths: &DeployedWrapperPaths) -> WrapperProbeState {
+    if paths.files.is_empty() {
+        return WrapperProbeState::Absent;
+    }
+    let probed = tokio::time::timeout(SSH_SHELL_CLEANUP_TIMEOUT, async {
+        let mut all_absent = true;
+        for path in &paths.files {
+            // Use lstat (symlink_metadata) to avoid following symlinks in /tmp.
+            match paths.sftp.symlink_metadata(path.as_str()).await {
+                Ok(_) => return WrapperProbeState::Present,
+                Err(russh_sftp::client::error::Error::Status(status))
+                    if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile => {}
+                Err(_) => {
+                    all_absent = false;
+                }
+            }
+        }
+        if all_absent {
+            WrapperProbeState::Absent
+        } else {
+            WrapperProbeState::Indeterminate
+        }
+    })
+    .await;
+    probed.unwrap_or(WrapperProbeState::Indeterminate)
+}
+
+/// Probe whether the remote shell consumed its deployed followCwd wrapper after
+/// `delay` (or immediately on early `shutdown_rx`), removing any unconsumed
+/// wrapper over SFTP and distinguishing a live silent bypass from normal
+/// consumption or teardown.
+async fn verify_cwd_wrapper_consumed(
+    paths: DeployedWrapperPaths,
+    cwd: Arc<Mutex<Option<String>>>,
+    disconnected: Arc<AtomicBool>,
+    delay: std::time::Duration,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> WrapperVerifyOutcome {
+    let shutdown_triggered = tokio::select! {
+        biased;
+        _ = shutdown_rx => true,
+        () = tokio::time::sleep(delay) => false,
+    };
+    match probe_deployed_wrapper_files(&paths).await {
+        WrapperProbeState::Present => {
+            cleanup_cwd_wrapper(paths).await;
+            if shutdown_triggered
+                || disconnected.load(std::sync::atomic::Ordering::Acquire)
+                || cwd.lock().is_some()
+            {
+                WrapperVerifyOutcome::Inconclusive
+            } else {
+                WrapperVerifyOutcome::BypassedAndCleaned
+            }
+        }
+        WrapperProbeState::Absent => WrapperVerifyOutcome::Consumed,
+        WrapperProbeState::Indeterminate => WrapperVerifyOutcome::Inconclusive,
+    }
+}
+
+/// Lifecycle handle for the post-start wrapper verification task owned by a
+/// live `SshSession`. Signalling shutdown wakes the probe before transport
+/// disconnect so a shell killed or closed prior to sourcing its rc still gets
+/// bounded SFTP cleanup without raising a stale toast.
+struct CwdWrapperVerifier {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    session_ended: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CwdWrapperVerifier {
+    fn spawn(
+        paths: DeployedWrapperPaths,
+        cwd: Arc<Mutex<Option<String>>>,
+        session_ended: Arc<AtomicBool>,
+        disconnected_announced: Arc<AtomicBool>,
+        delay: std::time::Duration,
+        on_bypassed: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let ended_for_task = Arc::clone(&session_ended);
+        let task = tokio::spawn(async move {
+            let outcome = verify_cwd_wrapper_consumed(
+                paths,
+                cwd,
+                Arc::clone(&ended_for_task),
+                delay,
+                shutdown_rx,
+            )
+            .await;
+            if outcome == WrapperVerifyOutcome::BypassedAndCleaned
+                && !ended_for_task.load(std::sync::atomic::Ordering::Acquire)
+                && !disconnected_announced.load(std::sync::atomic::Ordering::Acquire)
+            {
+                on_bypassed();
+            }
+        });
+        Self {
+            shutdown_tx: Some(shutdown_tx),
+            session_ended,
+            task,
+        }
+    }
+
+    /// Lock-free signal callable while holding the SessionMap lock so a
+    /// concurrent verification cannot emit a stale notice during teardown.
+    fn mark_ending(&self) {
+        self.session_ended
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Wake the verifier for early teardown and wait (bounded) for probe and
+    /// any residue cleanup to complete before disconnecting the SSH transport.
+    async fn finish(mut self) {
+        self.mark_ending();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        // Probe and cleanup each bound themselves to SSH_SHELL_CLEANUP_TIMEOUT;
+        // allow room for both when SFTP is responsive, while a dead channel
+        // exits as soon as the probe hits its 1s timeout.
+        let outer_timeout = SSH_SHELL_CLEANUP_TIMEOUT.saturating_mul(2);
+        if tokio::time::timeout(outer_timeout, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+        }
+    }
+}
+
+impl Drop for CwdWrapperVerifier {
+    fn drop(&mut self) {
+        self.mark_ending();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 struct ShellStartup {
@@ -4405,6 +4668,17 @@ pub async fn ssh_connect(
                 return Ok(json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }));
             }
         };
+        ($h:expr, $settled:expr) => {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(paths) = $settled.take() {
+                    cleanup_cwd_wrapper(paths).await;
+                }
+                let _ = $h
+                    .disconnect(russh::Disconnect::ByApplication, "ZTerm cancelled", "")
+                    .await;
+                return Ok(json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }));
+            }
+        };
     }
 
     // Credential provenance and values were snapshotted together before the
@@ -4707,10 +4981,7 @@ pub async fn ssh_connect(
                         eprintln!("[zterm] followCwd: no RC wrapper for fish; relying on native OSC 1337 reporting");
                     } else {
                         eprintln!("[zterm] followCwd unavailable: {}", cause.reason());
-                        let _ = app.emit(
-                            "sftp-cwd-follow-unavailable",
-                            json!({ "tabId": tab_id, "rendererId": renderer_id, "reason": cause.reason() }),
-                        );
+                        emit_cwd_follow_unavailable(&app, &tab_id, &renderer_id, &cause);
                     }
                 }
             },
@@ -4718,9 +4989,11 @@ pub async fn ssh_connect(
             // shell with an explicit reason instead of failing the connection.
             EstablishOutcome::TimedOut => {
                 eprintln!("[zterm] followCwd SFTP prep timed out; continuing with a plain shell");
-                let _ = app.emit(
-                    "sftp-cwd-follow-unavailable",
-                    json!({ "tabId": tab_id, "rendererId": renderer_id, "reason": CwdFollowUnavailable::PrepTimedOut.reason() }),
+                emit_cwd_follow_unavailable(
+                    &app,
+                    &tab_id,
+                    &renderer_id,
+                    &CwdFollowUnavailable::PrepTimedOut,
                 );
             }
             EstablishOutcome::Cancelled => {
@@ -4761,18 +5034,21 @@ pub async fn ssh_connect(
     if confirmed_wrapper_rejection {
         // The refusal was confirmed even if the fallback later failed, timed
         // out, or was cancelled. This is the only emission site for that cause.
-        let _ = app.emit(
-            "sftp-cwd-follow-unavailable",
-            json!({ "tabId": tab_id, "rendererId": renderer_id, "reason": CwdFollowUnavailable::WrapperStartFailed.reason() }),
+        emit_cwd_follow_unavailable(
+            &app,
+            &tab_id,
+            &renderer_id,
+            &CwdFollowUnavailable::WrapperStartFailed,
         );
     }
-    let shell_start = match shell_start_result {
+    let (shell_start, mut settled_wrapper) = match shell_start_result {
         Ok(started) => {
-            // The login shell is running. Its rc file deletes the wrapper, so
-            // a clean start only disarms the guard; a confirmed rejection while
-            // the fallback keeps running is discarded without blocking it.
-            settle_cwd_wrapper(&mut wrapper, confirmed_wrapper_rejection, true).await;
-            started
+            // The login shell is running. Take the deployed paths for post-start
+            // verification (disarming the prep drop guard); a confirmed rejection
+            // while the fallback keeps running is discarded without blocking it.
+            let settled =
+                settle_cwd_wrapper(&mut wrapper, confirmed_wrapper_rejection, true).await;
+            (started, settled)
         }
         Err(error) => {
             // No confirmed shell start: the wrapper was never sourced. Settle
@@ -4780,7 +5056,7 @@ pub async fn ssh_connect(
             // channel can still remove the files. A confirmed rejection takes
             // the same awaited path here because no shell survives to wait on a
             // detached removal.
-            settle_cwd_wrapper(&mut wrapper, confirmed_wrapper_rejection, false).await;
+            let _ = settle_cwd_wrapper(&mut wrapper, confirmed_wrapper_rejection, false).await;
             let _ = tokio::time::timeout(
                 SSH_SHELL_CLEANUP_TIMEOUT,
                 handle.disconnect(
@@ -4818,7 +5094,7 @@ pub async fn ssh_connect(
         exec_cmd.is_some(),
         confirmed_wrapper_rejection,
     );
-    cancelled!(handle);
+    cancelled!(handle, settled_wrapper);
 
     // Wrap handle in Arc for writer task & session store (Handle::data takes &self)
     let handle = Arc::new(handle);
@@ -4861,6 +5137,8 @@ pub async fn ssh_connect(
     let reader_writer = writer_tx.clone();
     let cwd = Arc::new(Mutex::new(None::<String>));
     let cwd_reader = Arc::clone(&cwd);
+    let wrapper_session_ended = Arc::new(AtomicBool::new(false));
+    let wrapper_session_ended_reader = Arc::clone(&wrapper_session_ended);
     let reason_reader = Arc::clone(&disconnect_reason);
     let announced_reader = Arc::clone(&disconnected_announced);
     let state_reader = state.inner().clone();
@@ -4993,11 +5271,15 @@ pub async fn ssh_connect(
                             } else {
                                 "channel-closed"
                             };
+                            wrapper_session_ended_reader
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
                             emit_ssh_disconnected(&app2, &tid, Some(&rid), Some(path), &reason_reader, &announced_reader);
                             break;
                         }
                         None => {
                             flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_armed);
+                            wrapper_session_ended_reader
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
                             emit_ssh_disconnected(&app2, &tid, Some(&rid), Some("session-ended"), &reason_reader, &announced_reader);
                             break;
                         }
@@ -5014,28 +5296,60 @@ pub async fn ssh_connect(
                 }
             }
         }
+        // Mark session teardown immediately so any concurrent post-start
+        // wrapper verification skips user notifications and cleans up silently.
+        wrapper_session_ended_reader.store(true, std::sync::atomic::Ordering::SeqCst);
         // The session is over: drop its map entry so input for a dead tab is
         // rejected instead of queued into a closed channel, stop the writer
-        // task, cancel any in-flight SFTP transfers, and explicitly disconnect
-        // the SSH transport so remote sshd does not linger behind a wedged
-        // SFTP channel after the shell exited.
+        // task, finish any pending wrapper cleanup while the transport is open,
+        // cancel any in-flight SFTP transfers, and explicitly disconnect the
+        // SSH transport so remote sshd does not linger behind a wedged SFTP
+        // channel after the shell exited.
         let finished = reap_reader_session(&state_reader, &tid, &handle_reader);
-        if let Some(SessionType::Ssh(session)) = finished {
+        if let Some(SessionType::Ssh(mut session)) = finished {
             let handle = Arc::clone(&session.handle);
             let cancels = Arc::clone(&session.transfer_cancels);
+            let verifier = session.wrapper_verifier.take();
             drop(session);
-            finish_reaped_ssh_session(&handle, cancels).await;
+            finish_reaped_ssh_session(&handle, cancels, verifier).await;
         }
     });
 
     let cancels: TransferCancels = Arc::new(Mutex::new(HashMap::new()));
 
-    // Final check before registering: if cancelled meanwhile (tab close/reconnect), skip registration and events — the connection is dropped silently
-    cancelled!(handle);
+    // Final check before registering: if cancelled meanwhile (tab close/reconnect), clean up any settled wrapper and drop silently
+    cancelled!(handle, settled_wrapper);
     // Remove only THIS attempt's registration (identity-checked by token +
     // backend id): a successor attempt of the same lineage registers under
     // its own token and must keep its cancel handle.
     complete_pending(&mut *pending_state.lock(), &attempt_id, &tab_id);
+
+    // Spawn the post-start wrapper verifier only once the session is committed
+    // to registration (no further cancellation exits remain).
+    let wrapper_verifier = settled_wrapper.take().map(|paths| {
+        let app_for_probe = app.clone();
+        let tab_for_probe = tab_id.clone();
+        let renderer_for_probe = renderer_id.clone();
+        CwdWrapperVerifier::spawn(
+            paths,
+            Arc::clone(&cwd),
+            Arc::clone(&wrapper_session_ended),
+            Arc::clone(&disconnected_announced),
+            SSH_CWD_WRAPPER_VERIFY_DELAY,
+            move || {
+                eprintln!(
+                    "[zterm] followCwd unavailable: {}",
+                    CwdFollowUnavailable::WrapperNotLoaded.reason()
+                );
+                emit_cwd_follow_unavailable(
+                    &app_for_probe,
+                    &tab_for_probe,
+                    &renderer_for_probe,
+                    &CwdFollowUnavailable::WrapperNotLoaded,
+                );
+            },
+        )
+    });
 
     // Store session. Session ids are minted uniquely per attempt (SSH_COUNTER),
     // so this insert should never replace a live entry; bind the return value
@@ -5055,6 +5369,7 @@ pub async fn ssh_connect(
                 cwd,
                 disconnect_reason,
                 disconnected_announced,
+                wrapper_verifier,
             }),
         )
     };
@@ -5094,6 +5409,16 @@ fn mark_user_close(slot: &Mutex<Option<String>>) {
     guard.get_or_insert_with(|| USER_CLOSE_REASON.to_string());
 }
 
+/// Prepare an SSH session for a user-initiated close while the SessionMap lock
+/// is still held: pre-fill the user-close reason and mark any post-start
+/// wrapper verifier as ending so concurrent probes cannot emit a stale notice.
+fn prepare_ssh_user_close(session: &SshSession) {
+    mark_user_close(&session.disconnect_reason);
+    if let Some(ref verifier) = session.wrapper_verifier {
+        verifier.mark_ending();
+    }
+}
+
 /// Take the SSH session for `tab_id` out of the map for an explicit
 /// disconnect. Non-SSH entries sharing the id space (a local PTY) stay
 /// registered: local teardown is pty_destroy's job, and dropping the entry
@@ -5110,7 +5435,7 @@ fn take_ssh_for_disconnect(
             // disconnected() keeps a label that is already present, and russh's
             // Error::Disconnect carries no information, so label the close
             // before the session can become unreachable.
-            mark_user_close(&session.disconnect_reason);
+            prepare_ssh_user_close(&session);
             Some(session)
         }
         other => {
@@ -5181,30 +5506,25 @@ pub async fn ssh_disconnect(
         let mut map = state.lock();
         take_ssh_for_disconnect(&mut map, &tab_id)
     };
-    let close_handle = removed.map(|session| {
-        let close_handle = (
-            session.handle.clone(),
-            session.transfer_cancels.clone(),
-            Arc::clone(&session.disconnect_reason),
-            Arc::clone(&session.disconnected_announced),
-        );
-        // Dropping the session drops the writer_tx, which stops the writer task.
-        // The reader task may observe EOF first; the announcement flag makes
-        // this path and the reader emit exactly one ssh-disconnected together.
-        drop(session);
-        close_handle
-    });
-    if let Some((h, cancels, reason, announced)) = close_handle {
-        // Cancel in-flight SFTP transfers first so their tasks drop temp
-        // files and release the handle before the channel goes away; the
-        // helper waits briefly for the registry to drain.
-        cancel_sftp_transfers(&cancels).await;
-        // Disconnect explicitly so the remote session ends at once (Drop refcounting alone is not enough)
-        let _ = h
-            .disconnect(russh::Disconnect::ByApplication, "ZTerm closed", "")
-            .await
-            .ok();
-        emit_ssh_disconnected(&app, &tab_id, None, None, &reason, &announced);
+    let close_plan = removed.map(|session| close_plan_for_session(SessionType::Ssh(session)));
+    if let Some(SessionClosePlan::Ssh {
+        handle,
+        cancels,
+        wrapper_verifier,
+        reason,
+        announced,
+    }) = close_plan
+    {
+        finish_user_closed_ssh_session(
+            &app,
+            &tab_id,
+            &handle,
+            cancels,
+            wrapper_verifier,
+            &reason,
+            &announced,
+        )
+        .await;
     }
     Ok(json!({ "ok": true }))
 }
@@ -5379,6 +5699,7 @@ enum SessionClosePlan {
     Ssh {
         handle: Arc<russh::client::Handle<SshHandler>>,
         cancels: TransferCancels,
+        wrapper_verifier: Option<CwdWrapperVerifier>,
         reason: Arc<Mutex<Option<String>>>,
         announced: Arc<AtomicBool>,
     },
@@ -5388,7 +5709,7 @@ enum SessionClosePlan {
 /// lock is released. The local child kill is a quick TerminateProcess; the
 /// blocking part is the ConPTY handle drop inside the returned plan, which the
 /// caller performs on the blocking pool. The SSH branch stops the session's
-/// writer task by dropping it; the caller awaits cancel/disconnect/emit.
+/// writer task by dropping it; the caller awaits verifier/cancel/disconnect/emit.
 fn close_plan_for_session(session: SessionType) -> SessionClosePlan {
     match session {
         SessionType::Local(mut session) => {
@@ -5398,9 +5719,10 @@ fn close_plan_for_session(session: SessionType) -> SessionClosePlan {
             let _ = session.child.kill();
             SessionClosePlan::Local(session)
         }
-        SessionType::Ssh(session) => {
+        SessionType::Ssh(mut session) => {
             let handle = session.handle.clone();
             let cancels = session.transfer_cancels.clone();
+            let wrapper_verifier = session.wrapper_verifier.take();
             let reason = Arc::clone(&session.disconnect_reason);
             let announced = Arc::clone(&session.disconnected_announced);
             // Dropping the session drops the writer_tx, which stops the writer
@@ -5410,6 +5732,7 @@ fn close_plan_for_session(session: SessionType) -> SessionClosePlan {
             SessionClosePlan::Ssh {
                 handle,
                 cancels,
+                wrapper_verifier,
                 reason,
                 announced,
             }
@@ -5444,13 +5767,46 @@ fn take_session_for_close<V, T>(
     Some(close(removed))
 }
 
-/// Finish tearing down an SSH session reaped by its channel reader: drain
-/// active SFTP transfers and send a bounded transport disconnect so the remote
+/// Finish tearing down an SSH session closed by the user (`ssh_disconnect` or
+/// `pty_destroy`): finish any pending followCwd wrapper cleanup while the
+/// transport is still open, drain active SFTP transfers, disconnect the SSH
+/// handle, and emit the single ssh-disconnected event.
+async fn finish_user_closed_ssh_session(
+    app: &AppHandle,
+    tab_id: &str,
+    handle: &russh::client::Handle<SshHandler>,
+    cancels: TransferCancels,
+    wrapper_verifier: Option<CwdWrapperVerifier>,
+    reason: &Arc<Mutex<Option<String>>>,
+    announced: &AtomicBool,
+) {
+    if let Some(verifier) = wrapper_verifier {
+        verifier.finish().await;
+    }
+    // Cancel in-flight SFTP transfers first so their tasks drop temp files and
+    // release the handle before the channel goes away; the helper waits briefly
+    // for the registry to drain.
+    cancel_sftp_transfers(&cancels).await;
+    // Disconnect explicitly so the remote session ends at once (Drop refcounting alone is not enough)
+    let _ = handle
+        .disconnect(russh::Disconnect::ByApplication, "ZTerm closed", "")
+        .await
+        .ok();
+    emit_ssh_disconnected(app, tab_id, None, None, reason, announced);
+}
+
+/// Finish tearing down an SSH session reaped by its channel reader: finish any
+/// pending followCwd wrapper verification while SFTP is still reachable, drain
+/// active SFTP transfers, and send a bounded transport disconnect so the remote
 /// sshd exits even when an SFTP channel outlives the shell.
 async fn finish_reaped_ssh_session<H: russh::client::Handler + 'static>(
     handle: &russh::client::Handle<H>,
     cancels: TransferCancels,
+    wrapper_verifier: Option<CwdWrapperVerifier>,
 ) {
+    if let Some(verifier) = wrapper_verifier {
+        verifier.finish().await;
+    }
     cancel_sftp_transfers(&cancels).await;
     let _ = tokio::time::timeout(
         SSH_SHELL_CLEANUP_TIMEOUT,
@@ -5546,7 +5902,7 @@ pub async fn pty_destroy(
             // Label a user close before the session can leave the map, so the
             // handler's disconnected() cannot win with a generic error.
             if let SessionType::Ssh(session) = session {
-                mark_user_close(&session.disconnect_reason);
+                prepare_ssh_user_close(session);
             }
         },
         close_plan_for_session,
@@ -5561,18 +5917,20 @@ pub async fn pty_destroy(
         Some(SessionClosePlan::Ssh {
             handle,
             cancels,
+            wrapper_verifier,
             reason,
             announced,
         }) => {
-            // Cancel in-flight SFTP transfers first so their tasks drop temp
-            // files before the session is disconnected underneath them.
-            cancel_sftp_transfers(&cancels).await;
-            // Disconnect explicitly so the remote session ends at once (Drop refcounting alone is not enough)
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "ZTerm closed", "")
-                .await
-                .ok();
-            emit_ssh_disconnected(&app, &tab_id, None, None, &reason, &announced);
+            finish_user_closed_ssh_session(
+                &app,
+                &tab_id,
+                &handle,
+                cancels,
+                wrapper_verifier,
+                &reason,
+                &announced,
+            )
+            .await;
         }
         None => {}
     }
@@ -10842,7 +11200,7 @@ mod tests {
             cancels_bg.lock().remove("xfer_1");
         });
 
-        finish_reaped_ssh_session(&fixture.handle, cancels).await;
+        finish_reaped_ssh_session(&fixture.handle, cancels, None).await;
 
         assert!(
             signal.is_cancelled(),
@@ -10853,6 +11211,75 @@ mod tests {
             reopened.is_err(),
             "reap teardown must explicitly disconnect the SSH transport"
         );
+    }
+
+    #[tokio::test]
+    async fn finish_reaped_ssh_session_cleans_unconsumed_wrapper_before_disconnect() {
+        let root = wrapper_test_root("reap-cleans-wrapper");
+        let fixture =
+            shell_fixture_with_sftp(ShellServerMode::AcceptedExit, Some(root.clone())).await;
+        let sftp_channel = fixture.handle.channel_open_session().await.unwrap();
+        sftp_channel.request_subsystem(true, "sftp").await.unwrap();
+        let sftp = Arc::new(
+            russh_sftp::client::SftpSession::new(sftp_channel.into_stream())
+                .await
+                .unwrap(),
+        );
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::clone(&sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let outer_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let inner_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let rc_file = wrapper.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("started shell yields deployed paths");
+        assert!(root_path(&root, &rc_file).exists());
+
+        let cwd = Arc::new(Mutex::new(None::<String>));
+        let ended = Arc::new(AtomicBool::new(false));
+        let announced = Arc::new(AtomicBool::new(false));
+        let bypassed_fired = Arc::new(AtomicBool::new(false));
+        let bypassed_flag = Arc::clone(&bypassed_fired);
+        // Long delay ensures teardown (not the timer) triggers immediate cleanup.
+        let verifier = CwdWrapperVerifier::spawn(
+            paths,
+            cwd,
+            ended,
+            announced,
+            std::time::Duration::from_secs(60),
+            move || {
+                bypassed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+
+        let cancels: TransferCancels = Arc::new(Mutex::new(HashMap::new()));
+        finish_reaped_ssh_session(&fixture.handle, cancels, Some(verifier)).await;
+
+        assert!(
+            !root_path(&root, &rc_file).exists(),
+            "reap teardown must remove unconsumed wrapper file before transport disconnect"
+        );
+        assert!(
+            !root_path(&root, &inner_dir).exists(),
+            "reap teardown must remove inner wrapper dir before transport disconnect"
+        );
+        assert!(
+            !root_path(&root, &outer_dir).exists(),
+            "reap teardown must remove outer wrapper dir before transport disconnect"
+        );
+        assert!(
+            !bypassed_fired.load(std::sync::atomic::Ordering::SeqCst),
+            "early teardown cleanup must not fire the unavailable callback"
+        );
+        assert!(
+            fixture.handle.channel_open_session().await.is_err(),
+            "reap teardown must disconnect the SSH transport after cleanup"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -11278,6 +11705,7 @@ mod tests {
         setstats: Arc<Mutex<Vec<(String, SftpSetstat)>>>,
         open_calls: Arc<Mutex<Vec<(String, russh_sftp::protocol::OpenFlags, Option<u32>)>>>,
         fail_all_setstats: Arc<Mutex<bool>>,
+        fail_all_lstats: Arc<Mutex<bool>>,
         open_suffixes: Arc<Mutex<Vec<String>>>,
         // Holds an OPEN request before the file is created, so a test can drop
         // the client future with no server-side handle pinning the file.
@@ -11312,6 +11740,10 @@ mod tests {
 
         fn fail_every_setstat(&self) {
             *self.fail_all_setstats.lock() = true;
+        }
+
+        fn fail_every_lstat(&self) {
+            *self.fail_all_lstats.lock() = true;
         }
 
         fn fail_opens_with_suffix(&self, suffix: &str) {
@@ -11358,6 +11790,11 @@ mod tests {
         fn blocks_setstat(&self, path: &str) -> bool {
             let _ = path;
             *self.fail_all_setstats.lock()
+        }
+
+        fn blocks_lstat(&self, path: &str) -> bool {
+            let _ = path;
+            *self.fail_all_lstats.lock()
         }
 
         fn record_mkdir(&self, path: &str) {
@@ -11422,6 +11859,16 @@ mod tests {
             status_code: russh_sftp::protocol::StatusCode::Ok,
             error_message: String::new(),
             language_tag: String::new(),
+        }
+    }
+
+    fn io_error_to_sftp_status(err: std::io::Error) -> russh_sftp::protocol::StatusCode {
+        match err.kind() {
+            std::io::ErrorKind::NotFound => russh_sftp::protocol::StatusCode::NoSuchFile,
+            std::io::ErrorKind::PermissionDenied => {
+                russh_sftp::protocol::StatusCode::PermissionDenied
+            }
+            _ => russh_sftp::protocol::StatusCode::Failure,
         }
     }
 
@@ -11544,8 +11991,11 @@ mod tests {
             id: u32,
             path: String,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
-            let meta = std::fs::symlink_metadata(self.path(&path))
-                .map_err(|_| russh_sftp::protocol::StatusCode::NoSuchFile)?;
+            if self.failures.blocks_lstat(&path) {
+                return Err(russh_sftp::protocol::StatusCode::PermissionDenied);
+            }
+            let meta =
+                std::fs::symlink_metadata(self.path(&path)).map_err(io_error_to_sftp_status)?;
             Ok(russh_sftp::protocol::Attrs {
                 id,
                 attrs: russh_sftp::protocol::FileAttributes::from(&meta),
@@ -11611,8 +12061,8 @@ mod tests {
             if self.failures.blocks_setstat(&path) {
                 return Err(russh_sftp::protocol::StatusCode::Failure);
             }
-            let meta = std::fs::symlink_metadata(self.path(&path))
-                .map_err(|_| russh_sftp::protocol::StatusCode::NoSuchFile)?;
+            let meta =
+                std::fs::symlink_metadata(self.path(&path)).map_err(io_error_to_sftp_status)?;
             if meta.is_dir() && attrs.size.is_some() {
                 return Err(russh_sftp::protocol::StatusCode::Failure);
             }
@@ -11985,8 +12435,8 @@ mod tests {
         let deployed = prepare_cwd_wrapper(Arc::clone(&sftp), "tester", None, fresh_wrapper_slot())
             .await
             .expect("wrapper deployment");
-        let wrapper_dir = deployed.cleanup.dirs[1].clone();
-        assert!(root_path(&root, &deployed.cleanup.dirs[0]).exists());
+        let wrapper_dir = deployed.cleanup.paths.dirs[1].clone();
+        assert!(root_path(&root, &deployed.cleanup.paths.dirs[0]).exists());
         assert!(root_path(&root, &wrapper_dir).exists());
 
         let mut channel = fixture.handle.channel_open_session().await.unwrap();
@@ -12038,8 +12488,8 @@ mod tests {
         let deployed = prepare_cwd_wrapper(Arc::clone(&sftp), "tester", None, fresh_wrapper_slot())
             .await
             .expect("wrapper deployment");
-        let wrapper_dir = deployed.cleanup.dirs[1].clone();
-        assert!(root_path(&root, &deployed.cleanup.dirs[0]).exists());
+        let wrapper_dir = deployed.cleanup.paths.dirs[1].clone();
+        assert!(root_path(&root, &deployed.cleanup.paths.dirs[0]).exists());
         assert!(root_path(&root, &wrapper_dir).exists());
 
         let mut channel = fixture.handle.channel_open_session().await.unwrap();
@@ -12079,17 +12529,21 @@ mod tests {
                 .await
                 .expect("wrapper deployment"),
         );
-        let wrapper_dir = wrapper.as_ref().unwrap().cleanup.dirs[1].clone();
+        let wrapper_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
 
-        settle_cwd_wrapper(&mut wrapper, false, true).await;
-        assert!(wrapper.is_none(), "a started shell owns the wrapper");
-        // The caller drops its state after settlement. The guard must be
-        // disarmed, or that drop would delete the rc the running shell needs.
+        let settled = settle_cwd_wrapper(&mut wrapper, false, true).await;
+        assert!(wrapper.is_none(), "a started shell takes ownership of the wrapper");
+        let settled = settled.expect("started shell returns DeployedWrapperPaths for verification");
+        assert_eq!(settled.dirs[1], wrapper_dir);
+        assert_eq!(settled.files.len(), 1);
+        // Dropping both the wrapper slot and DeployedWrapperPaths must NOT
+        // trigger eager removal — the running shell owns deleting its rc.
         drop(wrapper);
+        drop(settled);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             root_path(&root, &wrapper_dir).exists(),
-            "only the rc cleanup may remove a started shell's wrapper"
+            "only the rc cleanup or post-start verifier may remove a started shell's wrapper"
         );
 
         std::fs::remove_dir_all(&root).ok();
@@ -12104,9 +12558,10 @@ mod tests {
                 .await
                 .expect("wrapper deployment"),
         );
-        let wrapper_dir = wrapper.as_ref().unwrap().cleanup.dirs[1].clone();
+        let wrapper_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
 
-        settle_cwd_wrapper(&mut wrapper, false, false).await;
+        let settled = settle_cwd_wrapper(&mut wrapper, false, false).await;
+        assert!(settled.is_none());
         assert!(wrapper.is_none());
         assert!(
             !root_path(&root, &wrapper_dir).exists(),
@@ -12125,9 +12580,10 @@ mod tests {
                 .await
                 .expect("wrapper deployment"),
         );
-        let wrapper_dir = wrapper.as_ref().unwrap().cleanup.dirs[1].clone();
+        let wrapper_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
 
-        settle_cwd_wrapper(&mut wrapper, true, true).await;
+        let settled = settle_cwd_wrapper(&mut wrapper, true, true).await;
+        assert!(settled.is_none());
         assert!(wrapper.is_none());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while root_path(&root, &wrapper_dir).exists() {
@@ -14408,6 +14864,12 @@ mod tests {
         assert_eq!(parse_osc7_cwd(""), None);
     }
 
+    fn expected_zsh_wrapper_exec(dir: &str) -> String {
+        format!(
+            "if [ -n \"${{ZDOTDIR:-}}\" ]; then exec env _ZT_ORIG_ZDOTDIR=\"$ZDOTDIR\" ZDOTDIR={dir} zsh -il; else exec env ZDOTDIR={dir} zsh -il; fi"
+        )
+    }
+
     #[test]
     fn zsh_wrapper_uses_single_file_zshenv_bootstrap() {
         // Zsh deploys only a single .zshenv file. It immediately unsets
@@ -14416,7 +14878,7 @@ mod tests {
         // guard and forwards ~/.zshenv so zsh reads .zprofile/.zshrc/.zlogin/
         // .zlogout natively from $HOME or the user's own ZDOTDIR.
         let (files, exec) = cwd_wrapper_files("/bin/zsh", "t", None).expect("zsh wrapper");
-        assert_eq!(exec, "exec env ZDOTDIR=/tmp/.zterm-t/w zsh -il");
+        assert_eq!(exec, expected_zsh_wrapper_exec("/tmp/.zterm-t/w"));
         let names: Vec<&str> = files
             .iter()
             .map(|(p, _)| p.rsplit('/').next().unwrap())
@@ -14462,7 +14924,7 @@ mod tests {
             .expect("COLORTERM export");
         let fi_pos = text.find("\nfi\n").expect("closing fi");
         let user_zshenv_pos = text
-            .find("[ -f ~/.zshenv ] && . ~/.zshenv\n")
+            .find("if [ -f ~/.zshenv ]; then . ~/.zshenv || :; fi\n")
             .expect("forward ~/.zshenv");
 
         assert_eq!(unset_pos, 0, "unset ZDOTDIR must be first: {text}");
@@ -14499,6 +14961,85 @@ mod tests {
     }
 
     #[test]
+    fn zsh_wrapper_preserves_and_restores_conditional_zdotdir() {
+        let dir = "/tmp/.zterm-t75/w";
+        let (files, exec) = cwd_wrapper_files("/bin/zsh", "t75", None).expect("zsh wrapper");
+        assert_eq!(exec, expected_zsh_wrapper_exec(dir));
+        // Outer exec must be NO_UNSET-safe (${ZDOTDIR:-}) and quote "$ZDOTDIR"
+        // so spaces or glob characters in an XDG ZDOTDIR survive SH_WORD_SPLIT.
+        assert!(exec.contains("\"${ZDOTDIR:-}\""));
+        assert!(exec.contains("_ZT_ORIG_ZDOTDIR=\"$ZDOTDIR\""));
+
+        let text = String::from_utf8_lossy(&files[0].1);
+        assert!(
+            !text.contains("HISTFILE"),
+            "wrapper must not rewrite HISTFILE: {text}"
+        );
+        assert!(
+            !text.contains("rm -rf"),
+            "wrapper must never use recursive delete: {text}"
+        );
+
+        let unset_zdotdir = text
+            .find(&format!("[ \"$ZDOTDIR\" = \"{dir}\" ] && unset ZDOTDIR\n"))
+            .expect("line 1 unset ZDOTDIR");
+        let rm_self = text
+            .find(&format!("rm -f {dir}/.zshenv\n"))
+            .expect("self removal");
+        let orig_guard = text
+            .find(&format!(
+                "if [ -n \"${{_ZT_ORIG_ZDOTDIR:-}}\" ] && [ \"$_ZT_ORIG_ZDOTDIR\" != \"{dir}\" ]; then\n"
+            ))
+            .expect("conditional _ZT_ORIG_ZDOTDIR guard");
+        let save_orig = text
+            .find("  _zt_orig=\"$_ZT_ORIG_ZDOTDIR\"\n")
+            .expect("capture _zt_orig before unsetting");
+        let unset_orig_env = text
+            .find("  unset _ZT_ORIG_ZDOTDIR\n")
+            .expect("unset _ZT_ORIG_ZDOTDIR before user ~/.zshenv");
+        let forward_home_line = "  if [ -f ~/.zshenv ]; then . ~/.zshenv || :; fi\n";
+        let forward_home = text
+            .find(forward_home_line)
+            .expect("ERR_EXIT-safe forward ~/.zshenv in if branch");
+        let restore_guard = text
+            .find("  if [ -z \"${ZDOTDIR:-}\" ]; then\n")
+            .expect("restore only when ~/.zshenv left ZDOTDIR unset");
+        let export_orig = text
+            .find("    export ZDOTDIR=\"$_zt_orig\"\n")
+            .expect("restore outer ZDOTDIR");
+        let forward_zdotdir_zshenv = text
+            .find("    if [ \"${ZDOTDIR%/}\" != \"${HOME%/}\" ] && [ -f \"$ZDOTDIR/.zshenv\" ]; then . \"$ZDOTDIR/.zshenv\" || :; fi\n")
+            .expect("ERR_EXIT-safe and trailing-slash-normalized $ZDOTDIR/.zshenv forward");
+        let unset_tmp = text
+            .find("  unset _zt_orig\n")
+            .expect("clean up _zt_orig temporary");
+        let else_branch = text
+            .find("else\n  unset _ZT_ORIG_ZDOTDIR\n  if [ -f ~/.zshenv ]; then . ~/.zshenv || :; fi\nfi\n")
+            .expect("ERR_EXIT-safe else branch clearing _ZT_ORIG_ZDOTDIR and forwarding ~/.zshenv");
+
+        assert_eq!(unset_zdotdir, 0, "unset ZDOTDIR must remain line 1: {text}");
+        assert!(unset_zdotdir < rm_self && rm_self < orig_guard);
+        assert!(orig_guard < save_orig && save_orig < unset_orig_env);
+        assert!(
+            unset_orig_env < forward_home,
+            "_ZT_ORIG_ZDOTDIR must be cleared before ~/.zshenv runs: {text}"
+        );
+        assert!(
+            forward_home < restore_guard
+                && restore_guard < export_orig
+                && export_orig < forward_zdotdir_zshenv
+                && forward_zdotdir_zshenv < unset_tmp
+                && unset_tmp < else_branch,
+            "restoration sequence must follow ~/.zshenv, clean up _zt_orig, and precede else branch: {text}"
+        );
+        assert_eq!(
+            text.matches(forward_home_line).count(),
+            2,
+            "both if and else branches must forward ~/.zshenv with ERR_EXIT guard: {text}"
+        );
+    }
+
+    #[test]
     fn zsh_wrapper_unsets_zdotdir_without_histfile_rewrite_hack() {
         // Unsetting ZDOTDIR before user startup files lets macOS /etc/zshrc,
         // compinit (.zcompdump), and frameworks like prezto/zim
@@ -14519,7 +15060,7 @@ mod tests {
             .find("[ \"$ZDOTDIR\" = \"/tmp/.zterm-t123/w\" ] && unset ZDOTDIR")
             .expect("unset ZDOTDIR");
         let user_zshenv_pos = text
-            .find("[ -f ~/.zshenv ] && . ~/.zshenv")
+            .find("if [ -f ~/.zshenv ]; then . ~/.zshenv || :; fi")
             .expect("forward ~/.zshenv");
         assert!(
             unset_pos < user_zshenv_pos,
@@ -14582,6 +15123,10 @@ mod tests {
             CwdFollowUnavailable::WrapperStartFailed.reason(),
             "目录跟随组件启动失败"
         );
+        assert_eq!(
+            CwdFollowUnavailable::WrapperNotLoaded.reason(),
+            "目录跟随组件未被远程 Shell 加载"
+        );
     }
 
     #[test]
@@ -14608,7 +15153,7 @@ mod tests {
             .find("rmdir /tmp/.zterm-t123/w /tmp/.zterm-t123 2>/dev/null || :")
             .expect("dir removal must require inner and outer dirs to be empty and preserve exit status");
         let user_zshenv_pos = text
-            .find("[ -f ~/.zshenv ] && . ~/.zshenv")
+            .find("if [ -f ~/.zshenv ]; then . ~/.zshenv || :; fi")
             .expect(".zshenv must forward user ~/.zshenv");
         assert!(unset_pos < rm_pos, "unset before rm -f: {text}");
         assert!(rm_pos < rmdir_pos, "rm -f before rmdir: {text}");
@@ -14684,7 +15229,7 @@ mod tests {
         assert_eq!(files.len(), 1);
         let zshenv_path = format!("{dir}/.zshenv");
         assert_eq!(files[0].0, zshenv_path);
-        assert_eq!(exec, format!("exec env ZDOTDIR={dir} zsh -il"));
+        assert_eq!(exec, expected_zsh_wrapper_exec(&dir));
         let zshenv = String::from_utf8_lossy(&files[0].1);
         assert!(
             zshenv.contains(&format!("rm -f {zshenv_path}\n")),
@@ -14765,22 +15310,22 @@ mod tests {
             prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
                 .await
                 .expect("wrapper deployment");
-        assert_eq!(deployed.cleanup.dirs.len(), 2);
-        let inner_dir = &deployed.cleanup.dirs[0];
-        let outer_dir = &deployed.cleanup.dirs[1];
+        assert_eq!(deployed.cleanup.paths.dirs.len(), 2);
+        let inner_dir = &deployed.cleanup.paths.dirs[0];
+        let outer_dir = &deployed.cleanup.paths.dirs[1];
         assert!(outer_dir.starts_with("/tmp/.zterm-"));
         assert_eq!(inner_dir, &format!("{outer_dir}/w"));
 
         let mkdirs = failures.mkdir_calls();
         assert_eq!(mkdirs, vec![outer_dir.clone(), inner_dir.clone()]);
-        assert_eq!(deployed.cleanup.files, vec![format!("{inner_dir}/rc")]);
+        assert_eq!(deployed.cleanup.paths.files, vec![format!("{inner_dir}/rc")]);
         assert_eq!(
             deployed.exec,
             format!("exec bash --rcfile {inner_dir}/rc -i")
         );
 
         let on_disk =
-            std::fs::read_to_string(root_path(&root, &deployed.cleanup.files[0])).unwrap();
+            std::fs::read_to_string(root_path(&root, &deployed.cleanup.paths.files[0])).unwrap();
         assert!(
             on_disk.contains("_zt_cwd"),
             "wrapper content ({} bytes): {:?}",
@@ -14812,7 +15357,7 @@ mod tests {
         let rc_opens: Vec<_> = failures
             .open_calls()
             .into_iter()
-            .filter(|(p, _, _)| p == &deployed.cleanup.files[0])
+            .filter(|(p, _, _)| p == &deployed.cleanup.paths.files[0])
             .collect();
         assert_eq!(rc_opens.len(), 1);
         assert!(rc_opens[0].1.contains(OpenFlags::EXCLUDE));
@@ -14841,23 +15386,20 @@ mod tests {
             prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
                 .await
                 .expect("zsh wrapper deployment");
-        assert_eq!(deployed.cleanup.dirs.len(), 2);
-        let inner_dir = &deployed.cleanup.dirs[0];
-        let outer_dir = &deployed.cleanup.dirs[1];
+        assert_eq!(deployed.cleanup.paths.dirs.len(), 2);
+        let inner_dir = &deployed.cleanup.paths.dirs[0];
+        let outer_dir = &deployed.cleanup.paths.dirs[1];
         assert!(outer_dir.starts_with("/tmp/.zterm-"));
         assert_eq!(inner_dir, &format!("{outer_dir}/w"));
 
         let mkdirs = failures.mkdir_calls();
         assert_eq!(mkdirs, vec![outer_dir.clone(), inner_dir.clone()]);
         assert_eq!(
-            deployed.cleanup.files,
+            deployed.cleanup.paths.files,
             vec![format!("{inner_dir}/.zshenv")],
             "zsh wrapper must deploy only .zshenv"
         );
-        assert_eq!(
-            deployed.exec,
-            format!("exec env ZDOTDIR={inner_dir} zsh -il")
-        );
+        assert_eq!(deployed.exec, expected_zsh_wrapper_exec(inner_dir));
 
         let entries: Vec<_> = std::fs::read_dir(root_path(&root, inner_dir))
             .unwrap()
@@ -14866,7 +15408,7 @@ mod tests {
         assert_eq!(entries, vec![".zshenv"]);
 
         let on_disk =
-            std::fs::read_to_string(root_path(&root, &deployed.cleanup.files[0])).unwrap();
+            std::fs::read_to_string(root_path(&root, &deployed.cleanup.paths.files[0])).unwrap();
         assert!(on_disk.contains("unset ZDOTDIR"), "zshenv: {on_disk}");
         assert!(on_disk.contains("_zt_cwd"), "zshenv: {on_disk}");
 
@@ -14889,7 +15431,7 @@ mod tests {
         let zshenv_opens: Vec<_> = failures
             .open_calls()
             .into_iter()
-            .filter(|(p, _, _)| p == &deployed.cleanup.files[0])
+            .filter(|(p, _, _)| p == &deployed.cleanup.paths.files[0])
             .collect();
         assert_eq!(zshenv_opens.len(), 1);
         assert!(zshenv_opens[0].1.contains(OpenFlags::EXCLUDE));
@@ -15232,6 +15774,13 @@ mod tests {
         let (files, _) =
             cwd_wrapper_files("/bin/bash", "t3", Some("/srv/app/releases")).expect("bash wrapper");
         let rc = String::from_utf8_lossy(&files[0].1);
+        let rm_pos = rc.find("rm -f /tmp/.zterm-t3/w/rc\n").expect("rc cleanup");
+        let rmdir_pos = rc
+            .find("rmdir /tmp/.zterm-t3/w /tmp/.zterm-t3 2>/dev/null || :\n")
+            .expect("dir cleanup");
+        let etc_profile_pos = rc
+            .find("[ -f /etc/profile ] && . /etc/profile\n")
+            .expect("/etc/profile source");
         let profile_end = rc.find("\nfi\n").expect("end of profile if/elif chain");
         let cwd_def = rc.find("_zt_cwd()").expect("_zt_cwd definition");
         let prompt_cmd = rc
@@ -15239,11 +15788,15 @@ mod tests {
             .expect("PROMPT_COMMAND setup");
         let cd_line = "builtin cd -- '/srv/app/releases' 2>/dev/null || :\n";
         let cd_pos = rc.find(cd_line).expect("startDir builtin cd command");
-        let rm_pos = rc.find("rm -f /tmp/.zterm-t3/w/rc\n").expect("rc cleanup");
-        let rmdir_pos = rc
-            .find("rmdir /tmp/.zterm-t3/w /tmp/.zterm-t3 2>/dev/null || :\n")
-            .expect("dir cleanup");
 
+        assert_eq!(
+            rm_pos, 0,
+            "bash self-cleanup must run on line 1 before profile load: {rc}"
+        );
+        assert!(
+            rm_pos < rmdir_pos && rmdir_pos < etc_profile_pos,
+            "bash temp-dir cleanup must finish before loading /etc/profile and user profiles: {rc}"
+        );
         assert!(
             profile_end < cd_pos,
             "bash startDir cd must run AFTER loading user profiles/rc: {rc}"
@@ -15253,8 +15806,8 @@ mod tests {
             "bash startDir cd must run after _zt_cwd/PROMPT_COMMAND setup: {rc}"
         );
         assert!(
-            cd_pos < rm_pos && rm_pos < rmdir_pos,
-            "bash cleanup (and exit-status reset) must follow startDir cd: {rc}"
+            rc.ends_with(cd_line),
+            "bash wrapper with startDir must end with status-0-preserving builtin cd: {rc}"
         );
     }
 
@@ -15281,7 +15834,7 @@ mod tests {
             .expect("startDir builtin cd inside interactive branch");
         let fi_pos = text.find("\nfi\n").expect("closing fi");
         let user_zshenv_pos = text
-            .find("[ -f ~/.zshenv ] && . ~/.zshenv\n")
+            .find("if [ -f ~/.zshenv ]; then . ~/.zshenv || :; fi\n")
             .expect("forward ~/.zshenv");
 
         assert!(
@@ -15344,7 +15897,7 @@ mod tests {
         .await
         .expect("wrapper deployment with startDir");
         let on_disk =
-            std::fs::read_to_string(root_path(&root, &deployed.cleanup.files[0])).unwrap();
+            std::fs::read_to_string(root_path(&root, &deployed.cleanup.paths.files[0])).unwrap();
         assert!(
             on_disk.contains("builtin cd -- '/tmp/x'\\'';id' 2>/dev/null || :\n"),
             "uploaded wrapper must contain single-quoted builtin cd: {on_disk}"
@@ -15370,6 +15923,15 @@ mod tests {
         tag: &str,
         home_files: &[(&str, &str)],
         start_dir_mode: BashFixtureStartDir<'_>,
+    ) -> Option<(String, String)> {
+        run_bash_rc_wrapper_fixture_inner(tag, home_files, start_dir_mode, false)
+    }
+
+    fn run_bash_rc_wrapper_fixture_inner(
+        tag: &str,
+        home_files: &[(&str, &str)],
+        start_dir_mode: BashFixtureStartDir<'_>,
+        profile_exits_early: bool,
     ) -> Option<(String, String)> {
         use std::io::Write;
         use std::path::{Path, PathBuf};
@@ -15550,6 +16112,8 @@ mod tests {
             .env("TEMP", dir)
             .env("TMP", dir)
             .env("TMPDIR", shell_path(dir))
+            .env("_ZT_FIXTURE_RC", shell_path(&rcfile))
+            .env("_ZT_FIXTURE_OUTER", shell_path(&wrapper_outer))
             .current_dir(&home)
             .stdin(std::process::Stdio::piped())
             .stdout(std::fs::File::create(&stdout).unwrap())
@@ -15568,7 +16132,7 @@ mod tests {
         }
         let mut child = OwnedChild(command.spawn().expect("spawn isolated bash"));
         let input = format!(
-            "cd -- \"$HOME\" || exit 1\n. {}\nprintf '__ZT_HOME__%s\\n' \"$HOME\"\nprintf '__ZT_PWD__%s\\n' \"$PWD\"\nprintf '__ZT_COLOR__%s\\n' \"$COLORTERM\"\nexit\n",
+            "cd -- \"$HOME\" || exit 1\n. {}\nprintf '__ZT_RC_STATUS__%s\\n' \"$?\"\nprintf '__ZT_HOME__%s\\n' \"$HOME\"\nprintf '__ZT_PWD__%s\\n' \"$PWD\"\nprintf '__ZT_COLOR__%s\\n' \"$COLORTERM\"\nexit\n",
             quote(&shell_path(&rcfile))
         );
         child
@@ -15593,19 +16157,25 @@ mod tests {
             text.contains("__ZT_PROFILE__"),
             "fixture system profile was not sourced"
         );
-        assert!(
-            text.contains("__ZT_COLOR__truecolor"),
-            "wrapper environment was not applied"
-        );
-        let cwd = parse_osc7_cwd(&text).expect("wrapper did not emit a parseable OSC 7 cwd");
-        assert_eq!(
-            cwd, expected_cwd,
-            "wrapper must report the expected landed cwd; output={text}"
-        );
-        assert!(
-            text.contains(&format!("__ZT_PWD__{expected_cwd}")),
-            "bash PWD must match expected landed cwd; expected={expected_cwd}, output={text}"
-        );
+        if !profile_exits_early {
+            assert!(
+                text.contains("__ZT_RC_STATUS__0"),
+                "wrapper sourcing must exit with status 0: {text}"
+            );
+            assert!(
+                text.contains("__ZT_COLOR__truecolor"),
+                "wrapper environment was not applied"
+            );
+            let cwd = parse_osc7_cwd(&text).expect("wrapper did not emit a parseable OSC 7 cwd");
+            assert_eq!(
+                cwd, expected_cwd,
+                "wrapper must report the expected landed cwd; output={text}"
+            );
+            assert!(
+                text.contains(&format!("__ZT_PWD__{expected_cwd}")),
+                "bash PWD must match expected landed cwd; expected={expected_cwd}, output={text}"
+            );
+        }
         assert!(!rcfile.exists(), "wrapper must remove its own fixture file");
         assert!(
             !wrapper_inner.exists(),
@@ -15776,6 +16346,451 @@ mod tests {
             "wrapper must bypass user cd alias on missing target: {text}"
         );
         assert!(text.contains(&format!("__ZT_PWD__{expected_home}")));
+    }
+
+    #[test]
+    fn bash_rc_wrapper_cleans_up_before_profile_runs_and_on_early_exit() {
+        // 1. Lines 1-2 delete the temporary rcfile and both private directories
+        // BEFORE ~/.bash_profile executes, so slow profiles never trigger a
+        // false post-start residue alert.
+        let profile_check = concat!(
+            "if [ ! -e \"$_ZT_FIXTURE_RC\" ] && [ ! -e \"$_ZT_FIXTURE_OUTER\" ]; then\n",
+            "  printf '__ZT_CLEANED_BEFORE_PROFILE__\\n'\n",
+            "else\n",
+            "  printf '__ZT_STILL_ON_DISK__\\n'\n",
+            "fi\n",
+        );
+        let Some((text, _)) = run_bash_rc_wrapper_fixture(
+            "early-cleanup-before-profile",
+            &[(".bash_profile", profile_check)],
+        ) else {
+            return;
+        };
+        assert!(
+            text.contains("__ZT_CLEANED_BEFORE_PROFILE__"),
+            "wrapper must remove itself before ~/.bash_profile executes: {text}"
+        );
+        assert!(
+            !text.contains("__ZT_STILL_ON_DISK__"),
+            "wrapper file or directory must already be gone during ~/.bash_profile: {text}"
+        );
+
+        // 2. Even if ~/.bash_profile exits/execs early (never reaching the end
+        // of the wrapper), the fixture asserts rcfile + both dirs are gone.
+        let Some((text, _)) = run_bash_rc_wrapper_fixture_inner(
+            "early-cleanup-profile-exit",
+            &[(".bash_profile", "printf '__ZT_EARLY_EXIT__\\n'\nexit 0\n")],
+            BashFixtureStartDir::None,
+            true,
+        ) else {
+            return;
+        };
+        assert!(text.contains("__ZT_EARLY_EXIT__"));
+        assert!(
+            !text.contains("__ZT_COLOR__truecolor"),
+            "profile exited before trailing wrapper lines ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_cleans_and_reports_when_bypassed() {
+        let root = wrapper_test_root("verify-wrapper-bypassed");
+        std::fs::write(
+            root.join("etc").join("passwd"),
+            "tester:x:1000:1000::/home/tester:/bin/zsh\n",
+        )
+        .unwrap();
+        let (sftp, _failures) = test_sftp_session(root.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_path = wrapper.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled wrapper paths");
+
+        let cwd = Arc::new(Mutex::new(None::<String>));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome = verify_cwd_wrapper_consumed(
+            paths,
+            cwd,
+            disconnected,
+            std::time::Duration::from_millis(10),
+            shutdown_rx,
+        )
+        .await;
+
+        assert_eq!(outcome, WrapperVerifyOutcome::BypassedAndCleaned);
+        assert!(
+            !root_path(&root, &file_path).exists(),
+            "bypassed wrapper file must be deleted"
+        );
+        assert!(
+            !root_path(&root, &inner_dir).exists(),
+            "bypassed inner dir must be deleted"
+        );
+        assert!(
+            !root_path(&root, &outer_dir).exists(),
+            "bypassed outer dir must be deleted"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_reports_consumed_when_shell_removed_file() {
+        let root = wrapper_test_root("verify-wrapper-consumed");
+        let (sftp, _failures) = test_sftp_session(root.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_path = wrapper.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled wrapper paths");
+
+        // Simulate normal shell startup deleting the wrapper before the probe fires.
+        std::fs::remove_file(root_path(&root, &file_path)).unwrap();
+        std::fs::remove_dir(root_path(&root, &inner_dir)).unwrap();
+        std::fs::remove_dir(root_path(&root, &outer_dir)).unwrap();
+
+        let cwd = Arc::new(Mutex::new(None::<String>));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome = verify_cwd_wrapper_consumed(
+            paths,
+            cwd,
+            disconnected,
+            std::time::Duration::from_millis(10),
+            shutdown_rx,
+        )
+        .await;
+
+        assert_eq!(outcome, WrapperVerifyOutcome::Consumed);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_cleans_silently_when_cwd_already_reported() {
+        let root = wrapper_test_root("verify-wrapper-cwd-present");
+        let (sftp, _failures) = test_sftp_session(root.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let outer_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled wrapper paths");
+
+        let cwd = Arc::new(Mutex::new(Some("/home/tester".to_string())));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome = verify_cwd_wrapper_consumed(
+            paths,
+            cwd,
+            disconnected,
+            std::time::Duration::from_millis(10),
+            shutdown_rx,
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            WrapperVerifyOutcome::Inconclusive,
+            "existing OSC 7/1337 CWD report must suppress unavailable notification"
+        );
+        assert!(
+            !root_path(&root, &outer_dir).exists(),
+            "leftover wrapper files and dirs must still be cleaned up silently"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_early_shutdown_wakes_and_cleans_silently() {
+        let root = wrapper_test_root("verify-wrapper-early-shutdown");
+        let (sftp, _failures) = test_sftp_session(root.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let outer_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled wrapper paths");
+
+        let cwd = Arc::new(Mutex::new(None::<String>));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let _ = shutdown_tx.send(());
+
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            verify_cwd_wrapper_consumed(
+                paths,
+                cwd,
+                disconnected,
+                std::time::Duration::from_secs(60),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("early shutdown must wake probe immediately without waiting for delay");
+
+        assert_eq!(outcome, WrapperVerifyOutcome::Inconclusive);
+        assert!(
+            !root_path(&root, &outer_dir).exists(),
+            "early shutdown must still clean unconsumed wrapper files and dirs"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_cleans_silently_when_already_disconnected() {
+        let root = wrapper_test_root("verify-wrapper-disconnected");
+        let (sftp, _failures) = test_sftp_session(root.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let outer_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled wrapper paths");
+
+        let cwd = Arc::new(Mutex::new(None::<String>));
+        let disconnected = Arc::new(AtomicBool::new(true));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome = verify_cwd_wrapper_consumed(
+            paths,
+            cwd,
+            disconnected,
+            std::time::Duration::from_millis(10),
+            shutdown_rx,
+        )
+        .await;
+
+        assert_eq!(outcome, WrapperVerifyOutcome::Inconclusive);
+        assert!(
+            !root_path(&root, &outer_dir).exists(),
+            "disconnected session must clean leftover wrapper silently"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_returns_inconclusive_on_sftp_errors() {
+        // 1. Non-NoSuchFile SFTP Status error (PermissionDenied) must be inconclusive.
+        let root_status = wrapper_test_root("verify-wrapper-lstat-denied");
+        let (sftp, failures) = test_sftp_session(root_status.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let rc_file = wrapper.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let outer_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures.fail_every_lstat();
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome = verify_cwd_wrapper_consumed(
+            paths,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            std::time::Duration::from_millis(10),
+            shutdown_rx,
+        )
+        .await;
+        assert_eq!(outcome, WrapperVerifyOutcome::Inconclusive);
+        assert!(
+            root_path(&root_status, &rc_file).exists(),
+            "inconclusive PermissionDenied probe must leave wrapper file untouched"
+        );
+        assert!(
+            root_path(&root_status, &outer_dir).exists(),
+            "inconclusive PermissionDenied probe must leave wrapper dirs untouched"
+        );
+        std::fs::remove_dir_all(&root_status).ok();
+
+        // 2. Dead/closed SFTP channel must be inconclusive.
+        let root_dead = wrapper_test_root("verify-wrapper-dead-sftp");
+        let dead = Arc::new(dead_sftp_session(root_dead.clone()).await);
+        let paths = DeployedWrapperPaths::new(
+            dead,
+            vec!["/tmp/.zterm-dead/w".into(), "/tmp/.zterm-dead".into()],
+            vec!["/tmp/.zterm-dead/w/.zshenv".into()],
+        );
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome = verify_cwd_wrapper_consumed(
+            paths,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            std::time::Duration::from_millis(10),
+            shutdown_rx,
+        )
+        .await;
+        assert_eq!(outcome, WrapperVerifyOutcome::Inconclusive);
+        std::fs::remove_dir_all(&root_dead).ok();
+    }
+
+    #[tokio::test]
+    async fn cwd_wrapper_verifier_notifies_live_bypass_and_suppresses_when_ending() {
+        // Live session with bypassed wrapper triggers the callback once and cleans disk.
+        let root_live = wrapper_test_root("verifier-live-bypass");
+        let (sftp, _failures) = test_sftp_session(root_live.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let outer_live = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled paths");
+        let (notified_tx, notified_rx) = oneshot::channel::<()>();
+        let verifier = CwdWrapperVerifier::spawn(
+            paths,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            std::time::Duration::from_millis(10),
+            move || {
+                let _ = notified_tx.send(());
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), notified_rx)
+            .await
+            .expect("live bypass must invoke notification callback")
+            .expect("callback fired");
+        verifier.finish().await;
+        assert!(!root_path(&root_live, &outer_live).exists());
+        std::fs::remove_dir_all(&root_live).ok();
+
+        // Session marked ending before probe fires cleans up silently without callback.
+        let root_ending = wrapper_test_root("verifier-ending-suppress");
+        let (sftp, _failures) = test_sftp_session(root_ending.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let outer_ending = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled paths");
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let verifier = CwdWrapperVerifier::spawn(
+            paths,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            std::time::Duration::from_secs(60),
+            move || {
+                fired_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        verifier.mark_ending();
+        verifier.finish().await;
+        assert!(!fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!root_path(&root_ending, &outer_ending).exists());
+        std::fs::remove_dir_all(&root_ending).ok();
+    }
+
+    #[tokio::test]
+    async fn cwd_wrapper_verifier_suppresses_when_disconnected_announced_and_cleans_on_drop() {
+        // 1. When disconnected_announced is already true, leftover wrapper is
+        // cleaned up silently without invoking on_bypassed.
+        let root_announced = wrapper_test_root("verifier-disconnected-announced");
+        let (sftp, _failures) = test_sftp_session(root_announced.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let outer_announced = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled paths");
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let verifier = CwdWrapperVerifier::spawn(
+            paths,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            std::time::Duration::from_millis(10),
+            move || {
+                fired_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while root_path(&root_announced, &outer_announced).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("verifier must clean up leftover wrapper even when disconnect was announced");
+        verifier.finish().await;
+        assert!(
+            !fired.load(std::sync::atomic::Ordering::SeqCst),
+            "disconnected_announced must suppress the unavailable callback"
+        );
+        std::fs::remove_dir_all(&root_announced).ok();
+
+        // 2. Dropping CwdWrapperVerifier without calling finish() wakes the
+        // long sleep immediately, cleans disk, and suppresses on_bypassed.
+        let root_drop = wrapper_test_root("verifier-drop-cleanup");
+        let (sftp, _failures) = test_sftp_session(root_drop.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let outer_drop = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled paths");
+        let fired_drop = Arc::new(AtomicBool::new(false));
+        let fired_drop_cb = Arc::clone(&fired_drop);
+        let verifier = CwdWrapperVerifier::spawn(
+            paths,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            std::time::Duration::from_secs(60),
+            move || {
+                fired_drop_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        drop(verifier);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while root_path(&root_drop, &outer_drop).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Drop must wake the verifier immediately and remove leftover wrapper");
+        assert!(
+            !fired_drop.load(std::sync::atomic::Ordering::SeqCst),
+            "Drop teardown must suppress the unavailable callback"
+        );
+        std::fs::remove_dir_all(&root_drop).ok();
     }
 
     #[test]
