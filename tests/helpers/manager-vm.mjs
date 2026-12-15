@@ -190,9 +190,19 @@ function baseCtx(doc) {
         escAttr: s => String(s),
         showToast: (msg, isError) => toasts.push({ msg, isError }),
         _settingsConfig: {},
-        openOverlay() {},
-        closeOverlay() {},
-        closeAllOverlays() { ctx.__overlayCloseCalls++; },
+        openOverlay(id) {
+            doc.querySelectorAll('.overlay.open').forEach(o => o.classList.remove('open'));
+            const el = doc.getElementById(id);
+            if (el) el.classList.add('overlay', 'open');
+        },
+        closeOverlay(id) {
+            const el = doc.getElementById(id);
+            if (el) el.classList.remove('open');
+        },
+        closeAllOverlays() {
+            ctx.__overlayCloseCalls++;
+            doc.querySelectorAll('.overlay.open').forEach(o => o.classList.remove('open'));
+        },
         convertSelects() {},
         __sends: sends,
         __toasts: toasts,

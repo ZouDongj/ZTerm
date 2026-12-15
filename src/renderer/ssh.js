@@ -560,6 +560,63 @@ function _sshRowHtml(p) {
     </article>`;
 }
 
+// Thin delegates to SshDisplay so minimal test stubs without the new pure
+// helpers keep working while production always uses the single source of truth.
+function _countMatchingSshProfiles(profiles, query) {
+    if (typeof SshDisplay !== 'undefined' && SshDisplay) {
+        if (typeof SshDisplay.countMatchingSshProfiles === 'function') {
+            return SshDisplay.countMatchingSshProfiles(profiles, query);
+        }
+        if (typeof SshDisplay.sshProfileMatches === 'function') {
+            return (profiles || []).filter(p => SshDisplay.sshProfileMatches(p, query)).length;
+        }
+    }
+    return 0;
+}
+
+function _parseSshSearchPrefill(rawQuery) {
+    if (typeof SshDisplay !== 'undefined' && SshDisplay && typeof SshDisplay.parseSshSearchPrefill === 'function') {
+        return SshDisplay.parseSshSearchPrefill(rawQuery);
+    }
+    return null;
+}
+
+// Open the new-connection editor prefilled from an SSH manager search query.
+function openSSHQuickAddFromSearch(rawQuery) {
+    const prefill = _parseSshSearchPrefill(rawQuery);
+    if (!prefill || (!prefill.host && !prefill.name)) return false;
+    closeSSHAddMenu(false);
+    openSSHEdit(true, null, prefill);
+    return true;
+}
+
+function _handleSshSearchKeydown(e, inputEl) {
+    if (!e || e.key !== 'Enter') return;
+    // IME composition: confirming a candidate must not jump to add-connection.
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    const input = inputEl || e.currentTarget || e.target;
+    const rawQuery = input && typeof input.value === 'string' ? input.value : '';
+    const trimmed = rawQuery.trim();
+    if (!trimmed) return;
+    if (_countMatchingSshProfiles(TabManager.sshProfiles || [], trimmed) > 0) return;
+    if (!openSSHQuickAddFromSearch(rawQuery)) return;
+    e.preventDefault();
+    e.stopPropagation();
+}
+
+// Idempotently bind Enter quick-add on every SSH manager search field
+// (standalone overlay and settings page share the same data-ssh-search hook).
+function bindSSHSearchQuickAdd(root) {
+    const scope = root || document;
+    if (!scope || typeof scope.querySelectorAll !== 'function') return;
+    scope.querySelectorAll('[data-ssh-search]').forEach(input => {
+        if (input._sshSearchQuickAddBound) return;
+        input._sshSearchQuickAddBound = true;
+        input.addEventListener('keydown', e => _handleSshSearchKeydown(e, input));
+    });
+}
+
 // Delegated row interaction for both manager containers: no inline handlers,
 // so config values (ids, names) never enter an HTML/JS quoting context.
 (function bindSSHManagerDelegation() {
@@ -590,6 +647,7 @@ function _sshRowHtml(p) {
                 openSSHEdit(false, id);
             });
         });
+        bindSSHSearchQuickAdd();
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire);
     else wire();
@@ -623,9 +681,15 @@ function renderSSHManagerInto(listEl, view) {
     const profiles = TabManager.sshProfiles || [];
     const snap = _sshFocusSnapshot(listEl);
     const querying = view.query.trim().length > 0;
+    const prefill = querying ? _parseSshSearchPrefill(view.query) : null;
     if (profiles.length === 0) {
+        const emptyHint = prefill && prefill.host
+            ? '按 Enter 直接添加该主机，或点击下方按钮新建。'
+            : (prefill && prefill.name
+                ? '按 Enter 新建连接并预填名称，或点击下方按钮新建。'
+                : '密码使用 Windows DPAPI 加密存储');
         listEl.innerHTML = `<div class="ssh-mgr-empty">暂无 SSH 连接
-          <div class="ssh-mgr-empty-hint">密码使用 Windows DPAPI 加密存储</div>
+          <div class="ssh-mgr-empty-hint">${emptyHint}</div>
           <div class="ssh-mgr-empty-actions"><button class="btn-primary" onclick="openSSHEdit(true)">+ 添加第一个连接</button></div></div>`;
         _sshUpdateCount(listEl.id, 0, 0);
         // Rows are gone: return focus to the container's stable search field
@@ -645,8 +709,13 @@ function renderSSHManagerInto(listEl, view) {
         const expanded = querying || !view.collapsed.has(gname);
         html += _sshGroupHtml(gname, matched, expanded);
     });
+    const noMatchHint = prefill && prefill.host
+        ? '按 Enter 直接添加该主机，或调整/清空搜索。'
+        : (prefill && prefill.name
+            ? '按 Enter 新建连接并预填名称，或调整/清空搜索。'
+            : '试试调整或清空搜索。');
     listEl.innerHTML = totalMatches === 0
-        ? `<div class="ssh-mgr-empty">没有匹配的连接<div class="ssh-mgr-empty-hint">试试调整或清空搜索。</div></div>`
+        ? `<div class="ssh-mgr-empty">没有匹配的连接<div class="ssh-mgr-empty-hint">${noMatchHint}</div></div>`
         : html;
     _sshUpdateCount(listEl.id, totalMatches, profiles.length);
     _sshFocusRestore(listEl, snap);
@@ -1291,8 +1360,40 @@ function clearSSHTemplateSearch() {
     search.focus();
 }
 
-function openSSHEdit(isNew, profileId) {
+function _applySshEditPrefill(prefill) {
+    if (!prefill || typeof prefill !== 'object') return;
+    const host = prefill.host ? String(prefill.host) : '';
+    // Default connection name to host so first-try Save succeeds; sshDisplayModel
+    // treats name === host as unnamed and renders the host once cleanly.
+    const name = prefill.name ? String(prefill.name) : host;
+    if (name) document.getElementById('ssh-edit-name').value = name;
+    if (host) document.getElementById('ssh-edit-host').value = host;
+    if (prefill.user) document.getElementById('ssh-edit-user').value = String(prefill.user);
+    if (prefill.port) document.getElementById('ssh-edit-port').value = String(prefill.port);
+}
+
+// Default focus lands on connection name. When quick-add prefilled a host
+// without a username, jump straight to username; when both host and username
+// are already filled, focus the visible password input (falling back to name)
+// so typing the password and pressing Enter saves immediately. When quick-add
+// only prefilled a connection name, focus the host input so the user can enter
+// the address right away.
+function _resolveSshEditFocusTarget(isNew, prefill) {
+    if (isNew && prefill && typeof prefill === 'object') {
+        if (prefill.host) {
+            if (!prefill.user) return document.getElementById('ssh-edit-user');
+            const pwdEl = document.getElementById('ssh-edit-password');
+            if (pwdEl && !pwdEl.disabled && pwdEl.style.display !== 'none') return pwdEl;
+        } else if (prefill.name) {
+            return document.getElementById('ssh-edit-host');
+        }
+    }
+    return document.getElementById('ssh-edit-name');
+}
+
+function openSSHEdit(isNew, profileId, prefill) {
     _sshEditGeneration++;
+    const editGeneration = _sshEditGeneration;
     _editingSSHId = isNew ? null : profileId;
     _sshTemplatePwd = '';
     _sshOpenedPwd = '';
@@ -1303,10 +1404,18 @@ function openSSHEdit(isNew, profileId) {
     document.querySelectorAll('#overlay-ssh-edit .cust-dropdown').forEach(d => d.remove());
 
     // Reset form
-    document.getElementById('ssh-edit-name').value = '';
-    document.getElementById('ssh-edit-host').value = '';
+    const nameEl = document.getElementById('ssh-edit-name');
+    const hostEl = document.getElementById('ssh-edit-host');
+    const userEl = document.getElementById('ssh-edit-user');
+    const pwdEl = document.getElementById('ssh-edit-password');
+    nameEl.value = '';
+    nameEl.classList.remove('ssh-autofocus');
+    hostEl.value = '';
+    hostEl.classList.remove('ssh-autofocus');
     document.getElementById('ssh-edit-port').value = '22';
-    document.getElementById('ssh-edit-user').value = '';
+    userEl.value = '';
+    userEl.classList.remove('ssh-autofocus');
+    if (pwdEl) pwdEl.classList.remove('ssh-autofocus');
     _sshPwdDirty = true; // new profile: default true so any typed input counts as a password to save
     _renderPasswordField('edit'); // show the input field by default (new profile)
     document.getElementById('ssh-edit-note').value = '';
@@ -1440,19 +1549,25 @@ function openSSHEdit(isNew, profileId) {
                 p.loginScripts.forEach(s => addLoginScriptRow(s.expect, s.send, s.isRegex, s.optional));
             }
         }
+    } else if (isNew && prefill && typeof prefill === 'object') {
+        _applySshEditPrefill(prefill);
     }
     openOverlay('overlay-ssh-edit');
     setTimeout(() => {
+        const overlay = document.getElementById('overlay-ssh-edit');
+        if (_sshEditGeneration !== editGeneration || !overlay || !overlay.classList.contains('open')) return;
         _initTabSlider();
         _syncSSHAuthTabs();
         convertSelects();
-        document.getElementById('ssh-edit-name').focus();
-        const nameEl = document.getElementById('ssh-edit-name');
-        // Convenience autofocus must not paint the keyboard focus ring on
-        // open; drop the suppression as soon as the field loses focus so a
-        // later keyboard visit shows the normal accent ring.
-        nameEl.classList.add('ssh-autofocus');
-        nameEl.addEventListener('blur', () => nameEl.classList.remove('ssh-autofocus'), { once: true });
+        const focusEl = _resolveSshEditFocusTarget(isNew, prefill);
+        if (focusEl) {
+            focusEl.focus();
+            // Convenience autofocus must not paint the keyboard focus ring on
+            // open; drop the suppression as soon as the field loses focus so a
+            // later keyboard visit shows the normal accent ring.
+            focusEl.classList.add('ssh-autofocus');
+            focusEl.addEventListener('blur', () => focusEl.classList.remove('ssh-autofocus'), { once: true });
+        }
     }, 100);
 }
 
