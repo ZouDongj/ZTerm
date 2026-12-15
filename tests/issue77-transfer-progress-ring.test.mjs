@@ -592,10 +592,32 @@ test('app.css satisfies Modern Web Guidance progress-ring contract (registered @
     assert.match(appCss, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?progress\.transfer-progress-ring\s*\{[\s\S]*?forced-color-adjust\s*:\s*none[\s\S]*?--ring-fill\s*:\s*CanvasText[\s\S]*?--ring-track\s*:\s*Canvas/,
         'preserves ring visibility in Windows forced-colors mode');
 
-    // Suppress badge dot while ring is visible, separate count pill with surface halo, keep 26x26 geometry.
+    // Suppress badge dot while ring is visible, position compact count pill outside the ring, keep 26x26 geometry and static clearance.
     assert.match(appCss, /\.transfer-btn\{[^}]*width:26px;height:26px/, 'titlebar button keeps 26x26 geometry');
-    assert.match(appCss, /\.transfer-btn\.progress-active\s+\.transfer-count\s*,\s*\.transfer-btn\.progress-indeterminate\s+\.transfer-count\s*,\s*\.transfer-btn\.progress-complete\s+\.transfer-count\s*\{\s*box-shadow\s*:\s*0\s+0\s+0\s+1\.5px\s+var\(--surface-win\)\s*\}/,
-        'separates .transfer-count pill from the ring with a 1.5px surface cutout shadow');
+    assert.match(appCss, /(?:^|\n)\s*#transfer-btn\s*\{[^}]*margin-right\s*:\s*4px/,
+        'reserves static 4px right margin on #transfer-btn so badge clearance causes zero layout shift');
+    assert.doesNotMatch(appCss, /(?:#transfer-btn|\.transfer-btn)\.progress-(?:active|indeterminate|complete)[^{]*\{[^}]*margin-right\s*:/,
+        'never toggles margin-right on progress states');
+    assert.match(appCss, /(?:^|\n)\s*\.transfer-count\s*\{[^}]*pointer-events\s*:\s*none/,
+        'keeps base .transfer-count click-through so protruding badge never intercepts adjacent clicks');
+
+    const activeCountRule = appCss.match(
+        /\.transfer-btn\.progress-active\s+\.transfer-count\s*,\s*\.transfer-btn\.progress-indeterminate\s+\.transfer-count\s*,\s*\.transfer-btn\.progress-complete\s+\.transfer-count\s*\{([^}]*)\}/,
+    );
+    assert.ok(activeCountRule, 'defines outside-ring .transfer-count positioning for active, indeterminate, and complete states');
+    const activeCountBody = activeCountRule[1];
+    assert.match(activeCountBody, /bottom\s*:\s*-5px/, 'anchors ring-active .transfer-count at bottom: -5px');
+    assert.match(activeCountBody, /right\s*:\s*-5px/, 'anchors ring-active .transfer-count at right: -5px');
+    assert.match(activeCountBody, /min-width\s*:\s*11px/, 'compacts ring-active .transfer-count min-width to 11px');
+    assert.match(activeCountBody, /height\s*:\s*11px/, 'compacts ring-active .transfer-count height to 11px');
+    assert.match(activeCountBody, /padding\s*:\s*0\s+2\.5px/, 'compacts ring-active .transfer-count horizontal padding');
+    assert.match(activeCountBody, /border-radius\s*:\s*6px/, 'uses 6px pill radius on compact .transfer-count');
+    assert.match(activeCountBody, /font-size\s*:\s*8px/, 'uses 8px font-size on compact .transfer-count');
+    assert.match(activeCountBody, /line-height\s*:\s*1(?:\s*;|\s*$)/, 'uses unitless line-height: 1 on compact .transfer-count');
+    assert.match(activeCountBody, /box-shadow\s*:\s*0\s+0\s+0\s+1px\s+var\(--surface-win\)/,
+        'separates .transfer-count pill from the ring with a 1px surface cutout shadow');
+    assert.match(activeCountBody, /pointer-events\s*:\s*none/, 'keeps ring-active .transfer-count click-through');
+
     assert.match(appCss, /\.transfer-btn\.progress-active\s+\.transfer-badge-dot\s*,\s*\.transfer-btn\.progress-indeterminate\s+\.transfer-badge-dot\s*\{\s*display\s*:\s*none\s*\}/,
         'suppresses corner badge dot while progress ring is active');
 });

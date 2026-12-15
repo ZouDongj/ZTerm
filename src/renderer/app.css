@@ -802,6 +802,10 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
 #transfer-panel{position:fixed;inset:0;z-index:30;pointer-events:none;background:transparent;display:none}
 #transfer-panel.open{display:block}
 .transfer-btn{position:relative;width:26px;height:26px;border-radius:8px;display:none;align-items:center;justify-content:center;color:var(--text-3);cursor:pointer;margin-left:4px;flex-shrink:0;-webkit-app-region:no-drag;user-select:none}
+/* Reserve static 4px clearance before .win-controls (which adds margin-left:2px
+   for 6px total) so the outside-ring .transfer-count pill stays clear of the
+   minimize button with zero layout shift when progress states toggle. */
+#transfer-btn{margin-right:4px}
 .transfer-btn svg{position:relative}
 .transfer-btn.visible{display:flex;animation:transferBtnIn 0.16s ease}
 @keyframes transferBtnIn{from{opacity:0;transform:scale(0.5)}to{opacity:1;transform:scale(1)}}
@@ -873,12 +877,25 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
   .transfer-btn.progress-complete progress.transfer-progress-ring,
   .transfer-btn.progress-complete-fade progress.transfer-progress-ring{--ring-fill:Highlight}
 }
-.transfer-count{position:absolute;bottom:-2px;right:-2px;min-width:13px;height:13px;padding:0 3px;border-radius:7px;background:rgb(var(--accent-rgb));color:var(--accent-contrast);font-size:9px;font-weight:600;display:flex;align-items:center;justify-content:center}
+.transfer-count{position:absolute;bottom:-2px;right:-2px;min-width:13px;height:13px;padding:0 3px;border-radius:7px;background:rgb(var(--accent-rgb));color:var(--accent-contrast);font-size:9px;font-weight:600;display:flex;align-items:center;justify-content:center;pointer-events:none}
 .transfer-count:empty{display:none}
 .transfer-count.pulse{animation:transferPulse 0.4s cubic-bezier(0.05,0.7,0.1,1)}
+/* Keep the count pill outside the 24x24 ring perimeter (bottom-right quadrant)
+   so the 30%-45% progress arc remains unobstructed. */
 .transfer-btn.progress-active .transfer-count,
 .transfer-btn.progress-indeterminate .transfer-count,
-.transfer-btn.progress-complete .transfer-count{box-shadow:0 0 0 1.5px var(--surface-win)}
+.transfer-btn.progress-complete .transfer-count{
+  bottom:-5px;
+  right:-5px;
+  min-width:11px;
+  height:11px;
+  padding:0 2.5px;
+  border-radius:6px;
+  font-size:8px;
+  line-height:1;
+  box-shadow:0 0 0 1px var(--surface-win);
+  pointer-events:none;
+}
 .transfer-badge-dot{display:none;position:absolute;top:2px;right:2px;width:8px;height:8px;border-radius:50%;background:rgb(var(--accent-rgb));border:2px solid var(--surface-win)}
 .transfer-btn.has-active .transfer-badge-dot{display:block}
 .transfer-btn.progress-active .transfer-badge-dot,
