@@ -1042,3 +1042,89 @@ test('changed xterm internals: loud false, no throw', () => {
     }, { warn }), false);
     assert.equal(warnings.length, 4);
 });
+
+test('anchorTextareaAt and syncTextareaFont change-gate inline style writes and reset on textarea replacement', () => {
+    const { term, core, dims, fireDprChange } = fakeTerm({
+        withBuffer: true, x: 5, y: 3, cellWidth: 8, cellHeight: 18,
+    });
+    const makeTrackedStyle = () => {
+        const backing = {};
+        const writes = [];
+        const proxy = new Proxy(backing, {
+            set(target, prop, value) {
+                writes.push({ prop, value });
+                target[prop] = value;
+                return true;
+            },
+        });
+        return { proxy, writes, backing };
+    };
+    const tracked1 = makeTrackedStyle();
+    core.textarea.style = tracked1.proxy;
+    assert.equal(api.patchTerminal(term), true);
+
+    // 1. Initial sync writes all 8 inline properties once.
+    core._syncTextArea();
+    assert.deepEqual(
+        tracked1.writes.map(w => w.prop).sort(),
+        ['fontFamily', 'fontSize', 'height', 'left', 'lineHeight', 'top', 'width', 'zIndex'],
+    );
+
+    // 2. Repeated unchanged sync performs zero style writes.
+    tracked1.writes.length = 0;
+    core._syncTextArea();
+    core._syncTextArea();
+    assert.equal(tracked1.writes.length, 0, 'unchanged cell/metrics/font must trigger zero style writes');
+
+    // 3. Same-row horizontal move writes ONLY `left` (no font/height/top/zIndex churn).
+    core.buffer.x = 6;
+    core._syncTextArea();
+    assert.deepEqual(tracked1.writes, [{ prop: 'left', value: '48px' }]);
+
+    // 4. Font option change updates only the changed font property immediately.
+    tracked1.writes.length = 0;
+    core.options.fontFamily = 'JetBrainsMonoNL NFM';
+    core.options.fontSize = 18;
+    core._syncTextArea();
+    assert.deepEqual(tracked1.writes, [
+        { prop: 'fontFamily', value: 'JetBrainsMonoNL NFM' },
+        { prop: 'fontSize', value: '18px' },
+    ]);
+
+    // 5. DPR / cell dimension change updates position and size properties immediately.
+    tracked1.writes.length = 0;
+    dims.width = 10;
+    dims.height = 22;
+    fireDprChange();
+    assert.deepEqual(
+        tracked1.writes.map(w => w.prop).sort(),
+        ['height', 'left', 'lineHeight', 'top', 'width'],
+    );
+    assert.equal(tracked1.backing.left, '60px');
+    assert.equal(tracked1.backing.top, '66px');
+    assert.equal(tracked1.backing.height, '22px');
+
+    // 6. Composition width growth followed by compositionend restores idle 1-cell width cleanly.
+    core._compositionHelper.compositionstart();
+    core._compositionView.textContent = 'nihao';
+    core._compositionHelper.updateCompositionElements(true);
+    assert.equal(tracked1.backing.width, '50px');
+    tracked1.writes.length = 0;
+    core._compositionHelper.compositionend();
+    assert.equal(tracked1.backing.width, '10px', 'idle width restored after compositionend');
+    assert.ok(tracked1.writes.some(w => w.prop === 'width' && w.value === '10px'));
+
+    // 7. Replacing core.textarea with a new element resets cache and writes all properties fresh.
+    const tracked2 = makeTrackedStyle();
+    core.textarea = { style: tracked2.proxy, value: '', scrollLeft: 0, selectionStart: 0, selectionEnd: 0 };
+    core._syncTextArea();
+    assert.deepEqual(
+        tracked2.writes.map(w => w.prop).sort(),
+        ['fontFamily', 'fontSize', 'height', 'left', 'lineHeight', 'top', 'width', 'zIndex'],
+    );
+    assert.equal(tracked2.backing.left, '60px');
+    assert.equal(tracked2.backing.fontFamily, 'JetBrainsMonoNL NFM');
+    assert.equal(tracked2.backing.fontSize, '18px');
+
+    core.dispose();
+});

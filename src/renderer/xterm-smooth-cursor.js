@@ -8,6 +8,11 @@
   // inversion), so just-typed characters are covered, never flashed. This
   // time signal serves the protocol-cursor path (shell echo is prompt).
   const ECHO_PLAIN_WINDOW_MS = 200;
+  // Movement-aware blink hold when cursorBlink is enabled: keep the cursor
+  // steady while animating and briefly after movement or typing so blink-off
+  // never hides a sliding caret mid-flight, then resume normal idle blinking.
+  const BLINK_HOLD_MOVE_MS = 220;
+  const BLINK_HOLD_TYPING_MS = 400;
   // Stale-credit bound for the software-caret echo classification (see the
   // echoInputCredits declaration): covers the tail frames of a burst in the
   // measured multiplexer latency band, caps misclassification of later
@@ -221,6 +226,49 @@
     // the caret may cover the just-typed characters but must not flash them
     // inverted, so the glyph pass is skipped for the slide's duration.
     let lastPrintableInputAt = -Infinity;
+    let lastCursorMoveAt = -Infinity;
+    let blinkHoldTimer = null;
+
+    function isBlinkHoldActive(at) {
+      if (terminal.options?.cursorBlink !== true) return false;
+      if (motion.animating) return true;
+      if (at >= lastCursorMoveAt && at - lastCursorMoveAt < BLINK_HOLD_MOVE_MS) return true;
+      if (at >= lastPrintableInputAt && at - lastPrintableInputAt < BLINK_HOLD_TYPING_MS) return true;
+      return false;
+    }
+
+    function isBlinkOff(at) {
+      if (renderer._cursorBlinkStateManager?.value?.isCursorVisible !== false) return false;
+      return !isBlinkHoldActive(at);
+    }
+
+    function cancelBlinkHoldTimer() {
+      if (blinkHoldTimer !== null) {
+        if (typeof root.clearTimeout === 'function') {
+          try { root.clearTimeout(blinkHoldTimer); } catch (e) {}
+        }
+        blinkHoldTimer = null;
+      }
+    }
+
+    function armBlinkHoldExpiry(at) {
+      if (disposed || typeof root.setTimeout !== 'function') return;
+      let holdUntil = at;
+      if (at >= lastCursorMoveAt && at - lastCursorMoveAt < BLINK_HOLD_MOVE_MS) {
+        holdUntil = Math.max(holdUntil, lastCursorMoveAt + BLINK_HOLD_MOVE_MS);
+      }
+      if (at >= lastPrintableInputAt && at - lastPrintableInputAt < BLINK_HOLD_TYPING_MS) {
+        holdUntil = Math.max(holdUntil, lastPrintableInputAt + BLINK_HOLD_TYPING_MS);
+      }
+      const delay = Math.ceil(holdUntil - at);
+      if (delay <= 0) return;
+      cancelBlinkHoldTimer();
+      blinkHoldTimer = root.setTimeout(function () {
+        blinkHoldTimer = null;
+        if (!disposed) scheduleContinuation();
+      }, delay);
+      if (typeof blinkHoldTimer?.unref === 'function') blinkHoldTimer.unref();
+    }
     // Pending-echo credits for the software-caret path. The time window
     // alone cannot classify echo there: an agent TUI behind a multiplexer
     // renders asynchronously, and the measured keystroke→frame latency in
@@ -741,7 +789,7 @@
     }
 
     function cursorDrawable() {
-      if (renderer._cursorBlinkStateManager?.value?.isCursorVisible === false) return false;
+      if (isBlinkOff(clock())) return false;
       if (softwareCaretSuspended()) return false;
       return protocolCursorDrawable().drawable;
     }
@@ -1046,7 +1094,7 @@
         const focused = renderer._coreBrowserService?.isFocused === true;
         if ((sw.active && focused)
           || (enabled && motion.animating && !softwareCaretSuspended()
-            && renderer._cursorBlinkStateManager?.value?.isCursorVisible !== false
+            && !isBlinkOff(clock())
             && protocolCursorDrawable().drawable)) {
           scheduleContinuation();
         }
@@ -1196,6 +1244,7 @@
         // Neither the motion state nor the tracked target moves, so a later
         // re-show slides from the frozen position toward the new cursor cell
         // instead of landing there.
+        cancelBlinkHoldTimer();
         cleanBaseReady = false;
         if (frozenElapsedMs === null) frozenElapsedMs = lastDrawElapsedMs;
         instrumentation.drawPassStatus = 'base-only';
@@ -1241,6 +1290,7 @@
         // This retarget closes the current frame: later writes belong to the
         // next frame.
         echoChunkEpoch += 1;
+        lastCursorMoveAt = at;
         motion.setTarget(cursorBeforeBase.x, cursorBeforeBase.y, at);
         instrumentation.retargets.push({
           at,
@@ -1322,9 +1372,14 @@
         });
       }
       if (motion.animating && !diagnostic.held) {
+        cancelBlinkHoldTimer();
         scheduleContinuation({
           pure: cleanBaseReady && cursorBeforeBase.software !== true && sw.lastRestoreRow === null,
         });
+      } else if (renderer._cursorBlinkStateManager?.value?.isCursorVisible === false && isBlinkHoldActive(at)) {
+        armBlinkHoldExpiry(at);
+      } else {
+        cancelBlinkHoldTimer();
       }
     };
 
@@ -1453,10 +1508,10 @@
     function readCursor() {
       // The stock blink state manager (cursorBlink option) keeps toggling
       // underneath the takeover and re-renders the cursor rows on every
-      // phase flip. Its off phase makes the caret not drawable here, which
-      // routes through the same freeze/base-only path as any other hidden
-      // period — without it the adapter repaints a lit cursor every pass.
-      if (renderer._cursorBlinkStateManager?.value?.isCursorVisible === false) {
+      // phase flip. Its off phase makes the caret not drawable once idle
+      // outside any active movement/typing blink hold, routing through the
+      // same freeze/base-only path as any other hidden period.
+      if (isBlinkOff(clock())) {
         return { drawable: false };
       }
       if (softwareCaretSuspended()) {
@@ -2074,6 +2129,7 @@
         if (disposed) return;
         disposed = true;
         cancelContinuation();
+        cancelBlinkHoldTimer();
         postParse?.reset('dispose');
         diagnostic.held = false;
         diagnostic.remaining = 0;

@@ -748,3 +748,79 @@ test('drawCursor snaps device-pixel coordinates to integers across bar, underlin
     f.adapter.dispose();
   }
 });
+
+test('movement-aware blink hold suppresses mid-flight and post-move/typing blink-off while respecting idle, blur, and hide', () => {
+  const f = fixture({ cursorStyle: 'bar' });
+  f.terminal.options.cursorBlink = true;
+  f.renderer._cursorBlinkStateManager = { value: { isCursorVisible: true } };
+
+  // Initial settle at t=0 (no movement or typing yet): idle blink-off takes effect immediately.
+  f.renderer.renderRows(0, 2);
+  const drawsAtIdle = f.rectangleDraws.length;
+  f.renderer._cursorBlinkStateManager.value.isCursorVisible = false;
+  f.renderer.renderRows(0, 2);
+  assert.equal(f.rectangleDraws.length, drawsAtIdle, 'idle steady-state blink-off suppresses cursor');
+  assert.equal(f.adapter.snapshot().drawPassStatus, 'base-only');
+
+  // Turn blink back on and start a move at t=1000.
+  f.setTime(1000);
+  f.renderer._cursorBlinkStateManager.value.isCursorVisible = true;
+  f.active.cursorX = 4;
+  f.renderer.renderRows(0, 2);
+  assert.equal(f.adapter.motion.animating, true);
+
+  // Mid-flight at t=1040: blinkManager flips off, but active slide holds cursor visible.
+  f.setTime(1040);
+  f.renderer._cursorBlinkStateManager.value.isCursorVisible = false;
+  const beforeMidFlight = f.rectangleDraws.length;
+  f.renderer.renderRows(0, 2);
+  assert.equal(f.rectangleDraws.length, beforeMidFlight + 1, 'mid-flight blink-off is suppressed');
+  assert.equal(f.adapter.snapshot().drawPassStatus, 'base+rectangle');
+
+  // Settled at t=1180 (< 220ms after move at 1000): post-move hold still suppresses blink-off.
+  f.setTime(1180);
+  const beforePostMove = f.rectangleDraws.length;
+  f.renderer.renderRows(0, 2);
+  assert.equal(f.adapter.motion.animating, false, 'slide settled by 180ms');
+  assert.equal(f.rectangleDraws.length, beforePostMove + 1, 'post-movement 220ms hold keeps cursor lit');
+  assert.equal(f.adapter.snapshot().drawPassStatus, 'base+rectangle');
+
+  // Past 220ms idle at t=1225: steady-state blink-off resumes.
+  f.setTime(1225);
+  const beforeIdleOff = f.rectangleDraws.length;
+  f.renderer.renderRows(0, 2);
+  assert.equal(f.rectangleDraws.length, beforeIdleOff, 'blink-off resumes once 220ms move hold expires');
+  assert.equal(f.adapter.snapshot().drawPassStatus, 'base-only');
+
+  // Typing hold (400ms): printable input at t=1500 holds cursor lit through 1899ms, then off at 1900ms.
+  f.setTime(1500);
+  f.adapter.noteInput('a');
+  f.setTime(1850); // 350ms after typing (< 400ms)
+  const beforeTypingHold = f.rectangleDraws.length;
+  f.renderer.renderRows(0, 2);
+  assert.equal(f.rectangleDraws.length, beforeTypingHold + 1, 'typing hold keeps cursor lit within 400ms');
+  assert.equal(f.adapter.snapshot().drawPassStatus, 'base+rectangle');
+
+  // Unfocused or DECTCEM-hidden MUST stay off even during an active typing hold.
+  f.setTime(1860);
+  f.renderer._coreBrowserService.isFocused = false;
+  const beforeBlur = f.rectangleDraws.length;
+  f.renderer.renderRows(0, 2);
+  assert.equal(f.rectangleDraws.length, beforeBlur, 'unfocused terminal stays off during blink hold');
+  assert.equal(f.adapter.snapshot().drawPassStatus, 'base-only');
+  f.renderer._coreBrowserService.isFocused = true;
+
+  f.coreService.isCursorHidden = true;
+  f.renderer.renderRows(0, 2);
+  assert.equal(f.rectangleDraws.length, beforeBlur, 'DECTCEM-hidden cursor stays off during blink hold');
+  assert.equal(f.adapter.snapshot().drawPassStatus, 'base-only');
+  f.coreService.isCursorHidden = false;
+
+  // Once 400ms typing hold expires (t=1905), idle blink-off takes effect cleanly.
+  f.setTime(1905);
+  f.renderer.renderRows(0, 2);
+  assert.equal(f.rectangleDraws.length, beforeBlur, 'steady-state blink-off resumes after 400ms typing hold');
+  assert.equal(f.adapter.snapshot().drawPassStatus, 'base-only');
+
+  f.adapter.dispose();
+});

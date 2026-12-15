@@ -117,13 +117,37 @@
         return { x, y: viewportY, width };
     }
 
+    const _elementStyleCache = new WeakMap();
+
+    function getStyleCache(el) {
+        if (!el || typeof el !== 'object' || !el.style) return null;
+        let entry = _elementStyleCache.get(el);
+        if (!entry || entry.style !== el.style) {
+            entry = { style: el.style, props: Object.create(null) };
+            _elementStyleCache.set(el, entry);
+        }
+        return entry.props;
+    }
+
+    function clearStyleCache(el) {
+        if (el && typeof el === 'object') _elementStyleCache.delete(el);
+    }
+
+    function setStyleIfChanged(el, prop, value) {
+        const cache = getStyleCache(el);
+        if (!cache) return;
+        if (prop in cache && cache[prop] === value) return;
+        cache[prop] = value;
+        el.style[prop] = value;
+    }
+
     function syncTextareaFont(core, textarea) {
         const options = core.options || {};
         if (typeof options.fontFamily === 'string' && options.fontFamily) {
-            textarea.style.fontFamily = options.fontFamily;
+            setStyleIfChanged(textarea, 'fontFamily', options.fontFamily);
         }
         if (Number.isFinite(options.fontSize) && options.fontSize > 0) {
-            textarea.style.fontSize = options.fontSize + 'px';
+            setStyleIfChanged(textarea, 'fontSize', options.fontSize + 'px');
         }
     }
 
@@ -133,12 +157,13 @@
         const dims = cellDimensions(core);
         if (!textarea || !dims || !cell) return false;
         const height = dims.height;
-        textarea.style.left = (cell.x * dims.width) + 'px';
-        textarea.style.top = (cell.y * height) + 'px';
-        textarea.style.width = (dims.width * Math.max(1, cell.width || 1)) + 'px';
-        textarea.style.height = height + 'px';
-        textarea.style.lineHeight = height + 'px';
-        textarea.style.zIndex = '-5';
+        const heightPx = height + 'px';
+        setStyleIfChanged(textarea, 'left', (cell.x * dims.width) + 'px');
+        setStyleIfChanged(textarea, 'top', (cell.y * height) + 'px');
+        setStyleIfChanged(textarea, 'width', (dims.width * Math.max(1, cell.width || 1)) + 'px');
+        setStyleIfChanged(textarea, 'height', heightPx);
+        setStyleIfChanged(textarea, 'lineHeight', heightPx);
+        setStyleIfChanged(textarea, 'zIndex', '-5');
         syncTextareaFont(core, textarea);
         return true;
     }
@@ -150,25 +175,26 @@
         const dims = cellDimensions(core);
         if (!view || !textarea || !dims || !cell) return false;
         const height = dims.height;
+        const heightPx = height + 'px';
         const left = (cell.x * dims.width) + 'px';
         const top = (cell.y * height) + 'px';
         const options = core.options || {};
-        view.style.left = left;
-        view.style.top = top;
-        view.style.height = height + 'px';
-        view.style.lineHeight = height + 'px';
-        view.style.fontFamily = options.fontFamily;
-        view.style.fontSize = options.fontSize + 'px';
+        setStyleIfChanged(view, 'left', left);
+        setStyleIfChanged(view, 'top', top);
+        setStyleIfChanged(view, 'height', heightPx);
+        setStyleIfChanged(view, 'lineHeight', heightPx);
+        setStyleIfChanged(view, 'fontFamily', options.fontFamily);
+        setStyleIfChanged(view, 'fontSize', options.fontSize + 'px');
         const rect = typeof view.getBoundingClientRect === 'function'
             ? view.getBoundingClientRect() : { width: 0, height: 0 };
         const cellWidth = dims.width * Math.max(1, cell.width || 1);
         const targetWidth = rect.width > 0 ? rect.width : Math.max(cellWidth, 1);
         const targetHeight = rect.height > 0 ? rect.height : Math.max(height, 1);
-        textarea.style.left = left;
-        textarea.style.top = top;
-        textarea.style.width = Math.max(targetWidth, 1) + 'px';
-        textarea.style.height = Math.max(targetHeight, 1) + 'px';
-        textarea.style.lineHeight = targetHeight + 'px';
+        setStyleIfChanged(textarea, 'left', left);
+        setStyleIfChanged(textarea, 'top', top);
+        setStyleIfChanged(textarea, 'width', Math.max(targetWidth, 1) + 'px');
+        setStyleIfChanged(textarea, 'height', Math.max(targetHeight, 1) + 'px');
+        setStyleIfChanged(textarea, 'lineHeight', targetHeight + 'px');
         syncTextareaFont(core, textarea);
         return true;
     }
@@ -392,6 +418,8 @@
                     }
                 } else {
                     origUpdate(dontRecurse);
+                    clearStyleCache(core.textarea);
+                    clearStyleCache(core._compositionView);
                     state.hasAnchored = true;
                     state.lastSource = 'visible';
                     return;
@@ -422,6 +450,8 @@
                     }
                 } else {
                     origUpdate(dontRecurse);
+                    clearStyleCache(core.textarea);
+                    clearStyleCache(core._compositionView);
                     state.hasAnchored = true;
                     state.lastSource = 'hidden';
                     return;
@@ -600,6 +630,7 @@
                     return false;
                 }
                 origSync();
+                clearStyleCache(core.textarea);
                 state.hasAnchored = true;
                 state.lastSource = sourceTag;
                 return true;
