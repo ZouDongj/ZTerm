@@ -42,7 +42,7 @@ test('adjacent movement interpolates monotonically, reaches ~98.3% at 90ms, and 
     assert.ok(mid.x > 0.5 && mid.x < 1, `midpoint progress ${mid.x}`);
     const at90 = motion2.tick(90);
     assert.ok(Math.abs(at90.x - (1 - 7 * Math.exp(-6))) < 1e-6, 'exact critically damped ~98.26% at durationMs');
-    const settled = motion2.tick(150);
+    const settled = motion2.tick(110);
     assert.deepEqual(settled, { x: 1, y: 0 });
     assert.equal(motion2.animating, false);
     assert.deepEqual(motion2.velocity, { x: 0, y: 0 });

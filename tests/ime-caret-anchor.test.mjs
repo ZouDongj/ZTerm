@@ -1126,5 +1126,58 @@ test('anchorTextareaAt and syncTextareaFont change-gate inline style writes and 
     assert.equal(tracked2.backing.fontFamily, 'JetBrainsMonoNL NFM');
     assert.equal(tracked2.backing.fontSize, '18px');
 
+    // 8. External inline-style drift (mirroring xterm's rightClickHandler ->
+    // moveTextAreaUnderMouseCursor) self-heals immediately on the same cell,
+    // while CSSOM-normalized fontFamily still skips redundant writes.
+    const cssomBacking = {};
+    const cssomWrites = [];
+    const cssomProxy = new Proxy(cssomBacking, {
+        get(target, prop) {
+            return target[prop];
+        },
+        set(target, prop, value) {
+            cssomWrites.push({ prop, value });
+            // Simulate Chromium CSSOM normalizing single quotes to double quotes.
+            target[prop] = prop === 'fontFamily' ? String(value).replace(/'/g, '"') : value;
+            return true;
+        },
+    });
+    core.textarea = { style: cssomProxy, value: '', scrollLeft: 0, selectionStart: 0, selectionEnd: 0 };
+    core.options.fontFamily = "'JetBrainsMonoNL NFM', monospace";
+    core._syncTextArea();
+    assert.equal(cssomBacking.fontFamily, '"JetBrainsMonoNL NFM", monospace');
+
+    // Unchanged sync with CSSOM-normalized fontFamily performs zero writes.
+    cssomWrites.length = 0;
+    core._syncTextArea();
+    assert.equal(cssomWrites.length, 0, 'CSSOM-normalized unchanged values must still skip writes');
+
+    // Simulate xterm's moveTextAreaUnderMouseCursor mutating all 5 geometry/zIndex props.
+    cssomBacking.width = '20px';
+    cssomBacking.height = '20px';
+    cssomBacking.left = '320px';
+    cssomBacking.top = '180px';
+    cssomBacking.zIndex = '1000';
+    cssomWrites.length = 0;
+
+    // Next sync at the EXACT same cell must detect drift and restore all 5 props
+    // without touching untouched fontFamily/fontSize.
+    core._syncTextArea();
+    assert.deepEqual(
+        cssomWrites.map(w => w.prop).sort(),
+        ['height', 'left', 'top', 'width', 'zIndex'],
+        'external style drift restores all mutated props on the same cell',
+    );
+    assert.equal(cssomBacking.left, '60px');
+    assert.equal(cssomBacking.top, '66px');
+    assert.equal(cssomBacking.width, '10px');
+    assert.equal(cssomBacking.height, '22px');
+    assert.equal(cssomBacking.zIndex, '-5');
+
+    // Subsequent untouched sync returns to zero writes.
+    cssomWrites.length = 0;
+    core._syncTextArea();
+    assert.equal(cssomWrites.length, 0);
+
     core.dispose();
 });

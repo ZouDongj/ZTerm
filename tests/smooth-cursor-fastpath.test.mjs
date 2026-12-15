@@ -685,13 +685,16 @@ for (const trigger of [
       assert.equal(h.rafQueue.length, 1);
 
       const glyphVbo = h.glyphRenderer._attributesBuffer;
+      const bgVbo = h.rectRenderer._attributesBuffer;
       const cachedBefore = h.adapter.snapshot().counters.cachedBaseDrawPasses;
       const updateBefore = h.getUpdateModelCalls();
       const glyphUploadsBefore = h.countUploadsFor(glyphVbo);
+      const bgUploadsBefore = h.countUploadsFor(bgVbo);
 
       if (trigger === 'dirty-row') {
         h.grid[1][0].code = 88;
         h.grid[1][0].chars = 'X';
+        h.grid[1][0].bg = 0x03224466;
         h.renderService.refreshRows(1, 1, false);
       } else if (trigger === 'parsed-chunk') {
         h.grid[1][1].code = 89;
@@ -760,6 +763,10 @@ for (const trigger of [
       const expectedBefore = activeGlyphVbo === glyphVbo ? glyphUploadsBefore : 0;
       assert.ok(h.countUploadsFor(activeGlyphVbo) > expectedBefore,
         `${trigger}: glyph VBO must re-upload`);
+      if (trigger === 'dirty-row' || trigger === 'theme-change') {
+        assert.ok(h.countUploadsFor(bgVbo) > bgUploadsBefore,
+          `${trigger}: background VBO must re-upload`);
+      }
       if (trigger === 'atlas-layout-bump') {
         assert.equal(h.glyphRenderer.atlasLayoutVersionDelta(), 0,
           'fallback renderRows observed and confirmed the atlas layout version bump');
@@ -769,3 +776,162 @@ for (const trigger of [
     }
   });
 }
+
+test('non-pure transitions (setRenderScope full / setEnabled false) widen a queued cursor-scope RenderDebouncer range', () => {
+  for (const action of ['setRenderScope-full', 'setEnabled-false']) {
+    const h = createRealWebglHarness({ cols: 12, rows: 6, cursorStyle: 'bar', renderScope: 'cursor' });
+    try {
+      // Frame 0: settle at row 0.
+      h.renderService.refreshRows(0, 5, false);
+      h.drainNextVsync();
+
+      // Frame 1: move horizontally on row 0 -> queues pure cursor-scope continuation [0, 1].
+      h.active.cursorX = 4;
+      h.renderService.refreshRows(0, 0, false);
+      h.setTime(10);
+      h.drainNextVsync();
+      assert.equal(h.adapter.motion.animating, true);
+      assert.equal(h.rafQueue.length, 1);
+      assert.equal(h.renderService._renderDebouncer._rowStart, 0);
+      assert.equal(h.renderService._renderDebouncer._rowEnd, 1);
+      assert.equal(h.renderService._isNextRenderRedrawOnly, true);
+
+      // Before the queued rAF fires, trigger a non-pure transition.
+      const cachedBefore = h.adapter.snapshot().counters.cachedBaseDrawPasses;
+      const updateBefore = h.getUpdateModelCalls();
+      if (action === 'setRenderScope-full') {
+        h.adapter.setRenderScope('full');
+      } else {
+        // Move cursor onto row 4 as well to verify disabling repaints the whole viewport.
+        h.active.cursorY = 4;
+        h.adapter.setEnabled(false);
+      }
+
+      // Must reuse the single queued rAF (0 extra rAFs), widen range to [0, 5], and clear redrawOnly.
+      assert.equal(h.rafQueue.length, 1, `${action}: reuses existing single rAF with 0 double-draws`);
+      assert.equal(h.renderService._isNextRenderRedrawOnly, false, `${action}: clears _isNextRenderRedrawOnly`);
+
+      const logBefore = h.renderRowsLog.length;
+      h.setTime(24);
+      assert.equal(h.drainNextVsync(), 1);
+      assert.equal(h.renderRowsLog.length - logBefore, 1, `${action}: exactly 1 draw pass`);
+      assert.deepEqual(h.renderRowsLog.at(-1), { start: 0, end: 5, redrawOnly: false },
+        `${action}: expanded RenderDebouncer range to full viewport [0, 5]`);
+      assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses, cachedBefore,
+        `${action}: bypassed cached base replay`);
+      assert.ok(h.getUpdateModelCalls() > updateBefore, `${action}: executed full _updateModel`);
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+});
+
+test('async WriteBuffer interleaving: frame between enqueued+refreshRows and parsed runs full base render, then resumes cached replay', () => {
+  const h = createRealWebglHarness({ cols: 12, rows: 5, cursorStyle: 'bar', renderScope: 'cursor' });
+  try {
+    // Frame 0: initial full render, then start a smooth slide 0 -> 5.
+    h.renderService.refreshRows(0, 4, false);
+    h.drainNextVsync();
+    h.active.cursorX = 5;
+    h.renderService.refreshRows(0, 0, false);
+    h.setTime(10);
+    h.drainNextVsync();
+    assert.equal(h.adapter.motion.animating, true);
+
+    // Positive control: pure continuation before WriteBuffer output hits cached base.
+    h.setTime(17);
+    h.drainNextVsync();
+    assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses, 1);
+
+    const glyphVbo = h.glyphRenderer._attributesBuffer;
+    const bgVbo = h.rectRenderer._attributesBuffer;
+    const cachedBefore = h.adapter.snapshot().counters.cachedBaseDrawPasses;
+    const updateBefore = h.getUpdateModelCalls();
+    const glyphUploadsBefore = h.countUploadsFor(glyphVbo);
+    const bgUploadsBefore = h.countUploadsFor(bgVbo);
+
+    // Interleaved WriteBuffer window: chunk enqueued and dirty rows refreshed
+    // BEFORE parsed(1) callback fires (explicitly verifying _isNextRenderRedrawOnly
+    // independently forces full base render without waiting for parsed()).
+    h.adapter.softwareCaretPort.enqueued(1);
+    h.grid[2][0].code = 77;
+    h.grid[2][0].chars = 'M';
+    h.grid[2][0].bg = 0x03335577;
+    h.renderService.refreshRows(2, 3, false);
+    assert.equal(h.rafQueue.length, 1, 'dirty refresh coalesces with queued continuation into 1 rAF');
+
+    h.setTime(24);
+    assert.equal(h.drainNextVsync(), 1);
+    assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses, cachedBefore,
+      'interleaved dirty frame before parsed() must not reuse cached base');
+    assert.ok(h.getUpdateModelCalls() > updateBefore, 'interleaved frame ran _updateModel');
+    assert.ok(h.countUploadsFor(glyphVbo) > glyphUploadsBefore, 'interleaved frame re-uploaded glyph VBO');
+    assert.ok(h.countUploadsFor(bgVbo) > bgUploadsBefore, 'interleaved frame re-uploaded background VBO');
+
+    // Now parsed(1) completes asynchronously -> triggers full base pass, after which
+    // subsequent pure continuations cleanly resume cached VBO replay.
+    h.adapter.softwareCaretPort.parsed(1);
+    h.setTime(31);
+    assert.equal(h.drainNextVsync(), 1);
+    assert.equal(h.adapter.motion.animating, true);
+
+    const cachedAfterParsed = h.adapter.snapshot().counters.cachedBaseDrawPasses;
+    const updatesAfterParsed = h.getUpdateModelCalls();
+    const glyphAfterParsed = h.countUploadsFor(glyphVbo);
+    const bgAfterParsed = h.countUploadsFor(bgVbo);
+
+    h.setTime(38);
+    assert.equal(h.drainNextVsync(), 1);
+    assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses, cachedAfterParsed + 1,
+      'pure continuation resumes cached replay once parsed frame completes');
+    assert.equal(h.getUpdateModelCalls(), updatesAfterParsed, '0 _updateModel on resumed cached replay');
+    assert.equal(h.countUploadsFor(glyphVbo), glyphAfterParsed, '0 glyph VBO uploads on resumed cached replay');
+    assert.equal(h.countUploadsFor(bgVbo), bgAfterParsed, '0 bg VBO uploads on resumed cached replay');
+  } finally {
+    h.adapter.dispose();
+  }
+});
+
+test('cursor-scope vertical slide replays cleanly from cached VBO across row transitions with zero stale-row fallback draws', () => {
+  const h = createRealWebglHarness({ cols: 12, rows: 5, cursorStyle: 'block', renderScope: 'cursor' });
+  try {
+    h.renderService.refreshRows(0, 4, false);
+    h.drainNextVsync();
+
+    // Retarget vertically across 2 rows (y: 0 -> 2).
+    h.active.cursorY = 2;
+    h.renderService.refreshRows(0, 2, false);
+    h.setTime(10);
+    h.drainNextVsync();
+    assert.equal(h.adapter.motion.animating, true);
+
+    const glyphVbo = h.glyphRenderer._attributesBuffer;
+    const bgVbo = h.rectRenderer._attributesBuffer;
+    const updateBefore = h.getUpdateModelCalls();
+    const glyphUploadsBefore = h.countUploadsFor(glyphVbo);
+    const bgUploadsBefore = h.countUploadsFor(bgVbo);
+    const observedRows = new Set();
+
+    // Pump 5 continuation frames across row boundaries (0 -> 1 -> 2).
+    let steps = 0;
+    for (const t of [17, 25, 35, 50, 75]) {
+      const baseBefore = h.adapter.snapshot().counters.baseDrawPasses;
+      const cachedBefore = h.adapter.snapshot().counters.cachedBaseDrawPasses;
+      h.setTime(t);
+      assert.equal(h.drainNextVsync(), 1);
+      assert.equal(h.adapter.snapshot().counters.baseDrawPasses - baseBefore, 1,
+        `t=${t}: exactly 1 base pass (no extra stale-row originalRenderRows draw)`);
+      assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses - cachedBefore, 1,
+        `t=${t}: vertical-slide continuation hit cached replay`);
+      observedRows.add(Math.floor(h.adapter.snapshot().visual.y));
+      steps += 1;
+      if (!h.adapter.motion.animating) break;
+    }
+    assert.ok(steps >= 3 && observedRows.size >= 2, 'vertical slide spanned multiple rows during cached replay');
+    assert.equal(h.getUpdateModelCalls(), updateBefore, 'zero _updateModel calls across vertical slide continuations');
+    assert.equal(h.countUploadsFor(glyphVbo), glyphUploadsBefore, 'zero base glyph VBO uploads');
+    assert.equal(h.countUploadsFor(bgVbo), bgUploadsBefore, 'zero background VBO uploads');
+  } finally {
+    h.adapter.dispose();
+  }
+});

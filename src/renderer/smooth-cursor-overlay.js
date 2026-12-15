@@ -8,8 +8,8 @@ const _smoothCursorRoot = typeof globalThis !== 'undefined' ? globalThis : this;
 // durationMs (~66.67 rad/s at 90ms) with zero overshoot, and settles cleanly
 // once position/velocity fall below the sub-pixel thresholds or at the hard cap.
 const SPRING_OMEGA_FACTOR = 6.0;
-const SPRING_SETTLE_POS_EPS = 0.005;
-const SPRING_SETTLE_VEL_EPS = 0.05;
+const SPRING_SETTLE_POS_EPS = 0.01;
+const SPRING_SETTLE_VEL_EPS = 0.5;
 const SPRING_HARD_CAP_MULTIPLIER = 2.5;
 const SPRING_HARD_CAP_MIN_MS = 250;
 

@@ -824,3 +824,65 @@ test('movement-aware blink hold suppresses mid-flight and post-move/typing blink
 
   f.adapter.dispose();
 });
+
+test('blink-hold settle frame after hidden freeze schedules follow-up repaint to transition to base-only', () => {
+  const rafQueue = [];
+  const origRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+  try {
+    const f = fixture({ cursorStyle: 'bar' });
+    f.terminal.options.cursorBlink = true;
+    f.renderer._cursorBlinkStateManager = { value: { isCursorVisible: true } };
+
+    // Initial settle at t=0, then move 1 -> 5 at t=100.
+    f.renderer.renderRows(0, 2);
+    f.setTime(100);
+    f.active.cursorX = 5;
+    f.renderer.renderRows(0, 2);
+    assert.equal(f.adapter.motion.animating, true);
+    assert.equal(rafQueue.length, 1);
+
+    // Advance 20ms via queued continuation rAF, then freeze under ?25l from t=120..300.
+    f.setTime(120);
+    rafQueue.shift()();
+    assert.equal(rafQueue.length, 1);
+    f.coreService.isCursorHidden = true;
+    rafQueue.shift()();
+    assert.equal(f.adapter.snapshot().drawPassStatus, 'base-only');
+    assert.equal(rafQueue.length, 0);
+
+    // Re-show at t=300; blink-off flips false at t=350 while still animating.
+    f.setTime(300);
+    f.coreService.isCursorHidden = false;
+    f.renderer.renderRows(0, 2);
+    assert.equal(f.adapter.motion.animating, true);
+    assert.equal(rafQueue.length, 1);
+
+    f.setTime(350);
+    f.renderer._cursorBlinkStateManager.value.isCursorVisible = false;
+    rafQueue.shift()();
+    assert.equal(f.adapter.snapshot().drawPassStatus, 'base+rectangle', 'still animating -> held lit');
+    assert.equal(rafQueue.length, 1);
+
+    // Settle frame at t=500 (500 - 100 = 400ms >= 220ms move hold): readCursor saw
+    // animating=true so this frame draws lit, then motion.tick(500) settles.
+    // The adapter MUST schedule a follow-up continuation so blink-off paints
+    // immediately instead of staying stuck lit until the next 600ms blink tick.
+    f.setTime(500);
+    rafQueue.shift()();
+    assert.equal(f.adapter.motion.animating, false, 'spring settled on this frame');
+    assert.equal(f.adapter.snapshot().drawPassStatus, 'base+rectangle', 'settle frame itself painted lit');
+    assert.equal(rafQueue.length, 1, 'follow-up continuation scheduled to clear lit cursor into blink-off');
+
+    const beforeBlinkOff = f.rectangleDraws.length;
+    f.setTime(507);
+    rafQueue.shift()();
+    assert.equal(f.rectangleDraws.length, beforeBlinkOff, 'follow-up pass does not draw cursor during blink-off');
+    assert.equal(f.adapter.snapshot().drawPassStatus, 'base-only');
+    assert.equal(rafQueue.length, 0, 'no further continuation queued once settled in blink-off');
+
+    f.adapter.dispose();
+  } finally {
+    globalThis.requestAnimationFrame = origRaf;
+  }
+});

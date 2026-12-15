@@ -211,6 +211,29 @@
       }
       return [0, maxRow];
     }
+
+    function nonPureRowRange() {
+      const maxRow = Math.max(0, finite(terminal.rows, 1) - 1);
+      if (!enabled || snapBeforeNextDraw || renderScope === 'full') {
+        return [0, maxRow];
+      }
+      let [from, to] = continuationRowRange();
+      const active = terminal.buffer?.active;
+      if (active) {
+        const viewportY = finite(active.viewportY, terminal._core?.buffer?.ydisp);
+        const protoY = active.baseY + active.cursorY - viewportY;
+        if (Number.isInteger(protoY) && protoY >= 0 && protoY <= maxRow) {
+          from = Math.min(from, protoY);
+          to = Math.max(to, protoY);
+        }
+      }
+      if (sw.active && sw.published && Number.isInteger(sw.published.y)
+          && sw.published.y >= 0 && sw.published.y <= maxRow) {
+        from = Math.min(from, sw.published.y);
+        to = Math.max(to, sw.published.y);
+      }
+      return [from, to];
+    }
     // Continuation render scope. 'full' re-renders the whole viewport on
     // every animation frame; 'cursor' re-renders only the rows the caret
     // spans, which is 1-2 rows instead of ~30.
@@ -1376,8 +1399,17 @@
         scheduleContinuation({
           pure: cleanBaseReady && cursorBeforeBase.software !== true && sw.lastRestoreRow === null,
         });
-      } else if (renderer._cursorBlinkStateManager?.value?.isCursorVisible === false && isBlinkHoldActive(at)) {
-        armBlinkHoldExpiry(at);
+      } else if (renderer._cursorBlinkStateManager?.value?.isCursorVisible === false) {
+        if (isBlinkHoldActive(at)) {
+          armBlinkHoldExpiry(at);
+        } else {
+          // The cursor just settled on a frame where blink-off had already
+          // started and the post-move/typing hold has expired. Schedule one
+          // follow-up pass so the settled cursor transitions cleanly to
+          // base-only instead of staying lit until the next 600ms blink tick.
+          cancelBlinkHoldTimer();
+          scheduleContinuation();
+        }
       } else {
         cancelBlinkHoldTimer();
       }
@@ -1439,21 +1471,34 @@
       if (disposed || diagnostic.held) return;
       const pureRequest = opts?.pure === true;
       if (canUseRenderDebouncer()) {
-        if (!pureRequest) pendingPureContinuation = false;
         const debouncer = renderService._renderDebouncer;
-        if (continuationQueued && Boolean(debouncer._animationFrame)) return;
-        const [from, to] = continuationRowRange();
-        const wasScheduled = Boolean(debouncer._animationFrame);
-        // Unify cursor continuations onto xterm's RenderDebouncer (single rAF
-        // per vsync): mid-frame term.write refreshes coalesce into the same
-        // animation frame with zero double-draws, and occlusion (_isPaused) is
-        // respected automatically.
-        pendingPureContinuation = pureRequest && !wasScheduled;
-        continuationKind = 'debouncer';
-        continuationHandle = null;
-        instrumentation.continuationRequests += 1;
-        renderService.refreshRows(from, to, true);
-        continuationQueued = Boolean(debouncer._animationFrame);
+        const hasPendingFrame = Boolean(debouncer._animationFrame);
+        if (pureRequest && continuationQueued && hasPendingFrame) return;
+        const [from, to] = pureRequest ? continuationRowRange() : nonPureRowRange();
+        if (pureRequest) {
+          // Unify cursor continuations onto xterm's RenderDebouncer (single rAF
+          // per vsync): mid-frame term.write refreshes coalesce into the same
+          // animation frame with zero double-draws, and occlusion (_isPaused) is
+          // respected automatically.
+          pendingPureContinuation = !hasPendingFrame;
+          continuationKind = 'debouncer';
+          continuationHandle = null;
+          instrumentation.continuationRequests += 1;
+          renderService.refreshRows(from, to, true);
+          continuationQueued = Boolean(debouncer._animationFrame);
+        } else {
+          // Non-pure transition (setEnabled, setRenderScope, requestSnap,
+          // revokeSoftware, setCursorStyle, parsed, blink-hold settle): always
+          // widen the debouncer dirty range and clear _isNextRenderRedrawOnly.
+          // RenderDebouncer.refresh is O(1) idempotent when an animation frame
+          // is already queued (0 extra rAFs, unions [_rowStart, _rowEnd]).
+          pendingPureContinuation = false;
+          continuationKind = 'debouncer';
+          continuationHandle = null;
+          instrumentation.continuationRequests += 1;
+          renderService.refreshRows(from, to, false);
+          continuationQueued = Boolean(debouncer._animationFrame);
+        }
         return;
       }
       if (continuationQueued) {

@@ -136,9 +136,14 @@
     function setStyleIfChanged(el, prop, value) {
         const cache = getStyleCache(el);
         if (!cache) return;
-        if (prop in cache && cache[prop] === value) return;
-        cache[prop] = value;
+        const prev = cache[prop];
+        // Verify both cached raw input and live inline style value so external
+        // mutations (e.g. xterm's right-click moveTextAreaUnderMouseCursor)
+        // self-heal immediately while CSSOM-normalized unchanged values still
+        // skip redundant writes.
+        if (prev && prev.raw === value && el.style[prop] === prev.actual) return;
         el.style[prop] = value;
+        cache[prop] = { raw: value, actual: el.style[prop] };
     }
 
     function syncTextareaFont(core, textarea) {
