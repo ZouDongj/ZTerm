@@ -314,10 +314,18 @@ function _outputParsed(owner, ink, diagnostic, tab, data, options) {
     };
 }
 
+// Route live writes through terminal.js's replay-aware queue when loaded so
+// multi-segment restore replays never interleave with live output or banners.
+function _writeTerm(term, data, cb) {
+    if (!term) return;
+    if (typeof _writeOrQueueTerm === 'function') _writeOrQueueTerm(term, data, cb);
+    else term.write(data, cb);
+}
+
 function _writeBufferedOutput(tab, owner, data, options) {
     if (!owner?.term || typeof data !== 'string' || !data) return;
     const ink = _inkFeed(owner, tab, owner === tab ? null : owner, data);
-    owner.term.write(data, _outputParsed(owner, ink, null, tab, data, options));
+    _writeTerm(owner.term, data, _outputParsed(owner, ink, null, tab, data, options));
 }
 
 function _findPaneInNode(node, tabId) {
@@ -406,8 +414,9 @@ ipcRenderer.on('pty-output', (event, { tabId, data, nativeTrace }) => {
                 // pending bytes are replayed in order when it becomes ready.
                 const highlighted = applyHighlight(data, tabId);
                 if (pane.term) {
-                    pane.term.write(highlighted,
-                        _outputParsed(pane, inkSeq, diagnostic, tab, data));
+                    _writeTerm(pane.term, highlighted,
+                        _outputParsed(pane, inkSeq, diagnostic, tab, data,
+                            pane.term._ztermReplayPending ? { conservative: true } : undefined));
                 } else {
                     let pending = (ptyBuffers[tabId] || '') + data;
                     if (pending.length > 1048576) {
@@ -425,7 +434,8 @@ ipcRenderer.on('pty-output', (event, { tabId, data, nativeTrace }) => {
             if (tab.term && ptyBuffers[tabId]) {
                 const pending = ptyBuffers[tabId];
                 delete ptyBuffers[tabId];
-                _writeBufferedOutput(tab, tab, pending);
+                _writeBufferedOutput(tab, tab, pending,
+                    tab.term._ztermReplayPending ? { conservative: true } : undefined);
             }
             const inkSeq = _inkFeed(tab, tab, null, data);
             if (typeof data === 'string' && data) data = _conPtyCaretFix(tab, data, tab.type);
@@ -439,17 +449,43 @@ ipcRenderer.on('pty-output', (event, { tabId, data, nativeTrace }) => {
             if (data.includes('\x1b[?1049h')) tab._altScreen = true;
             if (data.includes('\x1b[?1049l')) tab._altScreen = false;
             if (!tab._altScreen && typeof _settingsConfig !== 'undefined' && _settingsConfig?.restoreLocalContent === true) {
-                tab._contentBuffer = appendContentTail(tab._contentBuffer, data);
-                if (tab.term && tab.term.cols >= 2 && tab.term.rows >= 1
-                    && !tab.term._ztermReplayPending && !tab.term._ztermNeedsPostReplayFit) {
-                    tab._contentCols = tab.term.cols;
-                    tab._contentRows = tab.term.rows;
+                const liveTerm = tab.term && !tab.term._ztermReplayPending && !tab.term._ztermNeedsPostReplayFit
+                    ? tab.term
+                    : null;
+                if (typeof appendTabCapture === 'function') {
+                    appendTabCapture(tab, data, liveTerm ? liveTerm.cols : null, liveTerm ? liveTerm.rows : null);
+                } else if (typeof appendContentWithCols === 'function') {
+                    const next = appendContentWithCols(
+                        {
+                            buffer: tab._contentBuffer,
+                            segments: tab._contentColSegments,
+                            cols: tab._contentCols,
+                            rows: tab._contentRows,
+                        },
+                        data,
+                        liveTerm ? liveTerm.cols : null,
+                        liveTerm ? liveTerm.rows : null,
+                    );
+                    tab._contentBuffer = next.buffer;
+                    if (next.segments.length > 0) tab._contentColSegments = next.segments;
+                    else delete tab._contentColSegments;
+                    if (next.cols !== null) tab._contentCols = next.cols;
+                    else delete tab._contentCols;
+                    if (next.rows !== null) tab._contentRows = next.rows;
+                    else delete tab._contentRows;
+                } else {
+                    tab._contentBuffer = appendContentTail(tab._contentBuffer, data);
+                    if (liveTerm && liveTerm.cols >= 2 && liveTerm.rows >= 1) {
+                        tab._contentCols = liveTerm.cols;
+                        tab._contentRows = liveTerm.rows;
+                    }
                 }
             }
             const highlighted = applyHighlight(data, tabId);
             if (tab.term) {
-                tab.term.write(highlighted,
-                    _outputParsed(tab, inkSeq, diagnostic, tab, data));
+                _writeTerm(tab.term, highlighted,
+                    _outputParsed(tab, inkSeq, diagnostic, tab, data,
+                        tab.term._ztermReplayPending ? { conservative: true } : undefined));
             } else {
                 let pending = (ptyBuffers[tabId] || '') + data;
                 if (pending.length > 1048576) {
@@ -498,7 +534,12 @@ ipcRenderer.on('pty-created', (event, { tabId, requestId, spawnError, executionO
                     pane._bgUnread = false;
                     pane._bgUnreadPendingVisit = tab.id !== TabManager.activeId;
                     wireTerminalToPane(tab, pane);
-                    if (spawnError && pane.term) pane.term.write('\r\n\x1b[31m[ZTerm] 启动失败: ' + spawnError + '\x1b[0m\r\n');
+                    // Inline guard: pty-created is regex-extracted standalone in execution-trust.test.mjs.
+                    if (spawnError && pane.term) {
+                        const errLine = '\r\n\x1b[31m[ZTerm] 启动失败: ' + spawnError + '\x1b[0m\r\n';
+                        if (typeof _writeOrQueueTerm === 'function') _writeOrQueueTerm(pane.term, errLine);
+                        else pane.term.write(errLine);
+                    }
                     // Sync fit + report the size immediately: the local pty starts at 80x24, so this shortens the window before it reaches the real size
                     _syncFitAndReportSize(tab, pane);
                     // A backend landing on (or failing) a pane changes the
@@ -523,7 +564,11 @@ ipcRenderer.on('pty-created', (event, { tabId, requestId, spawnError, executionO
                 tab._bgUnreadPendingVisit = tab.id !== TabManager.activeId;
                 if (!tab.term) {
                     wireTerminal(tab, tabId);
-                    if (spawnError && tab.term) tab.term.write('\r\n\x1b[31m[ZTerm] 启动失败: ' + spawnError + '\x1b[0m\r\n');
+                    if (spawnError && tab.term) {
+                        const errLine = '\r\n\x1b[31m[ZTerm] 启动失败: ' + spawnError + '\x1b[0m\r\n';
+                        if (typeof _writeOrQueueTerm === 'function') _writeOrQueueTerm(tab.term, errLine);
+                        else tab.term.write(errLine);
+                    }
                     _syncFitAndReportSize(tab, null);
                     return;
                 }
@@ -660,7 +705,7 @@ function _applySshConnecting(attemptId, tabId) {
         // In preserve mode (clearOnConnect=false) the terminal already exists: do not rebuild it, or the preserved content would be replaced with an empty terminal
         if (!pane.term) wireTerminalToPane(tab, pane);
         if (pane.term) {
-            pane.term.write('\x1b[33mConnecting to ' + (pane._sshHost || tab.host || pane.name || tab.name) + '...\x1b[0m\r\n');
+            _writeTerm(pane.term, '\x1b[33mConnecting to ' + (pane._sshHost || tab.host || pane.name || tab.name) + '...\x1b[0m\r\n');
             _syncFitAndReportSize(tab, pane);
         }
         // Pane headers do not repaint on render() (see _updatePaneDot): sync
@@ -677,7 +722,7 @@ function _applySshConnecting(attemptId, tabId) {
     tab._bgUnread = false;
     tab._bgUnreadPendingVisit = pendingVisit;
     if (!tab.term) wireTerminal(tab, tabId);
-    if (tab.term) tab.term.write('\x1b[33mConnecting to ' + (tab.host || tab.name) + '...\x1b[0m\r\n');
+    if (tab.term) _writeTerm(tab.term, '\x1b[33mConnecting to ' + (tab.host || tab.name) + '...\x1b[0m\r\n');
     _syncFitAndReportSize(tab, null);
     TabManager.render();
     return true;
@@ -704,7 +749,7 @@ function _applySshConnected(attemptId, tabId, opts) {
             pane._bgUnread = false;
             pane._bgUnreadPendingVisit = pendingVisit;
             if (!pane.term) wireTerminalToPane(tab, pane);
-            if (pane.term) pane.term.write('\r\n\x1b[32m[SSH Connected]\x1b[0m\r\n');
+            if (pane.term) _writeTerm(pane.term, '\r\n\x1b[32m[SSH Connected]\x1b[0m\r\n');
             tab.connected = true;
             pane._sessionFailed = false; // live again — pending input is valid
             pane._sshConnecting = false;
@@ -724,7 +769,7 @@ function _applySshConnected(attemptId, tabId, opts) {
             tab._bgUnread = false;
             tab._bgUnreadPendingVisit = pendingVisit;
             if (!tab.term) wireTerminal(tab, tabId);
-            if (tab.term) tab.term.write('\r\n\x1b[32m[SSH Connected]\x1b[0m\r\n');
+            if (tab.term) _writeTerm(tab.term, '\r\n\x1b[32m[SSH Connected]\x1b[0m\r\n');
         }
         // Prime SFTP reconnect restoration before updateTarget() or startup
         // OSC 7 cwd events run for the new backend session id.
@@ -820,10 +865,10 @@ function _applySshFailed(attemptId, tabId, error) {
     const msg = error || 'SSH connect failed';
     if (pane) {
         if (pane.term) {
-            pane.term.write('\r\n\x1b[31m[SSH Error] ' + msg + '\x1b[0m\r\n');
+            _writeTerm(pane.term, '\r\n\x1b[31m[SSH Error] ' + msg + '\x1b[0m\r\n');
         } else {
             wireTerminalToPane(tab, pane);
-            if (pane.term) pane.term.write('\r\n\x1b[31m[SSH Error] ' + msg + '\x1b[0m\r\n');
+            if (pane.term) _writeTerm(pane.term, '\r\n\x1b[31m[SSH Error] ' + msg + '\x1b[0m\r\n');
         }
         tab.connected = false;
         // The terminal (and the backend id) is preserved, but the session is
@@ -844,10 +889,10 @@ function _applySshFailed(attemptId, tabId, error) {
         tab._sshReconnectNotice = false;
         if (!tab.tabId && tabId) tab.tabId = tabId;
         if (tab.term) {
-            tab.term.write('\r\n\x1b[31m[SSH Error] ' + msg + '\x1b[0m\r\n');
+            _writeTerm(tab.term, '\r\n\x1b[31m[SSH Error] ' + msg + '\x1b[0m\r\n');
         } else {
             wireTerminal(tab, tabId);
-            if (tab.term) tab.term.write('\r\n\x1b[31m[SSH Error] ' + msg + '\x1b[0m\r\n');
+            if (tab.term) _writeTerm(tab.term, '\r\n\x1b[31m[SSH Error] ' + msg + '\x1b[0m\r\n');
         }
     }
     TabManager.render();
@@ -945,7 +990,7 @@ ipcRenderer.on('ssh-error', (event, { tabId, rendererId, attemptId, error }) => 
         // full retry trail; a manual reconnect (reconnectTab) still honors
         // clearOnConnect for a clean slate.
         const retryTerm = pane ? pane.term : tab.term;
-        if (retryTerm) retryTerm.write(`\r\n\x1b[33m[SSH] handshake dropped, retrying in ${Math.round(backoffMs / 1000)}s (${owner._sshRetried}/3)...\x1b[0m\r\n`);
+        if (retryTerm) _writeTerm(retryTerm, `\r\n\x1b[33m[SSH] handshake dropped, retrying in ${Math.round(backoffMs / 1000)}s (${owner._sshRetried}/3)...\x1b[0m\r\n`);
         if (pane) {
             if (pane.tabId) {
                 // The retry REPLACES the failed generation: cancel its
@@ -1081,7 +1126,7 @@ ipcRenderer.on('ssh-disconnected', (event, { tabId, reason, path }) => {
         // Flip connected state BEFORE notifying SFTP so SFTP._syncToggleBtn()
         // observes the updated target state immediately.
         if (typeof SFTP !== 'undefined' && SFTP.sessionDied) SFTP.sessionDied(tabId);
-        if (pane.term) pane.term.write(line);
+        if (pane.term) _writeTerm(pane.term, line);
         TabManager.render();
         TabManager.updateStatus();
         return;
@@ -1094,7 +1139,7 @@ ipcRenderer.on('ssh-disconnected', (event, { tabId, reason, path }) => {
     // Flip connected state BEFORE notifying SFTP so SFTP._syncToggleBtn()
     // hides the toolbar button instead of seeing a stale connected === true.
     if (typeof SFTP !== 'undefined' && SFTP.sessionDied) SFTP.sessionDied(tabId);
-    if (tab.term) tab.term.write(line);
+    if (tab.term) _writeTerm(tab.term, line);
     TabManager.render();
     TabManager.updateStatus();
 });
@@ -1123,7 +1168,7 @@ ipcRenderer.on('ssh-disconnect-reason', (event, { tabId, kind, reason, at }) => 
         // its own pane flag still reads disconnected.
         if (term && (tab.splitRoot ? pane.connected === false : !tab.connected)) {
             const ts = at ? new Date(at).toLocaleTimeString() : '';
-            term.write(`\x1b[2m[SSH] ${reason}${ts ? ' · ' + ts : ''}\x1b[0m\r\n`);
+            _writeTerm(term, `\x1b[2m[SSH] ${reason}${ts ? ' · ' + ts : ''}\x1b[0m\r\n`);
         }
         return;
     }
@@ -1162,7 +1207,7 @@ ipcRenderer.on('pty-exit', (event, { tabId }) => {
         if (tab.splitRoot) {
             const pane = _findPaneByBackendId(tab, tabId);
             if (pane && pane.term) {
-                pane.term.write('\r\n\x1b[33m[Process exited]\x1b[0m\r\n');
+                _writeTerm(pane.term, '\r\n\x1b[33m[Process exited]\x1b[0m\r\n');
                 tab.connected = false;
                 // Local twin of an SSH failure: process gone, id retained —
                 // pending input for THIS pane is cancelled.
@@ -1176,7 +1221,7 @@ ipcRenderer.on('pty-exit', (event, { tabId }) => {
         } else if (tab.tabId === tabId) {
             tab.connected = false;
             tab._sessionFailed = true; // same liveness marker as the pane branch
-            if (tab.term) tab.term.write('\r\n\x1b[33m[Process exited]\x1b[0m\r\n');
+            if (tab.term) _writeTerm(tab.term, '\r\n\x1b[33m[Process exited]\x1b[0m\r\n');
             TabManager.render();
             return;
         }

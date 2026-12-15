@@ -13,6 +13,7 @@ const MIN_REPLAY_ROWS = 1;
 const MAX_REPLAY_ROWS = 200;
 const DEFAULT_REPLAY_COLS = 80;
 const MAX_REPLAY_RECENT_LINES = 64;
+const MAX_CONTENT_COL_SEGMENTS = 256;
 
 function normalizeReplayCols(value) {
     if (typeof value !== 'number' || !Number.isFinite(value)) return null;
@@ -289,6 +290,191 @@ function resolveReplayDimensions({ savedCols, savedRows, viewportCols, viewportR
     return { cols, rows };
 }
 
+// Trim raw captured output to at most `maxTail` UTF-16 code units, advancing
+// past any split low surrogate and to the next newline boundary so replay
+// never starts mid-line. Returns the kept tail and the exact number of dropped
+// leading UTF-16 code units (`text.slice(dropped) === kept`).
+function _trimContentTail(text, maxTail = MAX_CONTENT_TAIL) {
+    if (typeof text !== 'string' || !text) return { text: '', dropped: 0 };
+    const limit = typeof maxTail === 'number' && Number.isFinite(maxTail)
+        ? Math.floor(maxTail)
+        : MAX_CONTENT_TAIL;
+    if (!(limit > 0)) return { text: '', dropped: text.length };
+    if (text.length <= limit) return { text, dropped: 0 };
+    let dropped = text.length - limit;
+    let next = text.slice(dropped);
+    // A raw cut can split a surrogate pair: a leading lone low surrogate
+    // would render as one replacement glyph on replay. Chunks themselves
+    // never split pairs (streaming TextDecoder), so only the cut edge
+    // needs this guard.
+    const first = next.charCodeAt(0);
+    if (first >= 0xDC00 && first <= 0xDFFF) {
+        next = next.slice(1);
+        dropped += 1;
+    }
+    const nl = next.indexOf('\n');
+    if (nl >= 0 && nl < next.length - 1) {
+        next = next.slice(nl + 1);
+        dropped += nl + 1;
+    }
+    return { text: next, dropped };
+}
+
+// Enforce the `MAX_CONTENT_COL_SEGMENTS` cap on an already-coalesced array,
+// keeping the active prefix plus the latest segments and coalescing if the new
+// boundary matches `first.cols`.
+function _boundColSegments(merged) {
+    if (merged.length <= MAX_CONTENT_COL_SEGMENTS) return merged;
+    const first = merged[0];
+    const tail = merged.slice(-(MAX_CONTENT_COL_SEGMENTS - 1));
+    if (tail[0] && tail[0].cols === first.cols) {
+        return [first, ...tail.slice(1)];
+    }
+    return [first, ...tail];
+}
+
+// Fast linear check verifying whether `segments` already satisfies all
+// `normalizeColSegments` invariants for `contentLength` so the steady-state
+// pty-output hot path avoids cloning and sorting.
+function _isNormalizedColSegments(segments, contentLength) {
+    if (!Array.isArray(segments)) return false;
+    const len = segments.length;
+    if (len === 0) return true;
+    if (len > MAX_CONTENT_COL_SEGMENTS || !(contentLength > 0)) return false;
+    let prevOffset = -1;
+    let prevCols = -1;
+    for (let i = 0; i < len; i++) {
+        const seg = segments[i];
+        if (!seg || typeof seg !== 'object') return false;
+        const offset = seg.offset;
+        const cols = seg.cols;
+        if (typeof offset !== 'number' || !Number.isInteger(offset) || offset <= prevOffset || offset >= contentLength) {
+            return false;
+        }
+        if (typeof cols !== 'number' || !Number.isInteger(cols) || cols < MIN_REPLAY_COLS || cols > MAX_REPLAY_COLS || cols === prevCols) {
+            return false;
+        }
+        prevOffset = offset;
+        prevCols = cols;
+    }
+    return true;
+}
+
+// Validate, sort, coalesce, and bound an array of `{ offset, cols }` capture
+// width segments. Each surviving entry has an integer `offset` in
+// `[0, contentLength)` (or `[0, Infinity)` when `contentLength` is omitted)
+// and a clamped `cols` via `normalizeReplayCols`. Duplicate offsets keep the
+// later entry, consecutive identical `cols` coalesce, and oversized arrays keep
+// the active prefix plus the latest segments up to `MAX_CONTENT_COL_SEGMENTS`.
+function normalizeColSegments(segments, contentLength) {
+    if (!Array.isArray(segments) || segments.length === 0) return [];
+    const hasLimit = typeof contentLength === 'number' && Number.isFinite(contentLength);
+    const limit = hasLimit ? Math.floor(contentLength) : null;
+    if (hasLimit && limit <= 0) return [];
+
+    const valid = [];
+    for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        if (!seg || typeof seg !== 'object') continue;
+        const offset = seg.offset;
+        if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) continue;
+        if (hasLimit && offset >= limit) continue;
+        const cols = normalizeReplayCols(seg.cols);
+        if (cols === null) continue;
+        valid.push({ offset, cols, idx: i });
+    }
+    if (valid.length === 0) return [];
+
+    valid.sort((a, b) => (a.offset - b.offset) || (a.idx - b.idx));
+
+    const deduped = [];
+    for (let i = 0; i < valid.length; i++) {
+        const entry = valid[i];
+        const last = deduped[deduped.length - 1];
+        if (last && last.offset === entry.offset) {
+            last.cols = entry.cols;
+        } else {
+            deduped.push({ offset: entry.offset, cols: entry.cols });
+        }
+    }
+
+    const merged = [];
+    for (let i = 0; i < deduped.length; i++) {
+        const entry = deduped[i];
+        const last = merged[merged.length - 1];
+        if (last && last.cols === entry.cols) continue;
+        merged.push(entry);
+    }
+
+    return _boundColSegments(merged);
+}
+
+// Shift already-normalized monotonic width segments in one linear pass (zero
+// sort) after trimming `dropped` leading UTF-16 code units. Among segments at
+// or before `dropped`, only the last one survives at offset 0 (coalesced with
+// the first surviving shifted segment when cols match).
+function _shiftColSegments(segments, dropped, newLength) {
+    if (!Array.isArray(segments) || segments.length === 0 || !(newLength > 0)) return [];
+    if (!(dropped > 0)) return segments;
+    let activeCols = null;
+    const out = [];
+    for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        if (seg.offset <= dropped) {
+            activeCols = seg.cols;
+        } else {
+            const nextOffset = seg.offset - dropped;
+            if (nextOffset >= newLength) break;
+            if (out.length === 0 && activeCols !== null) {
+                out.push({ offset: 0, cols: activeCols });
+                activeCols = null;
+            }
+            const last = out[out.length - 1];
+            if (!last || last.cols !== seg.cols) {
+                out.push({ offset: nextOffset, cols: seg.cols });
+            }
+        }
+    }
+    if (out.length === 0 && activeCols !== null) {
+        out.push({ offset: 0, cols: activeCols });
+    }
+    return out;
+}
+
+// Append a width transition onto an already-normalized segments array without
+// sorting. Returns the original array reference unchanged when no transition
+// occurred; when `mutateInPlace` is true and a transition occurs, mutates in
+// place so steady-state and live capture paths minimize allocations.
+function _appendSegmentTransition(segments, prevLen, prevCols, normCols, mutateInPlace) {
+    if (normCols === null) return segments;
+    const len = segments.length;
+    if (len > 0) {
+        const last = segments[len - 1];
+        if (last.cols === normCols) return segments;
+        const target = mutateInPlace ? segments : segments.map(s => ({ offset: s.offset, cols: s.cols }));
+        const targetLast = target[target.length - 1];
+        if (targetLast.offset === prevLen) {
+            if (target.length >= 2 && target[target.length - 2].cols === normCols) {
+                target.pop();
+            } else {
+                targetLast.cols = normCols;
+            }
+        } else {
+            target.push({ offset: prevLen, cols: normCols });
+        }
+        return _boundColSegments(target);
+    }
+    if (prevLen === 0) return [{ offset: 0, cols: normCols }];
+    if (prevCols !== null) {
+        return prevCols === normCols
+            ? [{ offset: 0, cols: prevCols }]
+            : [{ offset: 0, cols: prevCols }, { offset: prevLen, cols: normCols }];
+    }
+    // Legacy prefix has no recorded width; tag only the newly appended suffix
+    // so replay infers the legacy prefix width.
+    return [{ offset: prevLen, cols: normCols }];
+}
+
 // Append a raw output chunk to the captured tail. Chunk boundaries are NOT
 // content boundaries: a line (or escape sequence) split across chunks must
 // survive intact, so no per-chunk splitting is allowed — only a size-capped
@@ -298,19 +484,89 @@ function resolveReplayDimensions({ savedCols, savedRows, viewportCols, viewportR
 function appendContentTail(current, chunk, maxTail = MAX_CONTENT_TAIL) {
     const base = typeof current === 'string' ? current : '';
     if (typeof chunk !== 'string' || !chunk) return base;
-    let next = base + chunk;
-    if (next.length > maxTail) {
-        next = next.slice(next.length - maxTail);
-        // A raw cut can split a surrogate pair: a leading lone low surrogate
-        // would render as one replacement glyph on replay. Chunks themselves
-        // never split pairs (streaming TextDecoder), so only the cut edge
-        // needs this guard.
-        const first = next.charCodeAt(0);
-        if (first >= 0xDC00 && first <= 0xDFFF) next = next.slice(1);
-        const nl = next.indexOf('\n');
-        if (nl >= 0 && nl < next.length - 1) next = next.slice(nl + 1);
+    return _trimContentTail(base + chunk, maxTail).text;
+}
+
+// Internal capture-update core shared by `appendContentWithCols` (immutable
+// segments) and `appendTabCapture` (zero-wrapper in-place tab update).
+function _appendContentCore(base, rawSegments, prevCols, prevRows, chunk, liveCols, liveRows, maxTail, mutateInPlace) {
+    const cleanBase = typeof base === 'string' ? base : '';
+    const normPrevCols = normalizeReplayCols(prevCols);
+    const normPrevRows = normalizeReplayRows(prevRows);
+    const segments = _isNormalizedColSegments(rawSegments, cleanBase.length)
+        ? rawSegments
+        : normalizeColSegments(rawSegments, cleanBase.length);
+
+    if (typeof chunk !== 'string' || !chunk) {
+        return { buffer: cleanBase, segments, cols: normPrevCols, rows: normPrevRows };
     }
-    return next;
+
+    const prevLen = cleanBase.length;
+    const normCols = normalizeReplayCols(liveCols);
+    const normRows = normalizeReplayRows(liveRows);
+    const nextCols = normCols !== null
+        ? normCols
+        : (normPrevCols !== null ? normPrevCols : (segments.length > 0 ? segments[segments.length - 1].cols : null));
+    const nextRows = normRows !== null ? normRows : normPrevRows;
+
+    const updatedSegments = _appendSegmentTransition(
+        segments,
+        prevLen,
+        normPrevCols,
+        normCols,
+        mutateInPlace && segments === rawSegments,
+    );
+
+    const { text: buffer, dropped } = _trimContentTail(cleanBase + chunk, maxTail);
+    const finalSegments = dropped > 0
+        ? _shiftColSegments(updatedSegments, dropped, buffer.length)
+        : (buffer.length > 0 ? updatedSegments : []);
+
+    return { buffer, segments: finalSegments, cols: nextCols, rows: nextRows };
+}
+
+// Append a raw output chunk while tracking column-width transitions in
+// `segments`. When `liveCols` is null/undefined (unfitted or unwired tab),
+// the chunk is still appended and head-trim shifts existing segments without
+// stamping an unknown or unfitted width onto the stream. Reuses `state.segments`
+// directly with zero clone/sort on steady-state same-width chunks.
+function appendContentWithCols(state, chunk, liveCols, liveRows, maxTail = MAX_CONTENT_TAIL) {
+    return _appendContentCore(
+        state?.buffer,
+        state?.segments,
+        state?.cols,
+        state?.rows,
+        chunk,
+        liveCols,
+        liveRows,
+        maxTail,
+        false,
+    );
+}
+
+// Hot-path tab capture updater for `ipc.js`: delegates directly to the shared
+// core without allocating a per-chunk state wrapper object or cloning/sorting
+// segments on steady-state same-width output.
+function appendTabCapture(tab, chunk, liveCols, liveRows, maxTail = MAX_CONTENT_TAIL) {
+    if (!tab || typeof tab !== 'object') return;
+    const next = _appendContentCore(
+        tab._contentBuffer,
+        tab._contentColSegments,
+        tab._contentCols,
+        tab._contentRows,
+        chunk,
+        liveCols,
+        liveRows,
+        maxTail,
+        true,
+    );
+    tab._contentBuffer = next.buffer;
+    if (next.segments.length > 0) tab._contentColSegments = next.segments;
+    else delete tab._contentColSegments;
+    if (next.cols !== null) tab._contentCols = next.cols;
+    else delete tab._contentCols;
+    if (next.rows !== null) tab._contentRows = next.rows;
+    else delete tab._contentRows;
 }
 
 // Legacy configs (pre-fix) stored content as an ARRAY of lines; join them
@@ -333,10 +589,18 @@ function normalizeRestoredContent(saved) {
 // overwrite the restored history from the top. Balanced pairs are kept
 // verbatim (their own DECSC makes the exit's cursor restore self-consistent).
 // Cut offsets are tracked in the REBUILT string because removals shift them.
-function truncateAtLastAltBalance(text) {
-    if (typeof text !== 'string' || !text) return typeof text === 'string' ? text : '';
+function _truncateAtLastAltBalanceWithOffsets(text, offsets) {
+    const hasOffsets = Array.isArray(offsets) && offsets.length > 0;
+    if (typeof text !== 'string' || !text) {
+        return {
+            text: typeof text === 'string' ? text : '',
+            offsets: hasOffsets ? offsets.map(() => 0) : [],
+        };
+    }
     const ENTER = '\x1b[?1049h';
     const EXIT = '\x1b[?1049l';
+    const mapped = hasOffsets ? new Array(offsets.length) : [];
+    let offIdx = 0;
     let balance = 0;
     let out = '';
     let segStart = 0;
@@ -349,25 +613,65 @@ function truncateAtLastAltBalance(text) {
         const useEnter = h >= 0 && (l < 0 || h < l);
         const pos = useEnter ? h : l;
         const tokenEnd = pos + (useEnter ? ENTER.length : EXIT.length);
+        if (hasOffsets) {
+            while (offIdx < offsets.length && offsets[offIdx] <= pos) {
+                const curOff = offsets[offIdx];
+                mapped[offIdx++] = out.length + (curOff - segStart);
+            }
+        }
         if (useEnter) {
             // Entering the alt screen from the normal one: everything before
             // this token is normal-screen content and is the fallback cut
             // point if the pair never closes.
             if (balance === 0) lastZeroOut = out.length + (pos - segStart);
             balance += 1;
+            if (hasOffsets) {
+                while (offIdx < offsets.length && offsets[offIdx] < tokenEnd) {
+                    mapped[offIdx++] = out.length + (tokenEnd - segStart);
+                }
+            }
         } else if (balance > 0) {
             balance -= 1;
             if (balance === 0) lastZeroOut = out.length + (tokenEnd - segStart);
+            if (hasOffsets) {
+                while (offIdx < offsets.length && offsets[offIdx] < tokenEnd) {
+                    mapped[offIdx++] = out.length + (tokenEnd - segStart);
+                }
+            }
         } else {
             // Stray exit with no captured enter: drop the token, keep both
             // sides of the text around it.
             out += text.slice(segStart, pos);
+            if (hasOffsets) {
+                while (offIdx < offsets.length && offsets[offIdx] < tokenEnd) {
+                    mapped[offIdx++] = out.length;
+                }
+            }
             segStart = tokenEnd;
         }
         i = tokenEnd;
     }
+    if (hasOffsets) {
+        while (offIdx < offsets.length) {
+            const clamped = Math.min(Math.max(offsets[offIdx], segStart), text.length);
+            mapped[offIdx++] = out.length + (clamped - segStart);
+        }
+    }
     out += text.slice(segStart);
-    return balance > 0 && lastZeroOut >= 0 ? out.slice(0, lastZeroOut) : out;
+    if (balance > 0 && lastZeroOut >= 0) {
+        out = out.slice(0, lastZeroOut);
+        if (hasOffsets) {
+            for (let k = 0; k < mapped.length; k++) {
+                if (mapped[k] > out.length) mapped[k] = out.length;
+            }
+        }
+    }
+    return { text: out, offsets: mapped };
+}
+
+function truncateAtLastAltBalance(text) {
+    if (typeof text !== 'string' || !text) return typeof text === 'string' ? text : '';
+    return _truncateAtLastAltBalanceWithOffsets(text, null).text;
 }
 
 // State-reset epilogue: the tail can end mid-SGR (color leak), after a HIDE
@@ -392,10 +696,24 @@ const REPLAY_EPILOGUE = '\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l
 // queries, window operations and input modes are deliberately not restored.
 // Scan the complete bounded tail, so chunk boundaries cannot hide a sequence;
 // incomplete controls are dropped before the epilogue and next live output.
-function displayOnlyReplay(text) {
+// Offset-tracking core for `displayOnlyReplay`. Scans the complete bounded tail
+// atomically so segment boundaries can neither hide an escape sequence nor
+// split a multi-byte control or surrogate pair across replay writes.
+function _displayOnlyReplayWithOffsets(text, offsets) {
+    const hasOffsets = Array.isArray(offsets) && offsets.length > 0;
+    if (typeof text !== 'string' || !text) {
+        return { text: '', offsets: hasOffsets ? offsets.map(() => 0) : [] };
+    }
+    const mapped = hasOffsets ? new Array(offsets.length) : [];
+    let offIdx = 0;
     let out = '';
     let i = 0;
     while (i < text.length) {
+        if (hasOffsets) {
+            while (offIdx < offsets.length && offsets[offIdx] <= i) {
+                mapped[offIdx++] = out.length;
+            }
+        }
         const code = text.charCodeAt(i);
         const escape = code === 0x1b;
         const next = escape ? text[i + 1] : '';
@@ -437,6 +755,14 @@ function displayOnlyReplay(text) {
             }
             continue;
         }
+        if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+            const low = text.charCodeAt(i + 1);
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                out += text.slice(i, i + 2);
+                i += 2;
+                continue;
+            }
+        }
         i++;
         if (code === 0x84) out += '\x1bD';
         else if (code === 0x85) out += '\x1bE';
@@ -444,7 +770,17 @@ function displayOnlyReplay(text) {
         else if (code === 0x8d) out += '\x1bM';
         else if ((code >= 0x20 && !(code >= 0x7f && code <= 0x9f)) || (code >= 8 && code <= 15)) out += text[i - 1];
     }
-    return out;
+    if (hasOffsets) {
+        while (offIdx < offsets.length) {
+            mapped[offIdx++] = out.length;
+        }
+    }
+    return { text: out, offsets: mapped };
+}
+
+function displayOnlyReplay(text) {
+    if (typeof text !== 'string' || !text) return '';
+    return _displayOnlyReplayWithOffsets(text, null).text;
 }
 
 // Build the bytes written into the fresh terminal on restore. Empty content
@@ -455,10 +791,206 @@ function replayPayload(saved) {
     return text ? text + REPLAY_EPILOGUE : '';
 }
 
+// Build a single- or multi-segment replay plan from restored content and
+// optional column-width segments. Full-buffer security filtering and alt-screen
+// balancing run before slicing so segment boundaries can never bypass checks or
+// split an escape sequence. Legacy saves without segments delegate directly to
+// `resolveReplayDimensions` as a single-segment plan.
+function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewportCols, viewportRows, charWidth } = {}) {
+    const raw = normalizeRestoredContent(content);
+    if (!raw) return { cols: null, rows: null, segments: [], needsViewportCols: false, needsViewportRows: false };
+
+    const { text: tail, dropped } = _trimContentTail(raw, MAX_CONTENT_TAIL);
+    if (!tail) return { cols: null, rows: null, segments: [], needsViewportCols: false, needsViewportRows: false };
+
+    const rawSegments = normalizeColSegments(savedSegments, raw.length);
+    const tailSegments = dropped > 0
+        ? _shiftColSegments(rawSegments, dropped, tail.length)
+        : rawSegments;
+
+    const rawOffsets = tailSegments.length > 0 ? tailSegments.map(s => s.offset) : null;
+    const filtered = _displayOnlyReplayWithOffsets(tail, rawOffsets);
+    const balanced = _truncateAtLastAltBalanceWithOffsets(filtered.text, filtered.offsets);
+    const text = balanced.text;
+    if (!text) return { cols: null, rows: null, segments: [], needsViewportCols: false, needsViewportRows: false };
+
+    const normSavedRows = normalizeReplayRows(savedRows);
+    const normViewportRows = normalizeReplayRows(viewportRows);
+    const rows = normSavedRows !== null ? normSavedRows : normViewportRows;
+    const needsViewportRows = normSavedRows === null;
+
+    if (tailSegments.length === 0) {
+        const fullReplay = text + REPLAY_EPILOGUE;
+        const resolved = resolveReplayDimensions({
+            savedCols,
+            savedRows,
+            viewportCols,
+            viewportRows,
+            replay: fullReplay,
+            charWidth,
+        });
+        return {
+            cols: resolved.cols,
+            rows: resolved.rows,
+            segments: [{ text: fullReplay, cols: resolved.cols }],
+            needsViewportCols: normalizeReplayCols(savedCols) === null,
+            needsViewportRows,
+        };
+    }
+
+    const mappedOffsets = balanced.offsets;
+    const slices = [];
+    const firstOffset = mappedOffsets[0];
+    let hasUntrackedPrefix = false;
+    if (firstOffset > 0) {
+        const prefixText = text.slice(0, firstOffset);
+        if (prefixText) {
+            hasUntrackedPrefix = true;
+            // Untracked legacy prefix: do not stamp the later suffix's savedCols
+            // onto it; resolve via viewport (falling back to the first tracked
+            // segment's cols) + in-place redraw inference so a narrower suffix
+            // never squeezes a <= 80-col CR prefix.
+            const effectiveViewportCols = normalizeReplayCols(viewportCols) !== null
+                ? viewportCols
+                : tailSegments[0].cols;
+            const prefixResolved = resolveReplayDimensions({
+                savedCols: null,
+                savedRows,
+                viewportCols: effectiveViewportCols,
+                viewportRows,
+                replay: prefixText,
+                charWidth,
+            });
+            const prefixCols = prefixResolved.cols !== null ? prefixResolved.cols : tailSegments[0].cols;
+            slices.push({ text: prefixText, cols: prefixCols });
+        }
+    }
+    for (let i = 0; i < tailSegments.length; i++) {
+        const start = mappedOffsets[i];
+        const end = (i + 1 < mappedOffsets.length) ? mappedOffsets[i + 1] : text.length;
+        if (end <= start) continue;
+        const sliceText = text.slice(start, end);
+        if (!sliceText) continue;
+        slices.push({ text: sliceText, cols: tailSegments[i].cols });
+    }
+
+    const merged = [];
+    for (let i = 0; i < slices.length; i++) {
+        const s = slices[i];
+        const prev = merged[merged.length - 1];
+        if (prev && prev.cols === s.cols) {
+            prev.text += s.text;
+        } else {
+            merged.push({ text: s.text, cols: s.cols });
+        }
+    }
+    if (merged.length === 0) {
+        return { cols: null, rows: null, segments: [], needsViewportCols: false, needsViewportRows: false };
+    }
+
+    merged[merged.length - 1].text += REPLAY_EPILOGUE;
+    return {
+        cols: merged[0].cols,
+        rows,
+        segments: merged,
+        needsViewportCols: hasUntrackedPrefix,
+        needsViewportRows,
+    };
+}
+
+// Clear all restart-restore capture fields on a tab owner.
+function clearTabCapture(tab) {
+    if (!tab || typeof tab !== 'object') return;
+    tab._contentBuffer = '';
+    delete tab._contentCols;
+    delete tab._contentRows;
+    delete tab._contentColSegments;
+}
+
+// Hydrate restart-restore capture fields on a tab from a persisted lastTabs entry.
+function restoreTabCapture(tab, savedEntry) {
+    if (!tab || typeof tab !== 'object' || !savedEntry || !savedEntry.content) return;
+    const content = normalizeRestoredContent(savedEntry.content);
+    tab._contentBuffer = content;
+    if (!content) {
+        delete tab._contentCols;
+        delete tab._contentRows;
+        delete tab._contentColSegments;
+        return;
+    }
+    const cols = normalizeReplayCols(savedEntry.contentCols);
+    const rows = normalizeReplayRows(savedEntry.contentRows);
+    const segments = normalizeColSegments(savedEntry.contentColSegments, content.length);
+    if (segments.length > 0) {
+        tab._contentColSegments = segments;
+        tab._contentCols = cols !== null ? cols : segments[segments.length - 1].cols;
+    } else if (cols !== null) {
+        tab._contentCols = cols;
+        tab._contentColSegments = [{ offset: 0, cols }];
+    } else {
+        delete tab._contentCols;
+        delete tab._contentColSegments;
+    }
+    if (rows !== null) tab._contentRows = rows;
+    else delete tab._contentRows;
+}
+
+// Snapshot fallback capture geometry from a live fitted terminal before
+// clear-on-connect teardown while preserving any existing width segments.
+function captureTabFallbackDims(tab) {
+    if (!tab || typeof tab !== 'object' || !tab._contentBuffer || !tab.term) return;
+    if (tab.term._ztermReplayPending || tab.term._ztermNeedsPostReplayFit) return;
+    const liveCols = normalizeReplayCols(tab.term.cols);
+    const liveRows = normalizeReplayRows(tab.term.rows);
+    const existingCols = normalizeReplayCols(tab._contentCols);
+    const existingRows = normalizeReplayRows(tab._contentRows);
+    const segments = normalizeColSegments(tab._contentColSegments, tab._contentBuffer.length);
+    if (existingCols === null && liveCols !== null) tab._contentCols = liveCols;
+    if (existingRows === null && liveRows !== null) tab._contentRows = liveRows;
+    if (segments.length > 0) {
+        tab._contentColSegments = segments;
+    } else {
+        const effectiveCols = existingCols !== null ? existingCols : liveCols;
+        if (effectiveCols !== null) tab._contentColSegments = [{ offset: 0, cols: effectiveCols }];
+    }
+}
+
+// Serialize a tab's capture state for `save-last-tabs`. Never reads unfitted
+// replay dimensions; omits `contentColSegments` on single-width tabs to avoid
+// bloating config.json while keeping backwards compatibility via `contentCols`.
+function serializeTabCapture(tab, { restoreEnabled } = {}) {
+    const content = (!tab || tab.splitRoot || !restoreEnabled)
+        ? ''
+        : (typeof tab._contentBuffer === 'string' ? tab._contentBuffer : '');
+    if (!content) return { content: '' };
+    const liveTerm = tab.term && !tab.term._ztermReplayPending && !tab.term._ztermNeedsPostReplayFit
+        ? tab.term
+        : null;
+    const segments = normalizeColSegments(tab._contentColSegments, content.length);
+    const storedCols = normalizeReplayCols(tab._contentCols);
+    const liveCols = liveTerm ? normalizeReplayCols(liveTerm.cols) : null;
+    const cols = storedCols !== null
+        ? storedCols
+        : (segments.length > 0 ? segments[segments.length - 1].cols : liveCols);
+    const storedRows = normalizeReplayRows(tab._contentRows);
+    const liveRows = liveTerm ? normalizeReplayRows(liveTerm.rows) : null;
+    const rows = storedRows !== null ? storedRows : liveRows;
+    const out = { content };
+    if (cols !== null) out.contentCols = cols;
+    if (rows !== null) out.contentRows = rows;
+    if (segments.length > 1 || (segments.length === 1 && segments[0].offset > 0)) {
+        out.contentColSegments = segments;
+    }
+    return out;
+}
+
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
-        appendContentTail, normalizeRestoredContent, truncateAtLastAltBalance,
-        displayOnlyReplay, replayPayload, REPLAY_EPILOGUE, MAX_CONTENT_TAIL,
+        appendContentTail, appendContentWithCols, appendTabCapture, normalizeColSegments,
+        normalizeRestoredContent, truncateAtLastAltBalance,
+        displayOnlyReplay, replayPayload, buildReplayPlan,
+        clearTabCapture, restoreTabCapture, captureTabFallbackDims, serializeTabCapture,
+        REPLAY_EPILOGUE, MAX_CONTENT_TAIL, MAX_CONTENT_COL_SEGMENTS,
         MIN_REPLAY_COLS, MAX_REPLAY_COLS, MIN_REPLAY_ROWS, MAX_REPLAY_ROWS, DEFAULT_REPLAY_COLS,
         normalizeReplayCols, normalizeReplayRows, inferReplayCols, resolveReplayDimensions,
     };

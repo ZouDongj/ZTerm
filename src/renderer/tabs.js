@@ -121,6 +121,11 @@ function _disposeOwnerTerminal(owner, explicitTerm) {
     }
     if (!term) return;
     term._ztermDisposed = true;
+    term._ztermReplayQueueing = false;
+    term._ztermPendingLiveWrites = null;
+    term._ztermPendingLiveWriteChars = 0;
+    term._ztermPendingOverflowCbs = null;
+    term._ztermPendingLiveWriteOverflowed = false;
     try { if (typeof _releaseSearchOwner === 'function') _releaseSearchOwner(term); } catch (e) {}
     try { if (typeof _clearTerminalTimers === 'function') _clearTerminalTimers(term); } catch (e) {}
     try { if (typeof _releaseWebglForTerm === 'function') _releaseWebglForTerm(term); } catch (e) {}
@@ -1084,17 +1089,21 @@ const TabManager = {
                 // (the lock itself was lost across the restart).
                 if (tab) tab._customName = t.customName === true;
                 if (tab && t.content) {
-                    tab._contentBuffer = normalizeRestoredContent(t.content);
-                    const cols = typeof normalizeReplayCols === 'function'
-                        ? normalizeReplayCols(t.contentCols)
-                        : (typeof t.contentCols === 'number' && Number.isFinite(t.contentCols) && Math.floor(t.contentCols) >= 2
-                            ? Math.min(512, Math.floor(t.contentCols)) : null);
-                    const rows = typeof normalizeReplayRows === 'function'
-                        ? normalizeReplayRows(t.contentRows)
-                        : (typeof t.contentRows === 'number' && Number.isFinite(t.contentRows) && Math.floor(t.contentRows) >= 1
-                            ? Math.min(200, Math.floor(t.contentRows)) : null);
-                    if (cols) tab._contentCols = cols;
-                    if (rows) tab._contentRows = rows;
+                    if (typeof restoreTabCapture === 'function') {
+                        restoreTabCapture(tab, t);
+                    } else {
+                        tab._contentBuffer = normalizeRestoredContent(t.content);
+                        const cols = typeof normalizeReplayCols === 'function'
+                            ? normalizeReplayCols(t.contentCols)
+                            : (typeof t.contentCols === 'number' && Number.isFinite(t.contentCols) && Math.floor(t.contentCols) >= 2
+                                ? Math.min(512, Math.floor(t.contentCols)) : null);
+                        const rows = typeof normalizeReplayRows === 'function'
+                            ? normalizeReplayRows(t.contentRows)
+                            : (typeof t.contentRows === 'number' && Number.isFinite(t.contentRows) && Math.floor(t.contentRows) >= 1
+                                ? Math.min(200, Math.floor(t.contentRows)) : null);
+                        if (cols) tab._contentCols = cols;
+                        if (rows) tab._contentRows = rows;
+                    }
                 }
 
                 if (sshOpts && sshOpts._encryptedPwd) {
@@ -1896,7 +1905,9 @@ const TabManager = {
         _cancelSshAttemptOf(tab, tab.tabId, 'ssh-disconnect');
         if (_clearOnConnect(tab, null)) {
             if (tab.term) {
-                if (tab._contentBuffer && !tab.term._ztermReplayPending && !tab.term._ztermNeedsPostReplayFit) {
+                if (typeof captureTabFallbackDims === 'function') {
+                    captureTabFallbackDims(tab);
+                } else if (tab._contentBuffer && !tab.term._ztermReplayPending && !tab.term._ztermNeedsPostReplayFit) {
                     if (!tab._contentCols && Number.isInteger(tab.term.cols) && tab.term.cols >= 2) tab._contentCols = tab.term.cols;
                     if (!tab._contentRows && Number.isInteger(tab.term.rows) && tab.term.rows >= 1) tab._contentRows = tab.term.rows;
                 }
@@ -1910,7 +1921,9 @@ const TabManager = {
             if (wrap) { if (wrap._resizeObserver) wrap._resizeObserver.disconnect(); wrap.remove(); }
         } else if (tab.term) {
             // Keep content: write a separator line and scroll to bottom so the user sees the notice
-            tab.term.write('\r\n\x1b[2m─────── 重新连接中… ───────\x1b[0m\r\n');
+            const sep = '\r\n\x1b[2m─────── 重新连接中… ───────\x1b[0m\r\n';
+            if (typeof _writeOrQueueTerm === 'function') _writeOrQueueTerm(tab.term, sep);
+            else tab.term.write(sep);
             try { tab.term.scrollToBottom(); } catch(e) {}
         }
         // Release caches for the retired backend id regardless of clearOnConnect
@@ -2017,7 +2030,9 @@ const TabManager = {
             }
         } else if (pane.term) {
             // Keep content: write a separator line and scroll to bottom
-            pane.term.write('\r\n\x1b[2m─────── 重新连接中… ───────\x1b[0m\r\n');
+            const sep = '\r\n\x1b[2m─────── 重新连接中… ───────\x1b[0m\r\n';
+            if (typeof _writeOrQueueTerm === 'function') _writeOrQueueTerm(pane.term, sep);
+            else pane.term.write(sep);
             try { pane.term.scrollToBottom(); } catch(e) {}
         }
         _cleanupBackendSessionState(pane.tabId);
@@ -2446,9 +2461,14 @@ const TabManager = {
         // the old tab snapshot; the live terminal buffer stays untouched. The
         // resumed gate and unread state belong to the surviving session, not
         // the container.
-        tab._contentBuffer = '';
-        delete tab._contentCols;
-        delete tab._contentRows;
+        if (typeof clearTabCapture === 'function') {
+            clearTabCapture(tab);
+        } else {
+            tab._contentBuffer = '';
+            delete tab._contentCols;
+            delete tab._contentRows;
+            delete tab._contentColSegments;
+        }
         tab._altScreen = owner?._altScreen === true;
         tab._bgUnread = owner?._bgUnread === true;
         tab._bgUnreadPendingVisit = owner?._bgUnreadPendingVisit === true;
