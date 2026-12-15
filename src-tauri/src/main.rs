@@ -56,6 +56,7 @@ async fn main() {
             zterm::window_minimize,
             zterm::window_maximize,
             zterm::window_close,
+            zterm::reveal_window_for_prompt,
             zterm::get_quick_commands,
             zterm::save_quick_commands,
             zterm::get_highlight_rules,

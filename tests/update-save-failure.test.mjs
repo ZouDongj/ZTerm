@@ -7,10 +7,11 @@ const main = fs.readFileSync(new URL('../src/renderer/main.js', import.meta.url)
 const shortcuts = fs.readFileSync(new URL('../src/renderer/shortcuts.js', import.meta.url), 'utf8');
 const settings = fs.readFileSync(new URL('../src/renderer/settings.js', import.meta.url), 'utf8');
 const save = main.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)?.[0];
+const revealWindow = main.match(/async function _revealWindowForPrompt\(\) \{[\s\S]*?\n\}/)?.[0];
 const beforeQuit = main.match(/async function _handleBeforeQuit\(\) \{[\s\S]*?\n\}/)?.[0];
 const apply = shortcuts.match(/async function _doApplyUpdate\(\) \{[\s\S]*?\n\}/)?.[0];
 const persist = settings.match(/function persistSettings\(\) \{[\s\S]*?\n\}/)?.[0];
-assert.ok(save && beforeQuit && apply, 'exercise the production save, quit, and update functions');
+assert.ok(save && revealWindow && beforeQuit && apply, 'exercise the production save, quit, and update functions');
 
 function fixture(invoke) {
     const calls = [];
@@ -37,7 +38,7 @@ function fixture(invoke) {
         showToast: (...args) => toasts.push(args),
         showConfirm: (message, onOk, okText) => confirmations.push({ message, onOk, okText }),
     });
-    vm.runInContext(`${save}\n${beforeQuit}\n${apply}`, context);
+    vm.runInContext(`${save}\n${revealWindow}\n${beforeQuit}\n${apply}`, context);
     return { context, calls, errors, descriptions, toasts, sent, confirmations, button };
 }
 
@@ -150,7 +151,7 @@ test('failed ordinary-quit save cancels quit, shows an actionable error, and per
     const f = fixture(command => command === 'save-last-tabs' && fails
         ? Promise.reject(new Error('synthetic quit save failure')) : Promise.resolve());
     await f.context._handleBeforeQuit();
-    assert.deepEqual(f.calls, ['save-last-tabs', 'cancel-quit']);
+    assert.deepEqual(f.calls, ['save-last-tabs', 'cancel-quit', 'reveal-window-for-prompt']);
     assert.deepEqual(f.sent, [], 'a failed save must never send quit-ready');
     assert.match(f.toasts.at(-1)[0], /已取消退出/);
     assert.match(f.toasts.at(-1)[0], /写入权限和可用空间/);
@@ -160,7 +161,7 @@ test('failed ordinary-quit save cancels quit, shows an actionable error, and per
 
     fails = false;
     await f.context._handleBeforeQuit();
-    assert.deepEqual(f.calls, ['save-last-tabs', 'cancel-quit', 'save-last-tabs']);
+    assert.deepEqual(f.calls, ['save-last-tabs', 'cancel-quit', 'reveal-window-for-prompt', 'save-last-tabs']);
     assert.deepEqual(f.sent.map(call => call.command), ['quit-ready']);
 });
 
@@ -173,5 +174,5 @@ test('only the deliberate discard action can quit after a failed final save', as
 
     f.confirmations[0].onOk();
     assert.deepEqual(f.sent.map(call => call.command), ['quit-ready']);
-    assert.deepEqual(f.calls, ['save-last-tabs', 'cancel-quit'], 'discard must not retry the save');
+    assert.deepEqual(f.calls, ['save-last-tabs', 'cancel-quit', 'reveal-window-for-prompt'], 'discard must not retry the save');
 });

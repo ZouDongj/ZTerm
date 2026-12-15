@@ -342,6 +342,17 @@ function resetSaveConfigCache() {
     saveConfig._epoch = (saveConfig._epoch || 0) + 1;
 }
 
+// Restore and focus the window before opening a quit-blocking confirmation
+// modal (e.g., taskbar close while minimized). Swallows IPC errors so minimal
+// mocks or native failures can never block showConfirm or wedge _confirmPending.
+async function _revealWindowForPrompt() {
+    try {
+        await ipcRenderer.invoke('reveal-window-for-prompt');
+    } catch (revealError) {
+        console.error('[reveal-window-for-prompt]', revealError);
+    }
+}
+
 // The main process grants one final save before the window closes. Active SFTP
 // transfers pause the quit behind a confirmation dialog (disarming the native
 // watchdog first so reading the prompt cannot trigger a forced exit). A failed
@@ -353,10 +364,14 @@ async function _handleBeforeQuit() {
         try {
             await saveConfig({ force: true });
         } catch (e) {
-            _handleBeforeQuit._finalizing = false;
             const raw = e && e.message ? e.message : String(e);
-            try { await ipcRenderer.invoke('cancel-quit'); } catch (cancelError) {
-                console.error('[cancel-quit]', cancelError);
+            try {
+                try { await ipcRenderer.invoke('cancel-quit'); } catch (cancelError) {
+                    console.error('[cancel-quit]', cancelError);
+                }
+                await _revealWindowForPrompt();
+            } finally {
+                _handleBeforeQuit._finalizing = false;
             }
             showToast('退出前保存失败，已取消退出。请检查配置目录的写入权限和可用空间后重试：' + raw, true);
             showConfirm('退出前保存失败：' + raw + '\n退出已取消，可关闭此提示并修复问题后重试。也可以明确放弃本次未保存的状态并退出。', () => {
@@ -371,9 +386,15 @@ async function _handleBeforeQuit() {
     if (_handleBeforeQuit._confirmPending || _handleBeforeQuit._finalizing) {
         // A repeated close request while the transfer confirmation dialog or
         // final save is active arms a fresh native watchdog generation; disarm
-        // it without stacking a duplicate modal.
+        // it without stacking a duplicate modal. While the confirmation modal
+        // is pending, re-reveal the window so a re-minimized prompt comes back
+        // into view; do not reveal during final save.
+        const revealConfirm = Boolean(_handleBeforeQuit._confirmPending);
         try { await ipcRenderer.invoke('cancel-quit'); } catch (cancelError) {
             console.error('[cancel-quit]', cancelError);
+        }
+        if (revealConfirm && _handleBeforeQuit._confirmPending) {
+            await _revealWindowForPrompt();
         }
         return;
     }
@@ -392,6 +413,7 @@ async function _handleBeforeQuit() {
         try { await ipcRenderer.invoke('cancel-quit'); } catch (cancelError) {
             console.error('[cancel-quit]', cancelError);
         }
+        await _revealWindowForPrompt();
         const confirmSpec = (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.formatTransferCloseConfirm)
             ? SftpTransferGuard.formatTransferCloseConfirm(activeCount)
             : { message: '有 ' + activeCount + ' 个传输正在进行，关闭后会被取消。确定关闭？', okText: '关闭' };

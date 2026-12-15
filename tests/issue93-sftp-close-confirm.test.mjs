@@ -20,8 +20,10 @@ const mainSrc = readFileSync(new URL('../src/renderer/main.js', import.meta.url)
 const rendererHtml = readFileSync(new URL('../src/renderer.html', import.meta.url), 'utf8');
 
 const saveConfigSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)?.[0];
+const revealWindowSrc = mainSrc.match(/async function _revealWindowForPrompt\(\) \{[\s\S]*?\n\}/)?.[0];
 const handleBeforeQuitSrc = mainSrc.match(/async function _handleBeforeQuit\(\) \{[\s\S]*?\n\}/)?.[0];
-assert.ok(saveConfigSrc && handleBeforeQuitSrc, 'production saveConfig and _handleBeforeQuit extracted from main.js');
+assert.ok(saveConfigSrc && revealWindowSrc && handleBeforeQuitSrc,
+    'production saveConfig, _revealWindowForPrompt, and _handleBeforeQuit extracted from main.js');
 
 const SUBSYSTEM_REJECTED = 'SFTP subsystem not enabled on the server: the server rejected the "sftp" subsystem request';
 
@@ -587,7 +589,7 @@ function buildQuitFixture({ invoke } = {}) {
         calls.push({ cmd, payload });
         return invoke ? invoke(cmd, payload) : Promise.resolve();
     };
-    nodeVm.runInContext(`${saveConfigSrc}\n${handleBeforeQuitSrc}`, ctx, { filename: 'main-quit.js' });
+    nodeVm.runInContext(`${saveConfigSrc}\n${revealWindowSrc}\n${handleBeforeQuitSrc}`, ctx, { filename: 'main-quit.js' });
     return {
         ctx, ui, calls, errors, toasts,
         sentCommands: () => ctx.__sends.map(s => s.cmd),
@@ -596,7 +598,7 @@ function buildQuitFixture({ invoke } = {}) {
     };
 }
 
-test('_handleBeforeQuit: 0 active transfers skips dialog and sends quit-ready after saveConfig', async () => {
+test('_handleBeforeQuit: 0 active transfers skips dialog, never reveals window, and sends quit-ready after saveConfig', async () => {
     const f = buildQuitFixture();
     f.ctx.TransferManager._transfers.push(
         { id: 1, tabId: 'sessA', done: true, cancelled: false },
@@ -606,12 +608,13 @@ test('_handleBeforeQuit: 0 active transfers skips dialog and sends quit-ready af
     );
 
     await f.ctx._handleBeforeQuit();
-    assert.deepEqual(f.invokeCommands(), ['save-last-tabs'], 'no cancel-quit when 0 transfers active');
+    assert.deepEqual(f.invokeCommands(), ['save-last-tabs'],
+        'clean quit with 0 active transfers never invokes cancel-quit or reveal-window-for-prompt');
     assert.deepEqual(f.sentCommands(), ['quit-ready']);
     assert.equal(f.ui.opens.length, 0, 'no confirmation modal for 0 active transfers');
 });
 
-test('_handleBeforeQuit: >0 transfers disarms 15s watchdog FIRST via cancel-quit, handles Cancel/Esc, duplicate quit requests, and Confirm', async () => {
+test('_handleBeforeQuit: >0 transfers disarms 15s watchdog and reveals window before showConfirm, handles Cancel/Esc, duplicate quit requests, and Confirm', async () => {
     const order = [];
     const f = buildQuitFixture({
         invoke: (cmd) => {
@@ -631,10 +634,10 @@ test('_handleBeforeQuit: >0 transfers disarms 15s watchdog FIRST via cancel-quit
         { id: 3, tabId: 'sessB', done: true, cancelled: false },
     );
 
-    // 1. First quit request disarms watchdog BEFORE opening showConfirm.
+    // 1. First quit request disarms watchdog and reveals window BEFORE opening showConfirm.
     await f.ctx._handleBeforeQuit();
-    assert.deepEqual(order, ['invoke:cancel-quit', 'showConfirm'],
-        'cancel-quit runs before showConfirm to disarm the 15s native watchdog');
+    assert.deepEqual(order, ['invoke:cancel-quit', 'invoke:reveal-window-for-prompt', 'showConfirm'],
+        'cancel-quit then reveal-window-for-prompt run before showConfirm');
     assert.deepEqual(f.sentCommands(), [], 'quit-ready not sent before user confirms');
     assert.equal(f.ui.opens.length, 1);
     assert.equal(f.ui.overlay.classList.contains('open'), true);
@@ -643,10 +646,16 @@ test('_handleBeforeQuit: >0 transfers disarms 15s watchdog FIRST via cancel-quit
     assert.equal(f.ui.okBtn.className, 'btn-danger');
     assert.equal(f.ctx.document.activeElement, f.ui.cancelBtn, 'safe default focuses Cancel');
 
-    // 2. Duplicate app-before-quit while modal is open disarms the new watchdog without stacking a modal.
+    // 2. Duplicate app-before-quit while modal is open disarms the new watchdog
+    //    and re-reveals the window without stacking a second modal.
     await f.ctx._handleBeforeQuit();
-    assert.deepEqual(order, ['invoke:cancel-quit', 'showConfirm', 'invoke:cancel-quit'],
-        'duplicate quit disarms re-armed native watchdog without opening a second modal');
+    assert.deepEqual(order, [
+        'invoke:cancel-quit',
+        'invoke:reveal-window-for-prompt',
+        'showConfirm',
+        'invoke:cancel-quit',
+        'invoke:reveal-window-for-prompt',
+    ], 'duplicate quit while _confirmPending disarms watchdog and re-reveals window without stacking a modal');
     assert.equal(f.ui.opens.length, 1, 'modal is not stacked on duplicate quit');
     assert.equal(f.ui.overlay.classList.contains('open'), true);
 
@@ -663,8 +672,8 @@ test('_handleBeforeQuit: >0 transfers disarms 15s watchdog FIRST via cancel-quit
     assert.deepEqual(f.sentCommands(), [], 'Esc never sends quit-ready');
 
     // 5. Confirm runs saveConfig({ force: true }) and sends quit-ready; a
-    //    duplicate quit arriving while saveConfig is in flight does not re-open
-    //    the transfer modal and still disarms its watchdog.
+    //    duplicate quit arriving while saveConfig is in flight disarms its
+    //    watchdog and does NOT reveal the window or re-open the transfer modal.
     let releaseSave;
     const pendingSave = new Promise(resolve => { releaseSave = resolve; });
     const f2 = buildQuitFixture({
@@ -676,40 +685,358 @@ test('_handleBeforeQuit: >0 transfers disarms 15s watchdog FIRST via cancel-quit
     assert.equal(f2.ui.opens.length, 1);
     f2.ui.okBtn.dispatch('click');
     await flushQuit();
-    assert.deepEqual(f2.invokeCommands(), ['cancel-quit', 'save-last-tabs']);
+    assert.deepEqual(f2.invokeCommands(), ['cancel-quit', 'reveal-window-for-prompt', 'save-last-tabs']);
     assert.deepEqual(f2.sentCommands(), [], 'quit-ready waits for saveConfig to finish');
 
     await f2.ctx._handleBeforeQuit();
     assert.equal(f2.ui.opens.length, 1, 'duplicate quit during final save does not re-open transfer modal');
-    assert.deepEqual(f2.invokeCommands(), ['cancel-quit', 'save-last-tabs', 'cancel-quit']);
+    assert.deepEqual(
+        f2.invokeCommands(),
+        ['cancel-quit', 'reveal-window-for-prompt', 'save-last-tabs', 'cancel-quit'],
+        'duplicate quit while _finalizing disarms watchdog without revealing the window',
+    );
 
     releaseSave();
     await flushQuit();
     assert.deepEqual(f2.sentCommands(), ['quit-ready'], 'quit-ready sent once final save succeeds');
 });
 
-test('_handleBeforeQuit: save failure after transfer confirmation still presents discard recovery flow', async () => {
+test('_handleBeforeQuit: save failure invokes cancel-quit then reveal-window-for-prompt before discard confirm', async () => {
+    // 1. Save failure after confirming active-transfer cancellation.
+    {
+        const order = [];
+        const f = buildQuitFixture({
+            invoke: (cmd) => {
+                order.push('invoke:' + cmd);
+                return cmd === 'save-last-tabs'
+                    ? Promise.reject(new Error('synthetic disk full'))
+                    : Promise.resolve();
+            },
+        });
+        const origShowConfirm = f.ctx.showConfirm;
+        f.ctx.showConfirm = (...args) => {
+            order.push('showConfirm:' + args[2]);
+            return origShowConfirm(...args);
+        };
+        f.ctx.TransferManager._transfers.push({ id: 1, tabId: 'sessA', done: false, cancelled: false });
+
+        await f.ctx._handleBeforeQuit();
+        assert.equal(f.ui.opens.length, 1);
+        assert.equal(f.ui.okBtn.textContent, '关闭');
+
+        // User confirms cancelling transfers -> final save fails -> save-failure recovery prompt appears.
+        f.ui.okBtn.dispatch('click');
+        await flushQuit();
+
+        assert.deepEqual(order, [
+            'invoke:cancel-quit',
+            'invoke:reveal-window-for-prompt',
+            'showConfirm:关闭',
+            'invoke:save-last-tabs',
+            'invoke:cancel-quit',
+            'invoke:reveal-window-for-prompt',
+            'showConfirm:放弃未保存状态并退出',
+        ], 'save failure invokes cancel-quit then reveal-window-for-prompt before discard confirm');
+        assert.deepEqual(f.sentCommands(), [], 'save failure blocks quit-ready');
+        assert.equal(f.ui.opens.length, 2, 'save-failure discard modal opens after failed save');
+        assert.equal(f.ui.okBtn.textContent, '放弃未保存状态并退出');
+        assert.ok(f.toasts.some(t => t.isErr && t.msg.includes('synthetic disk full')));
+
+        // Explicit discard sends quit-ready.
+        f.ui.okBtn.dispatch('click');
+        assert.deepEqual(f.sentCommands(), ['quit-ready']);
+    }
+
+    // 2. Direct save failure on 0-transfer quit (e.g. minimized taskbar close).
+    {
+        const order = [];
+        const f = buildQuitFixture({
+            invoke: (cmd) => {
+                order.push('invoke:' + cmd);
+                return cmd === 'save-last-tabs'
+                    ? Promise.reject(new Error('synthetic read-only dir'))
+                    : Promise.resolve();
+            },
+        });
+        const origShowConfirm = f.ctx.showConfirm;
+        f.ctx.showConfirm = (...args) => {
+            order.push('showConfirm:' + args[2]);
+            return origShowConfirm(...args);
+        };
+
+        await f.ctx._handleBeforeQuit();
+        assert.deepEqual(order, [
+            'invoke:save-last-tabs',
+            'invoke:cancel-quit',
+            'invoke:reveal-window-for-prompt',
+            'showConfirm:放弃未保存状态并退出',
+        ], '0-transfer save failure reveals window after cancel-quit and before showConfirm');
+        assert.deepEqual(f.sentCommands(), []);
+    }
+});
+
+test('_handleBeforeQuit: reveal-window-for-prompt IPC rejection still opens showConfirm and clears _confirmPending cleanly', async () => {
     const f = buildQuitFixture({
-        invoke: (cmd) => cmd === 'save-last-tabs'
-            ? Promise.reject(new Error('synthetic disk full'))
+        invoke: (cmd) => cmd === 'reveal-window-for-prompt'
+            ? Promise.reject(new Error('synthetic reveal IPC error'))
             : Promise.resolve(),
     });
     f.ctx.TransferManager._transfers.push({ id: 1, tabId: 'sessA', done: false, cancelled: false });
 
+    // 1. Rejection on first quit still opens showConfirm and logs the error.
     await f.ctx._handleBeforeQuit();
-    assert.equal(f.ui.opens.length, 1);
-    assert.equal(f.ui.okBtn.textContent, '关闭');
+    assert.equal(f.ui.opens.length, 1, 'showConfirm still opens when reveal-window-for-prompt rejects');
+    assert.equal(f.ui.overlay.classList.contains('open'), true);
+    assert.equal(f.ctx._handleBeforeQuit._confirmPending, true);
+    assert.ok(f.errors.some(args => args[0] === '[reveal-window-for-prompt]'),
+        'reveal IPC failure is logged');
 
-    // User confirms cancelling transfers -> final save fails -> save-failure recovery prompt appears.
+    // 2. Dismiss via Cancel clears _confirmPending cleanly.
+    f.ui.cancelBtn.dispatch('click');
+    assert.equal(f.ui.overlay.classList.contains('open'), false);
+    assert.equal(f.ctx._handleBeforeQuit._confirmPending, false);
+    assert.deepEqual(f.sentCommands(), []);
+
+    // 3. Retry after dismiss opens modal again; Esc also clears _confirmPending cleanly.
+    await f.ctx._handleBeforeQuit();
+    assert.equal(f.ui.opens.length, 2, 'retry after Cancel works cleanly');
+    f.ctx.closeAllOverlays();
+    assert.equal(f.ctx._handleBeforeQuit._confirmPending, false);
+
+    // 4. Confirm clears _confirmPending, runs saveConfig, and sends quit-ready.
+    await f.ctx._handleBeforeQuit();
+    assert.equal(f.ui.opens.length, 3);
     f.ui.okBtn.dispatch('click');
     await flushQuit();
-
-    assert.deepEqual(f.sentCommands(), [], 'save failure blocks quit-ready');
-    assert.equal(f.ui.opens.length, 2, 'save-failure discard modal opens after failed save');
-    assert.equal(f.ui.okBtn.textContent, '放弃未保存状态并退出');
-    assert.ok(f.toasts.some(t => t.isErr && t.msg.includes('synthetic disk full')));
-
-    // Explicit discard sends quit-ready.
-    f.ui.okBtn.dispatch('click');
+    assert.equal(f.ctx._handleBeforeQuit._confirmPending, false);
     assert.deepEqual(f.sentCommands(), ['quit-ready']);
+});
+
+test('_handleBeforeQuit: deferred async-barrier ordering awaits cancel-quit before reveal-window-for-prompt and reveal before showConfirm', async () => {
+    const order = [];
+    const cancelQueue = [];
+    const revealQueue = [];
+    const defer = (queue) => new Promise(resolve => { queue.push(resolve); });
+
+    const f = buildQuitFixture({
+        invoke: (cmd) => {
+            order.push('invoke:' + cmd);
+            if (cmd === 'cancel-quit') return defer(cancelQueue);
+            if (cmd === 'reveal-window-for-prompt') return defer(revealQueue);
+            return Promise.resolve();
+        },
+    });
+    const origShowConfirm = f.ctx.showConfirm;
+    f.ctx.showConfirm = (...args) => {
+        order.push('showConfirm');
+        return origShowConfirm(...args);
+    };
+    f.ctx.TransferManager._transfers.push({ id: 1, tabId: 'sessA', done: false, cancelled: false });
+
+    // 1. Initial quit request: reveal-window-for-prompt waits for cancel-quit,
+    //    and showConfirm waits for reveal-window-for-prompt.
+    const quitP = f.ctx._handleBeforeQuit();
+    await flushQuit();
+    assert.deepEqual(order, ['invoke:cancel-quit'],
+        'reveal-window-for-prompt must not dispatch before cancel-quit resolves');
+    assert.equal(f.ui.opens.length, 0, 'showConfirm must not open while cancel-quit is pending');
+
+    cancelQueue.shift()();
+    await flushQuit();
+    assert.deepEqual(order, ['invoke:cancel-quit', 'invoke:reveal-window-for-prompt'],
+        'reveal-window-for-prompt dispatches after cancel-quit resolves');
+    assert.equal(f.ui.opens.length, 0, 'showConfirm must not open until reveal-window-for-prompt settles');
+
+    revealQueue.shift()();
+    await quitP;
+    assert.deepEqual(order, ['invoke:cancel-quit', 'invoke:reveal-window-for-prompt', 'showConfirm'],
+        'showConfirm opens only after reveal-window-for-prompt settles');
+    assert.equal(f.ui.opens.length, 1);
+
+    // 2. Repeated quit while _confirmPending: re-reveal also waits for cancel-quit.
+    const dupP = f.ctx._handleBeforeQuit();
+    await flushQuit();
+    assert.deepEqual(order, [
+        'invoke:cancel-quit',
+        'invoke:reveal-window-for-prompt',
+        'showConfirm',
+        'invoke:cancel-quit',
+    ], 'duplicate quit waits for cancel-quit before re-revealing window');
+
+    cancelQueue.shift()();
+    await flushQuit();
+    assert.deepEqual(order, [
+        'invoke:cancel-quit',
+        'invoke:reveal-window-for-prompt',
+        'showConfirm',
+        'invoke:cancel-quit',
+        'invoke:reveal-window-for-prompt',
+    ]);
+
+    revealQueue.shift()();
+    await dupP;
+    assert.equal(f.ui.opens.length, 1, 'duplicate quit never stacks a second modal');
+});
+
+test('_handleBeforeQuit: duplicate quit during save-failure recovery awaits keeps _finalizing locked (0-transfer and >0-transfer)', async () => {
+    const defer = () => {
+        let resolve;
+        const promise = new Promise(r => { resolve = r; });
+        return { promise, resolve };
+    };
+
+    // 1. 0-transfer save failure: duplicate quit during cancel-quit and
+    //    during reveal-window-for-prompt must not re-enter saveConfig or reveal.
+    {
+        const cancelGate = defer();
+        const revealGate = defer();
+        let cancelCount = 0;
+        let revealCount = 0;
+        let saveCount = 0;
+        const f = buildQuitFixture({
+            invoke: (cmd) => {
+                if (cmd === 'save-last-tabs') {
+                    saveCount++;
+                    return Promise.reject(new Error('synthetic disk full'));
+                }
+                if (cmd === 'cancel-quit') {
+                    cancelCount++;
+                    return cancelCount === 1 ? cancelGate.promise : Promise.resolve();
+                }
+                if (cmd === 'reveal-window-for-prompt') {
+                    revealCount++;
+                    return revealGate.promise;
+                }
+                return Promise.resolve();
+            },
+        });
+
+        const quit1 = f.ctx._handleBeforeQuit();
+        await flushQuit();
+        assert.equal(f.ctx._handleBeforeQuit._finalizing, true,
+            '_finalizing stays true while catch awaits cancel-quit');
+        assert.equal(saveCount, 1);
+        assert.equal(cancelCount, 1);
+        assert.equal(revealCount, 0);
+        assert.equal(f.ui.opens.length, 0);
+
+        // Duplicate quit while catch awaits cancel-quit.
+        const dupDuringCancel = f.ctx._handleBeforeQuit();
+        await flushQuit();
+        assert.equal(saveCount, 1, 'duplicate quit during catch cancel-quit must not re-enter saveConfig');
+        assert.equal(cancelCount, 2, 'duplicate quit disarms its own watchdog via cancel-quit');
+        assert.equal(revealCount, 0, 'duplicate quit during _finalizing must not call reveal-window-for-prompt');
+        assert.equal(f.ui.opens.length, 0);
+
+        // Unblock catch cancel-quit -> catch now awaits reveal-window-for-prompt.
+        cancelGate.resolve();
+        await flushQuit();
+        assert.equal(f.ctx._handleBeforeQuit._finalizing, true,
+            '_finalizing stays true while catch awaits reveal-window-for-prompt');
+        assert.equal(revealCount, 1);
+        assert.equal(f.ui.opens.length, 0);
+
+        // Duplicate quit while catch awaits reveal-window-for-prompt.
+        const dupDuringReveal = f.ctx._handleBeforeQuit();
+        await flushQuit();
+        assert.equal(saveCount, 1, 'duplicate quit during catch reveal must not re-enter saveConfig');
+        assert.equal(cancelCount, 3, 'duplicate quit disarms its own watchdog via cancel-quit');
+        assert.equal(revealCount, 1, 'duplicate quit during catch reveal must not call reveal-window-for-prompt again');
+        assert.equal(f.ui.opens.length, 0);
+
+        // Unblock catch reveal-window-for-prompt -> _finalizing clears and discard confirm opens.
+        revealGate.resolve();
+        await Promise.all([quit1, dupDuringCancel, dupDuringReveal]);
+        assert.equal(f.ctx._handleBeforeQuit._finalizing, false,
+            '_finalizing clears once catch recovery finishes');
+        assert.equal(saveCount, 1);
+        assert.equal(revealCount, 1);
+        assert.equal(f.ui.opens.length, 1);
+        assert.equal(f.ui.okBtn.textContent, '放弃未保存状态并退出');
+        assert.deepEqual(f.sentCommands(), []);
+    }
+
+    // 2. >0-transfer save failure after confirming close: duplicate quit during
+    //    catch cancel-quit or catch reveal-window-for-prompt must NOT re-open the
+    //    transfer-close confirm modal or clobber the save-failure discard dialog.
+    {
+        const catchCancelGate = defer();
+        const catchRevealGate = defer();
+        let cancelCount = 0;
+        let revealCount = 0;
+        let saveCount = 0;
+        const f = buildQuitFixture({
+            invoke: (cmd) => {
+                if (cmd === 'save-last-tabs') {
+                    saveCount++;
+                    return Promise.reject(new Error('synthetic disk full'));
+                }
+                if (cmd === 'cancel-quit') {
+                    cancelCount++;
+                    // Call #1 is initial transfer-confirm cancel-quit; call #2 is finalizeQuit catch.
+                    return cancelCount === 2 ? catchCancelGate.promise : Promise.resolve();
+                }
+                if (cmd === 'reveal-window-for-prompt') {
+                    revealCount++;
+                    // Call #1 is initial transfer-confirm reveal; call #2 is finalizeQuit catch.
+                    return revealCount === 2 ? catchRevealGate.promise : Promise.resolve();
+                }
+                return Promise.resolve();
+            },
+        });
+        f.ctx.TransferManager._transfers.push({ id: 1, tabId: 'sessA', done: false, cancelled: false });
+
+        await f.ctx._handleBeforeQuit();
+        assert.equal(f.ui.opens.length, 1);
+        assert.equal(f.ui.okBtn.textContent, '关闭');
+
+        // User confirms cancelling active transfers -> finalizeQuit fails -> enters catch.
+        f.ui.okBtn.dispatch('click');
+        await flushQuit();
+        assert.equal(f.ctx._handleBeforeQuit._confirmPending, false);
+        assert.equal(f.ctx._handleBeforeQuit._finalizing, true,
+            '_finalizing remains true across catch cancel-quit after transfer confirm');
+        assert.equal(saveCount, 1);
+        assert.equal(cancelCount, 2);
+        assert.equal(revealCount, 1);
+        assert.equal(f.ui.opens.length, 1);
+
+        // Duplicate quit while catch awaits cancel-quit must NOT re-open transfer modal.
+        const dupDuringCancel = f.ctx._handleBeforeQuit();
+        await flushQuit();
+        assert.equal(f.ctx._handleBeforeQuit._confirmPending, false);
+        assert.equal(cancelCount, 3);
+        assert.equal(revealCount, 1);
+        assert.equal(saveCount, 1);
+        assert.equal(f.ui.opens.length, 1, 'no transfer modal stacked during catch cancel-quit');
+
+        // Unblock catch cancel-quit -> catch now awaits reveal-window-for-prompt.
+        catchCancelGate.resolve();
+        await flushQuit();
+        assert.equal(f.ctx._handleBeforeQuit._finalizing, true,
+            '_finalizing remains true across catch reveal-window-for-prompt');
+        assert.equal(revealCount, 2);
+        assert.equal(f.ui.opens.length, 1);
+
+        // Duplicate quit while catch awaits reveal-window-for-prompt must NOT re-open transfer modal.
+        const dupDuringReveal = f.ctx._handleBeforeQuit();
+        await flushQuit();
+        assert.equal(f.ctx._handleBeforeQuit._confirmPending, false);
+        assert.equal(cancelCount, 4);
+        assert.equal(revealCount, 2, 'duplicate quit during catch reveal must not call reveal again');
+        assert.equal(saveCount, 1);
+        assert.equal(f.ui.opens.length, 1, 'no transfer modal stacked during catch reveal');
+
+        // Unblock catch reveal -> save-failure discard confirm opens cleanly and un-clobbered.
+        catchRevealGate.resolve();
+        await Promise.all([dupDuringCancel, dupDuringReveal]);
+        await flushQuit();
+        assert.equal(f.ctx._handleBeforeQuit._finalizing, false);
+        assert.equal(f.ctx._handleBeforeQuit._confirmPending, false);
+        assert.equal(saveCount, 1);
+        assert.equal(revealCount, 2);
+        assert.equal(f.ui.opens.length, 2, 'only initial transfer confirm and save-failure discard confirm opened');
+        assert.equal(f.ui.okBtn.textContent, '放弃未保存状态并退出');
+        assert.deepEqual(f.sentCommands(), []);
+    }
 });
