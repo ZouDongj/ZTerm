@@ -28,6 +28,11 @@
   --shadow-float:0 18px 44px rgba(0,0,0,.46),0 3px 10px rgba(0,0,0,.32);
   --ease:cubic-bezier(.2,.8,.3,1);
 }
+@property --transfer-progress{
+  syntax:'<number>';
+  inherits:true;
+  initial-value:0;
+}
 *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
 /* Form controls do not inherit fonts by default (textarea falls back to UA monospace); make them follow the UI font */
 textarea:where(:not(.xterm-helper-textarea)){font-family:inherit}
@@ -797,15 +802,104 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
 #transfer-panel{position:fixed;inset:0;z-index:30;pointer-events:none;background:transparent;display:none}
 #transfer-panel.open{display:block}
 .transfer-btn{position:relative;width:26px;height:26px;border-radius:8px;display:none;align-items:center;justify-content:center;color:var(--text-3);cursor:pointer;margin-left:4px;flex-shrink:0;-webkit-app-region:no-drag;user-select:none}
+/* Reserve static 4px clearance before .win-controls (which adds margin-left:2px
+   for 6px total) so the outside-ring .transfer-count pill stays clear of the
+   minimize button with zero layout shift when progress states toggle. */
+#transfer-btn{margin-right:4px}
+.transfer-btn svg{position:relative}
 .transfer-btn.visible{display:flex;animation:transferBtnIn 0.16s ease}
 @keyframes transferBtnIn{from{opacity:0;transform:scale(0.5)}to{opacity:1;transform:scale(1)}}
 .transfer-btn:hover{background:rgba(var(--accent-rgb),0.14);color:var(--text-1)}
 .transfer-btn.on{background:rgba(var(--accent-rgb),0.14);color:var(--text-1)}
-.transfer-count{position:absolute;bottom:-2px;right:-2px;min-width:13px;height:13px;padding:0 3px;border-radius:7px;background:rgb(var(--accent-rgb));color:var(--accent-contrast);font-size:9px;font-weight:600;display:flex;align-items:center;justify-content:center}
+.transfer-btn.progress-active,
+.transfer-btn.progress-indeterminate{color:var(--text-1)}
+.transfer-btn.progress-complete{color:#7dd58a}
+/* Always-mounted semantic progress ring around the transfer icon:
+   uses border-area clipping when available and radial-gradient masking
+   as fallback for current Chromium/WebView2 runtimes. */
+progress.transfer-progress-ring{
+  --ring-thickness:2px;
+  --ring-track:rgba(255,255,255,0.14);
+  --ring-fill:rgb(var(--accent-rgb));
+  position:absolute;
+  inset:1px;
+  width:24px;
+  height:24px;
+  border-radius:50%;
+  appearance:none;
+  -webkit-appearance:none;
+  pointer-events:none;
+  opacity:0;
+  background:conic-gradient(var(--ring-fill) calc(var(--transfer-progress) * 1%),var(--ring-track) 0);
+  background-clip:border-area;
+  border:var(--ring-thickness) solid transparent;
+  background-origin:border-box;
+  transition:--transfer-progress 0s var(--ease),opacity 0.16s var(--ease);
+}
+progress.transfer-progress-ring::-webkit-progress-bar{display:none;background:none}
+progress.transfer-progress-ring::-webkit-progress-value{display:none;background:none}
+progress.transfer-progress-ring::-moz-progress-bar{display:none;background:none}
+progress.transfer-progress-ring::slider-fill{display:none;background:none}
+@supports not (background-clip: border-area){
+  progress.transfer-progress-ring{
+    border:0;
+    background-clip:border-box;
+    -webkit-mask-image:radial-gradient(farthest-side,transparent calc(100% - var(--ring-thickness) - 0.5px),#000 calc(100% - var(--ring-thickness)));
+    mask-image:radial-gradient(farthest-side,transparent calc(100% - var(--ring-thickness) - 0.5px),#000 calc(100% - var(--ring-thickness)));
+  }
+}
+.transfer-btn.progress-active progress.transfer-progress-ring{opacity:1}
+.transfer-btn.progress-indeterminate progress.transfer-progress-ring{
+  opacity:1;
+  background-image:conic-gradient(var(--ring-fill) 28%,var(--ring-track) 0);
+}
+.transfer-btn.progress-complete progress.transfer-progress-ring{
+  opacity:1;
+  --ring-fill:#7dd58a;
+  --transfer-progress:100;
+}
+.transfer-btn.progress-complete-fade progress.transfer-progress-ring{
+  opacity:0;
+  --ring-fill:#7dd58a;
+}
+@media (prefers-reduced-motion: no-preference){
+  .transfer-btn.progress-active progress.transfer-progress-ring,
+  .transfer-btn.progress-complete progress.transfer-progress-ring{transition-duration:0.24s,0.16s}
+  .transfer-btn.progress-indeterminate progress.transfer-progress-ring{animation:transferRingSpin 1.1s linear infinite}
+}
+@keyframes transferRingSpin{to{transform:rotate(1turn)}}
+@media (forced-colors: active){
+  progress.transfer-progress-ring{
+    forced-color-adjust:none;
+    --ring-fill:CanvasText;
+    --ring-track:Canvas;
+  }
+  .transfer-btn.progress-complete progress.transfer-progress-ring,
+  .transfer-btn.progress-complete-fade progress.transfer-progress-ring{--ring-fill:Highlight}
+}
+.transfer-count{position:absolute;bottom:-2px;right:-2px;min-width:13px;height:13px;padding:0 3px;border-radius:7px;background:rgb(var(--accent-rgb));color:var(--accent-contrast);font-size:9px;font-weight:600;display:flex;align-items:center;justify-content:center;pointer-events:none}
 .transfer-count:empty{display:none}
 .transfer-count.pulse{animation:transferPulse 0.4s cubic-bezier(0.05,0.7,0.1,1)}
+/* Keep the count pill outside the 24x24 ring perimeter (bottom-right quadrant)
+   so the 30%-45% progress arc remains unobstructed. */
+.transfer-btn.progress-active .transfer-count,
+.transfer-btn.progress-indeterminate .transfer-count,
+.transfer-btn.progress-complete .transfer-count{
+  bottom:-5px;
+  right:-5px;
+  min-width:11px;
+  height:11px;
+  padding:0 2.5px;
+  border-radius:6px;
+  font-size:8px;
+  line-height:1;
+  box-shadow:0 0 0 1px var(--surface-win);
+  pointer-events:none;
+}
 .transfer-badge-dot{display:none;position:absolute;top:2px;right:2px;width:8px;height:8px;border-radius:50%;background:rgb(var(--accent-rgb));border:2px solid var(--surface-win)}
 .transfer-btn.has-active .transfer-badge-dot{display:block}
+.transfer-btn.progress-active .transfer-badge-dot,
+.transfer-btn.progress-indeterminate .transfer-badge-dot{display:none}
 @keyframes transferPulse{0%{transform:scale(1)}50%{transform:scale(1.4)}100%{transform:scale(1)}}
 
 /* Transfer flyout: anchored below the top-bar button (position set inline),
