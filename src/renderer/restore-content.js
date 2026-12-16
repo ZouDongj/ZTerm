@@ -62,6 +62,14 @@ function _csiParam(params, index, fallback) {
     return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
+function _csiModeParam(params) {
+    if (!params) return 0;
+    const first = params.split(';')[0];
+    if (!first) return 0;
+    const n = parseInt(first, 10);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
 // Estimate the minimum column width needed so in-place line redraws (e.g.
 // yum/dnf/rpm/curl progress bars using bare CR, CHA, CUB, or CUU/CPL) do not
 // wrap prematurely and leave duplicated fragments across rows during replay.
@@ -150,6 +158,40 @@ function inferReplayCols(text, charWidth) {
                                 col = Math.min(MAX_REPLAY_COLS, col + prevCharWidth * _csiParam(params, 0, 1));
                                 if (col > lineMaxCol) lineMaxCol = col;
                             }
+                        } else if (final === '@') {
+                            // ICH shifts trailing cells right on the active row; track the
+                            // widened line so legacy replay does not truncate shifted chars.
+                            if (lineMaxCol > col) {
+                                lineMaxCol = Math.min(MAX_REPLAY_COLS, lineMaxCol + _csiParam(params, 0, 1));
+                                record(lineMaxCol);
+                            }
+                        } else if (final === 'P') {
+                            // DCH pulls trailing cells left; record the pre-delete peak and
+                            // shrink lineMaxCol so delete+insert edits do not inflate width.
+                            if (lineMaxCol > col) {
+                                record(lineMaxCol);
+                                lineMaxCol = Math.max(col, lineMaxCol - _csiParam(params, 0, 1));
+                            }
+                        } else if (final === 'X') {
+                            // ECH clears [col, col + n); if that reaches or passes lineMaxCol,
+                            // shrink lineMaxCol so later ICH does not inflate on erased cells.
+                            if (lineMaxCol > col && col + _csiParam(params, 0, 1) >= lineMaxCol) {
+                                record(lineMaxCol);
+                                lineMaxCol = col;
+                            }
+                        } else if (final === 'K') {
+                            const mode = _csiModeParam(params);
+                            if (mode === 0) {
+                                if (lineMaxCol > col) {
+                                    record(lineMaxCol);
+                                    lineMaxCol = col;
+                                }
+                            } else if (mode === 1) {
+                                if (lineMaxCol <= col + 1) lineMaxCol = 0;
+                            } else if (mode === 2) {
+                                if (lineMaxCol > 0) record(lineMaxCol);
+                                lineMaxCol = 0;
+                            }
                         } else if (final === 's') {
                             savedCol = col;
                         } else if (final === 'u') {
@@ -157,8 +199,16 @@ function inferReplayCols(text, charWidth) {
                             col = savedCol;
                             if (col > lineMaxCol) lineMaxCol = col;
                         } else if (final === 'J') {
-                            const mode = params ? parseInt(params.split(';')[0], 10) : 0;
-                            if (mode === 2 || mode === 3) {
+                            const mode = _csiModeParam(params);
+                            if (mode === 0) {
+                                if (lineMaxCol > col) {
+                                    record(lineMaxCol);
+                                    lineMaxCol = col;
+                                }
+                            } else if (mode === 1) {
+                                recentLineWidths.length = 0;
+                                if (lineMaxCol <= col + 1) lineMaxCol = 0;
+                            } else if (mode === 2 || mode === 3) {
                                 recentLineWidths.length = 0;
                                 lineMaxCol = 0;
                             }
@@ -218,7 +268,6 @@ function inferReplayCols(text, charWidth) {
             const followedByNewline = look >= text.length || text.charCodeAt(look) === 0x0a;
             if (!followedByNewline && lineMaxCol > 0) {
                 record(lineMaxCol);
-                lineMaxCol = 0;
             }
             col = 0;
             i = look;
@@ -690,7 +739,7 @@ const REPLAY_EPILOGUE = '\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l
     + '\x1b[?25h\r\n';
 
 // Saved output is an untrusted protocol stream, not a display snapshot.
-// Reconstruct only text and rendering controls: SGR, cursor/erase/scroll/tab
+// Reconstruct only text and rendering controls: SGR, cursor/edit/erase/scroll/tab
 // operations, character sets, and cursor visibility / balanced alt screens.
 // OSC (including titles, links, colors and clipboard), control strings, bells,
 // queries, window operations and input modes are deliberately not restored.
@@ -738,7 +787,7 @@ function _displayOnlyReplayWithOffsets(text, offsets) {
             if (final >= 0x40 && final <= 0x7e) {
                 const body = text.slice(start, ++i);
                 if (/^[\d;:]*m$/.test(body)
-                    || /^[\d;]*[ABCDEFGHIJKLMPSTXZ`abdefgrsu]$/.test(body)
+                    || /^[\d;]*[@ABCDEFGHIJKLMPSTXZ`abdefgrsu]$/.test(body)
                     || /^\?(?:25|1049)[hl]$/.test(body)) out += '\x1b[' + body;
             }
             // A malformed sequence ends before the next character, which is

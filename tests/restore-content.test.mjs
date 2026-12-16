@@ -6,8 +6,35 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
     appendContentTail, normalizeRestoredContent, truncateAtLastAltBalance,
-    displayOnlyReplay, replayPayload, REPLAY_EPILOGUE, MAX_CONTENT_TAIL,
+    displayOnlyReplay, replayPayload, buildReplayPlan, REPLAY_EPILOGUE, MAX_CONTENT_TAIL,
 } = require('../src/renderer/restore-content.js');
+const { installOn: installUnicodeWidth } = require('../src/renderer/unicode-width.js');
+
+async function renderInXterm(t, input, { cols = 80, rows = 24 } = {}) {
+    require('../src/vendor/xterm.js');
+    const segments = Array.isArray(input) ? input : [{ cols, text: input }];
+    const term = new globalThis.TabbyXterm.Terminal({
+        cols: segments[0]?.cols ?? cols, rows, scrollback: 100, allowProposedApi: true,
+    });
+    installUnicodeWidth(term);
+    t.after(() => term.dispose());
+    const replies = [];
+    term.onData(data => replies.push(data));
+    for (let idx = 0; idx < segments.length; idx++) {
+        if (idx > 0 && segments[idx].cols && segments[idx].cols !== term.cols) {
+            term.resize(segments[idx].cols, term.rows);
+        }
+        await new Promise(resolve => term.write(segments[idx].text, resolve));
+    }
+    const lines = [];
+    const buf = term.buffer.active;
+    for (let y = 0; y < buf.length; y++) {
+        const line = buf.getLine(y);
+        const text = line ? line.translateToString(true) : '';
+        if (text) lines.push(text);
+    }
+    return { lines, replies };
+}
 
 // ── appendContentTail: chunk boundaries are not line boundaries ──
 
@@ -173,4 +200,100 @@ test('incomplete control tails cannot consume the epilogue or the next live outp
         assert.equal(replayPayload('visible' + tail), 'visible' + REPLAY_EPILOGUE, JSON.stringify(tail));
     }
     assert.equal(displayOnlyReplay('a\x1b[12\x1b]52;c;?\x07b'), 'ab');
+});
+
+// ── Issue #104: CSI @ (ICH / insertChars) display-only replay support ──
+
+test('display replay retains bare CSI @ (ICH) and C1 ICH while stripping non-bare variants', () => {
+    // Allowed bare ICH forms (7-bit, multi-param, and C1 normalized to 7-bit CSI)
+    assert.equal(
+        displayOnlyReplay('a\x1b[@b\x1b[1@c\x1b[3@d\x1b[0@e\x1b[2;5@f\x1b[;5@g'),
+        'a\x1b[@b\x1b[1@c\x1b[3@d\x1b[0@e\x1b[2;5@f\x1b[;5@g',
+    );
+    assert.equal(displayOnlyReplay('p\x9b1@q\x9b@r\x9b2;5@s'), 'p\x1b[1@q\x1b[@r\x1b[2;5@s');
+
+    // Blocked non-bare forms: scrollLeft (SP @), private markers (? / >), colon subparams
+    const blocked = '\x1b[1 @\x1b[?1@\x1b[>1@\x1b[1:2@\x9b1 @\x9b?1@';
+    assert.equal(displayOnlyReplay('before' + blocked + 'after'), 'beforeafter');
+});
+
+test('replay: real xterm.js bash/readline mid-line edit parity with ICH (ASCII, CJK, C1, huge param)', async t => {
+    const cases = [
+        {
+            name: 'mid-line DCH+BS delete followed by ICH insert (beta16 beta17 beta18)',
+            raw: '$ echo beta16 beta17 beta18\x1b[8D' + '\x1b[1P\b'.repeat(5) + '\x1b[1@X\x1b[1@Y\x1b[1@Z\r\n',
+            expected: ['$ echo beta16 XYZb beta18'],
+        },
+        {
+            name: 'readline multi-char mid-line insertion (echo hello world -> beautiful)',
+            raw: 'user@host:~$ echo hello world\x1b[5D'
+                + 'beautiful '.split('').map(ch => '\x1b[1@' + ch).join('') + '\r\n',
+            expected: ['user@host:~$ echo hello beautiful world'],
+        },
+        {
+            name: 'CJK wide-char insertion via CSI 2@',
+            raw: 'ab\b\x1b[2@中\r\n',
+            expected: ['a中b'],
+        },
+        {
+            name: 'omitted-param CSI @, multi-param CSI 2;5@ / ;5@, and C1 0x9b 1@',
+            raw: 'xy\b\x1b[@1\r\npq\b\x9b1@2\r\nab\b\x1b[2;5@XY\r\ncd\b\x1b[;5@Z\r\n',
+            expected: ['x1y', 'p2q', 'aXYb', 'cZd'],
+        },
+        {
+            name: 'huge ICH parameter stays O(cols) with zero onData replies',
+            raw: 'abcdef\x1b[3D\x1b[2147483647@Z\r\n',
+            expected: ['abcZ'],
+        },
+    ];
+
+    for (const c of cases) {
+        const live = await renderInXterm(t, c.raw);
+        const replayed = await renderInXterm(t, replayPayload(c.raw));
+        assert.deepEqual(live.lines, c.expected, `${c.name}: live xterm output`);
+        assert.deepEqual(replayed.lines, live.lines, `${c.name}: replay matches live xterm`);
+        assert.deepEqual(replayed.replies, [], `${c.name}: replay emits zero onData replies`);
+    }
+});
+
+test('buildReplayPlan: preserves exact segment-offset alignment after retained, C1-normalized, stripped, and split ICH sequences', async t => {
+    // Seg 0 mixes bare ICH (\x1b[1@), C1 ICH (\x9b1@, expands 3 -> 4 chars), and
+    // blocked scrollLeft (\x1b[1 @, shrinks 5 -> 0 chars) right before the segment boundary.
+    const seg0 = 'ab\b\x1b[1@X\r\npq\b\x9b1@Y\x1b[1 @\r\n';
+    const seg1 = 'after-ich\r\n';
+    const plan = buildReplayPlan({
+        content: seg0 + seg1,
+        savedCols: 80,
+        savedRows: 24,
+        savedSegments: [
+            { offset: 0, cols: 120 },
+            { offset: seg0.length, cols: 80 },
+        ],
+    });
+    assert.equal(plan.segments.length, 2);
+    assert.equal(plan.segments[0].cols, 120);
+    assert.equal(plan.segments[0].text, 'ab\b\x1b[1@X\r\npq\b\x1b[1@Y\r\n');
+    assert.equal(plan.segments[1].cols, 80);
+    assert.equal(plan.segments[1].text, seg1 + REPLAY_EPILOGUE);
+
+    // Split ICH sequence across a corrupt segment boundary (\x1b[ in seg0, 1@ in seg1) stays atomic
+    const split0 = 'ab\b\x1b[';
+    const split1 = '1@Z\r\n';
+    const splitPlan = buildReplayPlan({
+        content: split0 + split1,
+        savedCols: 80,
+        savedRows: 24,
+        savedSegments: [
+            { offset: 0, cols: 120 },
+            { offset: split0.length, cols: 80 },
+        ],
+    });
+    assert.equal(splitPlan.segments.length, 2);
+    assert.equal(splitPlan.segments[0].text, 'ab\b\x1b[1@', 'split ICH sequence is kept atomic in segment 0');
+    assert.equal(splitPlan.segments[1].text, 'Z\r\n' + REPLAY_EPILOGUE);
+
+    // End-to-end verification in real xterm.js across segment resize
+    const rendered = await renderInXterm(t, plan.segments, { cols: plan.cols });
+    assert.deepEqual(rendered.lines, ['aXb', 'pYq', 'after-ich']);
+    assert.deepEqual(rendered.replies, []);
 });

@@ -941,5 +941,202 @@ test('saved contentCols is used verbatim without widening by inferReplayCols (60
     );
 });
 
+// ── 12. Issue #104: symmetric ICH (@) and DCH (P) width inference ───────────
 
+test('Issue #104: legacy save with ICH right-shift infers widened cols (88) and replays verbatim without truncation', async t => {
+    const raw = 'prompt$ echo ' + 'a'.repeat(65) + '\x1b[20D' + '\x1b[1@X'.repeat(10) + '\r\n';
+    const replay = replayPayload(raw);
 
+    assert.equal(inferReplayCols(raw, wcwidth), 88);
+    assert.equal(inferReplayCols(replay, wcwidth), 88);
+    assert.deepEqual(
+        resolveReplayDimensions({ replay, charWidth: wcwidth }),
+        { cols: 88, rows: null },
+        'legacy save without savedCols or viewportCols resolves to inferred 88 cols',
+    );
+    assert.deepEqual(
+        resolveReplayDimensions({ viewportCols: 80, viewportRows: 24, replay, charWidth: wcwidth }),
+        { cols: 88, rows: 24 },
+        'legacy save on 80-col viewport widens temporary replay geometry to 88 cols',
+    );
+
+    // Live 120-col reference
+    const liveTerm = new BundledTerminal({ cols: 120, rows: 24, scrollback: 100, allowProposedApi: true });
+    installOn(liveTerm);
+    t.after(() => liveTerm.dispose());
+    await writeAsync(liveTerm, raw);
+    const expectedLine = 'prompt$ echo ' + 'a'.repeat(45) + 'X'.repeat(10) + 'a'.repeat(20);
+    const liveLines = nonEmptyBufferLines(liveTerm).map(l => l.text);
+    assert.deepEqual(liveLines, [expectedLine]);
+
+    // Pre-fix 80-col control: insertCells truncates the 8 rightmost chars off the edge
+    const truncatedTerm = new BundledTerminal({ cols: 80, rows: 24, scrollback: 100, allowProposedApi: true });
+    installOn(truncatedTerm);
+    t.after(() => truncatedTerm.dispose());
+    await writeAsync(truncatedTerm, replay);
+    assert.notDeepEqual(
+        nonEmptyBufferLines(truncatedTerm).map(l => l.text),
+        liveLines,
+        'replaying at 80 cols truncates right-shifted trailing characters',
+    );
+
+    // Fixed replay at inferred 88 cols matches live verbatim
+    const resolved = resolveReplayDimensions({ replay, charWidth: wcwidth });
+    const fixedTerm = new BundledTerminal({ cols: resolved.cols, rows: 24, scrollback: 100, allowProposedApi: true });
+    installOn(fixedTerm);
+    t.after(() => fixedTerm.dispose());
+    await writeAsync(fixedTerm, replay);
+    assert.deepEqual(
+        nonEmptyBufferLines(fixedTerm).map(l => l.text),
+        liveLines,
+        'replaying at inferred 88 cols reproduces the live ICH-shifted line verbatim',
+    );
+
+    // End-to-end restore harness (legacy save without contentCols on an 80-col viewport)
+    const h = createRestoreHarness({ viewportCols: 80, viewportRows: 24 });
+    t.after(() => h.disposeAll());
+    await h.restoreLastTabs([{
+        name: 'LegacyIch', type: 'local', command: 'bash.exe', args: [],
+        content: raw,
+    }]);
+    const tab = h.ctx.TabManager.tabs[0];
+    h.ctx.wireTerminal(tab, 'local_ich');
+    assert.equal(tab.term.cols, 88, 'wireTerminal starts legacy ICH replay at inferred 88 cols');
+    await settleWrites(tab.term);
+    assert.equal(tab.term.cols, 80, 'post-replay fit returns terminal to 80-col viewport');
+    const wrapped = nonEmptyBufferLines(tab.term);
+    assert.equal(wrapped.length, 2, '88-col restored line wraps cleanly onto 2 rows at 80 cols');
+    assert.equal(wrapped[1].isWrapped, true);
+    assert.equal(wrapped.map(l => l.text).join(''), expectedLine, 'zero trailing characters lost after 88 -> 80 fit');
+});
+
+test('Issue #104: inferReplayCols handles symmetric DCH+ICH, trailing/empty ICH, huge ICH clamp, and CJK ICH width', async t => {
+    // Symmetric DCH + ICH (78 - 10 + 10) stays 78 with zero false width inflation
+    const midLineSym = 'prompt$ echo ' + 'a'.repeat(65) + '\x1b[20D'
+        + '\b\x1b[1P'.repeat(10) + '\x1b[1@X'.repeat(10) + '\r\n';
+    assert.equal(inferReplayCols(midLineSym, wcwidth), 78, 'mid-line BS+DCH followed by ICH stays 78');
+
+    const forwardSym = 'prompt$ echo ' + 'a'.repeat(65) + '\x1b[20D'
+        + '\x1b[1P'.repeat(10) + '\x1b[1@X'.repeat(10) + '\r\n';
+    assert.equal(inferReplayCols(forwardSym, wcwidth), 78, 'mid-line forward DCH followed by ICH stays 78');
+
+    const eolSym = 'prompt$ echo ' + 'a'.repeat(65)
+        + '\b\x1b[1P'.repeat(10) + '\x1b[1@X'.repeat(10) + '\r\n';
+    assert.equal(inferReplayCols(eolSym, wcwidth), 78, 'EOL BS+DCH followed by ICH stays 78');
+
+    // Trailing ICH at EOL and ICH on an empty line do not trigger width inference
+    assert.equal(inferReplayCols('a'.repeat(100) + '\x1b[10@\r\n', wcwidth), 0, 'trailing ICH at EOL returns 0');
+    assert.equal(inferReplayCols('\x1b[10@hello\r\n', wcwidth), 0, 'empty-line ICH returns 0');
+
+    // Omitted, zero, and multi-param ICH follow xterm.js (params[0] || 1)
+    assert.equal(inferReplayCols('a'.repeat(80) + '\x1b[10D\x1b[@X\x1b[0@Y\r\n', wcwidth), 82);
+    assert.equal(inferReplayCols('a'.repeat(80) + '\x1b[10D\x1b[2;5@XY\r\n', wcwidth), 82);
+    assert.equal(inferReplayCols('a'.repeat(80) + '\x1b[10D\x1b[;5@X\r\n', wcwidth), 81);
+
+    // Huge ICH parameter clamps safely to MAX_REPLAY_COLS
+    assert.equal(
+        inferReplayCols('a'.repeat(40) + '\x1b[10D\x1b[999999@X\r\n', wcwidth),
+        MAX_REPLAY_COLS,
+        'huge ICH count clamps to MAX_REPLAY_COLS',
+    );
+    assert.equal(
+        inferReplayCols('a'.repeat(40) + '\x1b[10D\x1b[2147483647@X\r\n', wcwidth),
+        MAX_REPLAY_COLS,
+        'INT32_MAX ICH count clamps to MAX_REPLAY_COLS',
+    );
+
+    // CJK insertion via CSI 2@ infers exact display-column width (76 + 4*2 = 84)
+    const cjkRaw = 'prompt$ ' + 'a'.repeat(68) + '\x1b[10D' + '\x1b[2@中'.repeat(4) + '\r\n';
+    assert.equal(inferReplayCols(cjkRaw, wcwidth), 84, 'CJK CSI 2@ infers display-column width 84');
+
+    const liveTerm = new BundledTerminal({ cols: 120, rows: 24, scrollback: 100, allowProposedApi: true });
+    installOn(liveTerm);
+    t.after(() => liveTerm.dispose());
+    await writeAsync(liveTerm, cjkRaw);
+
+    const cjkTerm = new BundledTerminal({ cols: inferReplayCols(cjkRaw, wcwidth), rows: 24, scrollback: 100, allowProposedApi: true });
+    installOn(cjkTerm);
+    t.after(() => cjkTerm.dispose());
+    await writeAsync(cjkTerm, replayPayload(cjkRaw));
+    assert.deepEqual(
+        nonEmptyBufferLines(cjkTerm).map(l => l.text),
+        nonEmptyBufferLines(liveTerm).map(l => l.text),
+        'CJK ICH line replayed at inferred 84 display cols matches live verbatim',
+    );
+});
+
+test('Issue #104: inferReplayCols shrinks lineMaxCol on EL/ED0/ECH and preserves it across bare CR for ICH', async t => {
+    // EL 0 (CSI K / CSI ;2K) and ED 0 (CSI J / CSI ;2J) erase trailing cells so
+    // subsequent ICH does not falsely inflate on top of erased ghost width
+    const el0Ich = 'prompt$ echo ' + 'a'.repeat(65) + '\x1b[65Dhi\x1b[K\x1b[2D' + '\x1b[1@x'.repeat(10) + '\r\n';
+    assert.equal(inferReplayCols(el0Ich, wcwidth), 78, 'CSI K shrinks lineMaxCol to col before ICH');
+    assert.equal(
+        inferReplayCols('prompt$ echo ' + 'a'.repeat(65) + '\x1b[65Dhi\x1b[;2K\x1b[2D' + '\x1b[1@x'.repeat(10) + '\r\n', wcwidth),
+        78,
+        'CSI ;2K defaults first mode param to 0 (EL 0)',
+    );
+    assert.equal(
+        inferReplayCols('\x1b[32m' + 'x'.repeat(150) + '\x1b[K\r\n', wcwidth),
+        0,
+        'trailing CSI K at EOL on a plain line does not trigger width inference',
+    );
+
+    const ed0Ich = 'prompt$ echo ' + 'a'.repeat(65) + '\x1b[65Dhi\x1b[J\x1b[2D' + '\x1b[1@x'.repeat(10) + '\r\n';
+    assert.equal(inferReplayCols(ed0Ich, wcwidth), 78, 'CSI J (ED 0) shrinks lineMaxCol to col before ICH');
+    assert.equal(
+        inferReplayCols('prompt$ echo ' + 'a'.repeat(65) + '\x1b[65Dhi\x1b[;2J\x1b[2D' + '\x1b[1@x'.repeat(10) + '\r\n', wcwidth),
+        78,
+        'CSI ;2J defaults first mode param to 0 (ED 0)',
+    );
+
+    // Repeated CSI 2K + CSI 1G + ICH must not ratchet lineMaxCol upward
+    const repeatEl2 = 'a'.repeat(50) + ('\x1b[2K\x1b[1Gxy\b' + '\x1b[1@z'.repeat(20)).repeat(5) + '\r\n';
+    assert.equal(inferReplayCols(repeatEl2, wcwidth), 50, 'CSI 2K resets lineMaxCol so repeated ICH never ratchets');
+
+    // CSI 1K (EL 1) clears lineMaxCol only when [0, col + 1) covers the whole line
+    assert.equal(
+        inferReplayCols('a'.repeat(50) + '\b\x1b[1K\x1b[5D' + '\x1b[1@x'.repeat(5) + '\r\n', wcwidth),
+        50,
+        'CSI 1K covering lineMaxCol clears lineMaxCol so later ICH does not inflate',
+    );
+    assert.equal(
+        inferReplayCols('a'.repeat(50) + '\x1b[10D\x1b[1K' + '\x1b[1@x'.repeat(5) + '\r\n', wcwidth),
+        55,
+        'CSI 1K leaving trailing cells beyond col+1 still tracks ICH right-shift',
+    );
+
+    // ECH (CSI X): full-tail erase shrinks lineMaxCol; partial mid-line erase keeps trailing peak
+    const echFull = 'prompt$ echo ' + 'a'.repeat(65) + '\x1b[65Dhi\x1b[63X\x1b[2D' + '\x1b[1@x'.repeat(10) + '\r\n';
+    assert.equal(inferReplayCols(echFull, wcwidth), 78, 'ECH covering through lineMaxCol prevents ghost ICH inflation');
+    const echPartial = 'prompt$ echo ' + 'a'.repeat(65) + '\x1b[20D\x1b[5X' + '\x1b[1@x'.repeat(10) + '\r\n';
+    assert.equal(inferReplayCols(echPartial, wcwidth), 88, 'partial ECH preserving trailing cells still infers ICH shift');
+
+    // Bare CR does not erase cells: CR + CUF / prompt reprint + ICH infers 88 and replays verbatim
+    const crCuf = 'prompt$ echo ' + 'a'.repeat(65) + '\r\x1b[13C' + '\x1b[1@X'.repeat(10) + '\r\n';
+    const crReprint = 'prompt$ echo ' + 'a'.repeat(65) + '\rprompt$ echo ' + '\x1b[1@X'.repeat(10) + '\r\n';
+    const expectedLine = 'prompt$ echo ' + 'X'.repeat(10) + 'a'.repeat(65);
+    for (const [label, raw] of [['CR + CUF + ICH', crCuf], ['CR + prompt reprint + ICH', crReprint]]) {
+        assert.equal(inferReplayCols(raw, wcwidth), 88, `${label}: infers 88 cols`);
+
+        const liveTerm = new BundledTerminal({ cols: 120, rows: 24, scrollback: 100, allowProposedApi: true });
+        installOn(liveTerm);
+        t.after(() => liveTerm.dispose());
+        await writeAsync(liveTerm, raw);
+        const liveLines = nonEmptyBufferLines(liveTerm).map(l => l.text);
+        assert.deepEqual(liveLines, [expectedLine], `${label}: live reference matches expected 88-col line`);
+
+        const replayedTerm = new BundledTerminal({ cols: inferReplayCols(raw, wcwidth), rows: 24, scrollback: 100, allowProposedApi: true });
+        installOn(replayedTerm);
+        t.after(() => replayedTerm.dispose());
+        await writeAsync(replayedTerm, replayPayload(raw));
+        assert.deepEqual(
+            nonEmptyBufferLines(replayedTerm).map(l => l.text),
+            liveLines,
+            `${label}: replay at inferred 88 cols matches live verbatim`,
+        );
+    }
+
+    // Combined bare CR + shorter overwrite + CSI K + ICH stays exact (no inflation)
+    const crEraseIch = 'prompt$ echo ' + 'a'.repeat(65) + '\rprompt$ hi\x1b[K\x1b[2D' + '\x1b[1@x'.repeat(10) + '\r\n';
+    assert.equal(inferReplayCols(crEraseIch, wcwidth), 78, 'bare CR + shorter overwrite + CSI K + ICH stays 78');
+});
