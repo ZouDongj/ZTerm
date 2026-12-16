@@ -12,6 +12,11 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(test)]
+use crate::precise_timer::duration_to_relative_due_time_100ns;
+use crate::precise_timer::PreciseSleep;
+#[cfg(windows)]
+use crate::precise_timer::{WaitOutcome, WinCoalesceWaiter};
 use crate::update_release::{
     is_stable_tag, is_valid_tag, rate_limit_error, resolve_latest_update_for_channel,
     resolve_release_asset_for_channel, version_newer_checked, ReleaseHttp, SetupAsset,
@@ -2202,8 +2207,15 @@ impl SshOutbox {
     }
 }
 
-fn flush_ssh_outbox(app: &AppHandle, tid: &str, outbox: &mut SshOutbox, flush_armed: &mut bool) {
+fn flush_ssh_outbox(
+    app: &AppHandle,
+    tid: &str,
+    outbox: &mut SshOutbox,
+    flush_sleep: &mut PreciseSleep,
+    flush_armed: &mut bool,
+) {
     *flush_armed = false;
+    flush_sleep.cancel();
     if let Some(data) = outbox.take() {
         let _ = app.emit("pty-output", json!({ "tabId": tid, "data": data }));
     }
@@ -2218,142 +2230,6 @@ const PTY_OUTBOX_HIGH_WATER_BYTES: usize = 512 * 1024;
 // unrelated; comparing their lengths can hold the second burst indefinitely.
 fn drain_pty_outbox(outbox: &mut Vec<u8>) -> Vec<u8> {
     std::mem::take(outbox)
-}
-
-/// Converts a positive duration into a negative 100-nanosecond relative due
-/// time for Win32 `SetWaitableTimer`. Rounds sub-100ns durations up so non-zero
-/// waits stay strictly negative (relative), and clamps before negation so
-/// arbitrarily large durations cannot overflow `i64`.
-#[cfg(any(windows, test))]
-fn duration_to_relative_due_time_100ns(d: std::time::Duration) -> i64 {
-    let ticks_u128 = d.as_nanos().saturating_add(99) / 100;
-    let clamped = ticks_u128.clamp(1, i64::MAX as u128) as i64;
-    -clamped
-}
-
-#[cfg(windows)]
-mod win_coalesce {
-    use super::duration_to_relative_due_time_100ns;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{
-        CancelWaitableTimer, CreateEventW, CreateWaitableTimerExW, CreateWaitableTimerW,
-        ResetEvent, SetEvent, SetWaitableTimer, WaitForMultipleObjects,
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET, INFINITE,
-        SYNCHRONIZATION_SYNCHRONIZE, TIMER_MODIFY_STATE,
-    };
-    use windows_core::PCWSTR;
-
-    /// Owned Win32 kernel synchronization handle closed automatically on drop.
-    struct WinHandle(HANDLE);
-
-    // SAFETY: Win32 Event and WaitableTimer kernel handles are safe to share
-    // and signal/wait across threads; `CloseHandle` executes exclusively in
-    // `Drop::drop(&mut self)` once all references have been released.
-    unsafe impl Send for WinHandle {}
-    unsafe impl Sync for WinHandle {}
-
-    impl Drop for WinHandle {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                // SAFETY: `self.0` is a valid owned kernel handle and `Drop`
-                // runs once with unique `&mut self` access.
-                let _ = unsafe { CloseHandle(self.0) };
-            }
-        }
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum WaitOutcome {
-        Woken,
-        TimedOut,
-        Failed,
-    }
-
-    /// High-resolution coalescing waiter for Windows local PTY outboxes.
-    ///
-    /// `parking_lot::Condvar::wait_until` backs onto Win32 `WaitOnAddress`,
-    /// whose timeout snaps to the ~15.6 ms system clock tick unless system
-    /// timer resolution has been raised. Pairing a high-resolution waitable
-    /// timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, falling back to a
-    /// standard waitable timer on pre-Win10-1803 builds) with a manual-reset
-    /// wake event preserves ~4 ms coalescing latency while waking in
-    /// sub-millisecond time when the outbox hits `flush_threshold` or `finish()`.
-    pub(super) struct WinCoalesceWaiter {
-        wake_event: WinHandle,
-        timer: WinHandle,
-    }
-
-    impl WinCoalesceWaiter {
-        pub(super) fn new() -> Option<Self> {
-            // SAFETY: NULL security attributes and unnamed timer create a
-            // private anonymous kernel timer owned by this struct.
-            let timer_handle = unsafe {
-                CreateWaitableTimerExW(
-                    None,
-                    PCWSTR::null(),
-                    CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                    SYNCHRONIZATION_SYNCHRONIZE.0 | TIMER_MODIFY_STATE.0,
-                )
-                .or_else(|_| CreateWaitableTimerW(None, true, PCWSTR::null()))
-            }
-            .ok()?;
-            // Wrap immediately so any later failure still closes the timer handle.
-            let timer = WinHandle(timer_handle);
-
-            // SAFETY: NULL security attributes and unnamed manual-reset event
-            // create a private anonymous kernel event owned by this struct.
-            let event_handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
-            let wake_event = WinHandle(event_handle);
-
-            Some(Self { wake_event, timer })
-        }
-
-        /// Signal the manual-reset wake event. Callers must hold the outbox
-        /// mutex so every transition to `finished` or `>= flush_threshold` is
-        /// strictly ordered with `reset_wake()` and cannot be lost.
-        pub(super) fn signal_wake(&self) {
-            // SAFETY: `self.wake_event.0` is a live Event handle for `&self`.
-            let _ = unsafe { SetEvent(self.wake_event.0) };
-        }
-
-        /// Clear the wake event before releasing the outbox mutex to wait.
-        /// Callers must hold the outbox mutex after checking the wait predicate.
-        pub(super) fn reset_wake(&self) -> bool {
-            // SAFETY: `self.wake_event.0` is a live Event handle for `&self`.
-            unsafe { ResetEvent(self.wake_event.0) }.is_ok()
-        }
-
-        /// Arm the one-shot timer for `remaining` and block until either
-        /// `wake_event` is signaled or the timer expires. Called unlocked by
-        /// the single consumer thread.
-        pub(super) fn wait_for(&self, remaining: std::time::Duration) -> WaitOutcome {
-            let due_time = duration_to_relative_due_time_100ns(remaining);
-            // SAFETY: `self.timer.0` is a live WaitableTimer handle and
-            // `due_time` points to a valid stack `i64` for the duration of the call.
-            if unsafe { SetWaitableTimer(self.timer.0, &due_time, 0, None, None, false) }.is_err() {
-                return WaitOutcome::Failed;
-            }
-
-            // Place `wake_event` at index 0: when both handles are signaled,
-            // `WaitForMultipleObjects` returns the lowest index.
-            let handles = [self.wake_event.0, self.timer.0];
-            // SAFETY: Both handles stay live for the full borrow of `&self`.
-            let res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-            if res == WAIT_OBJECT_0 {
-                // Cancel the still-armed timer so it does not fire needlessly
-                // after an early threshold/EOF wake.
-                // SAFETY: `self.timer.0` is a live WaitableTimer handle.
-                let _ = unsafe { CancelWaitableTimer(self.timer.0) };
-                WaitOutcome::Woken
-            } else if res.0 == WAIT_OBJECT_0.0 + 1 {
-                WaitOutcome::TimedOut
-            } else {
-                // SAFETY: `self.timer.0` is a live WaitableTimer handle.
-                let _ = unsafe { CancelWaitableTimer(self.timer.0) };
-                WaitOutcome::Failed
-            }
-        }
-    }
 }
 
 struct LocalPtyOutboxState {
@@ -2376,7 +2252,7 @@ struct LocalPtyOutbox {
     #[cfg(test)]
     coalesce_wait_entered: parking_lot::Condvar,
     #[cfg(windows)]
-    coalesce_waiter: Option<win_coalesce::WinCoalesceWaiter>,
+    coalesce_waiter: Option<WinCoalesceWaiter>,
     flush_ms: u64,
     flush_threshold: usize,
     high_water: usize,
@@ -2399,7 +2275,7 @@ impl LocalPtyOutbox {
             coalesce_wait_entered: parking_lot::Condvar::new(),
             #[cfg(windows)]
             coalesce_waiter: if flush_ms > 0 {
-                win_coalesce::WinCoalesceWaiter::new()
+                WinCoalesceWaiter::new()
             } else {
                 None
             },
@@ -2482,9 +2358,9 @@ impl LocalPtyOutbox {
                 }
                 let outcome = parking_lot::MutexGuard::unlocked(st, || waiter.wait_for(remaining));
                 match outcome {
-                    win_coalesce::WaitOutcome::TimedOut => break,
-                    win_coalesce::WaitOutcome::Woken => {}
-                    win_coalesce::WaitOutcome::Failed => {
+                    WaitOutcome::TimedOut => break,
+                    WaitOutcome::Woken => {}
+                    WaitOutcome::Failed => {
                         if !st.finished
                             && st.buf.len() < self.flush_threshold
                             && self.data_ready.wait_until(st, deadline).timed_out()
@@ -5180,15 +5056,17 @@ pub async fn ssh_connect(
         let mut login_retire_fired = false;
         let mut ssh_outbox = SshOutbox::new(ssh_flush_interval_ms(), SSH_OUTBOX_MAX_BYTES);
         // Same anti-spin latch discipline as login_retire_timeout above (issue #15):
-        // keep flush_armed false when idle so the pinned sleep is never polled
-        // once fired, and reset it only when new output arms a coalescing window.
-        let flush_sleep = tokio::time::sleep(std::time::Duration::ZERO);
-        tokio::pin!(flush_sleep);
+        // keep flush_armed false when idle so the sleep is never polled once
+        // fired, and reset it only when new output arms a coalescing window.
+        // PreciseSleep uses Windows high-resolution waitable timers so the 4ms
+        // window avoids Tokio IOCP's ~15.6ms system tick quantization without
+        // raising timer resolution (issue #105).
+        let mut flush_sleep = PreciseSleep::new_disarmed();
         let mut flush_armed = false;
         loop {
             tokio::select! {
                 _ = &mut flush_sleep, if flush_armed => {
-                    flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_armed);
+                    flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
                 }
                 _ = &mut login_retire_timeout, if !login_retire_fired => {
                     login_retire_fired = true;
@@ -5257,17 +5135,18 @@ pub async fn ssh_connect(
                             match ssh_outbox.push(&text, flush_armed) {
                                 SshOutboxAction::None => {}
                                 SshOutboxAction::ArmTimer(delay) => {
-                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + delay);
+                                    flush_sleep.reset(std::time::Instant::now() + delay);
                                     flush_armed = true;
                                 }
                                 SshOutboxAction::FlushNow(data) => {
                                     flush_armed = false;
+                                    flush_sleep.cancel();
                                     let _ = app2.emit("pty-output", json!({ "tabId": tid, "data": data }));
                                 }
                             }
                         }
                         Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) => {
-                            flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_armed);
+                            flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
                             let path = if matches!(msg, Some(russh::ChannelMsg::Eof)) {
                                 "channel-eof"
                             } else {
@@ -5279,7 +5158,7 @@ pub async fn ssh_connect(
                             break;
                         }
                         None => {
-                            flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_armed);
+                            flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
                             wrapper_session_ended_reader
                                 .store(true, std::sync::atomic::Ordering::SeqCst);
                             emit_ssh_disconnected(&app2, &tid, Some(&rid), Some("session-ended"), &reason_reader, &announced_reader);
@@ -5292,7 +5171,7 @@ pub async fn ssh_connect(
                     if let Some((cols, rows)) = resize {
                         let _ = channel.window_change(cols as u32, rows as u32, 0, 0).await;
                     } else {
-                        flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_armed);
+                        flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
                         break; // channel closed
                     }
                 }
@@ -14441,8 +14320,7 @@ mod tests {
         let first_flushed = Arc::new(tokio::sync::Notify::new());
         let first_flushed_sender = Arc::clone(&first_flushed);
         let mut outbox = SshOutbox::new(4, 10);
-        let flush_sleep = tokio::time::sleep(std::time::Duration::ZERO);
-        tokio::pin!(flush_sleep);
+        let mut flush_sleep = PreciseSleep::new_disarmed();
         let mut flush_armed = false;
         let mut events: Vec<String> = Vec::new();
 
@@ -14451,12 +14329,12 @@ mod tests {
         tx.send(Some("c")).await.unwrap();
         // Wait for the first coalesced timer flush, dwell idle to prove the
         // disarmed sleep never re-fires, trigger a max_bytes FlushNow that must
-        // disarm an active timer, then send a trailing chunk + EOF.
+        // disarm and cancel an active timer, then send a trailing chunk + EOF.
         let sender = tokio::spawn(async move {
             first_flushed_sender.notified().await;
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             tx.send(Some("1234")).await.unwrap();
-            tx.send(Some("567890")).await.unwrap(); // hits max_bytes=10 -> FlushNow disarms timer
+            tx.send(Some("567890")).await.unwrap(); // hits max_bytes=10 -> FlushNow cancels timer
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             tx.send(Some("tail")).await.unwrap();
             tx.send(None).await.unwrap();
@@ -14467,6 +14345,7 @@ mod tests {
             tokio::select! {
                 _ = &mut flush_sleep, if flush_armed => {
                     flush_armed = false;
+                    flush_sleep.cancel();
                     timer_fires += 1;
                     if let Some(data) = outbox.take() {
                         events.push(format!("out:{data}"));
@@ -14481,16 +14360,18 @@ mod tests {
                             match outbox.push(chunk, flush_armed) {
                                 SshOutboxAction::None => {}
                                 SshOutboxAction::ArmTimer(delay) => {
-                                    flush_sleep.as_mut().reset(tokio::time::Instant::now() + delay);
+                                    flush_sleep.reset(std::time::Instant::now() + delay);
                                     flush_armed = true;
                                 }
                                 SshOutboxAction::FlushNow(data) => {
                                     flush_armed = false;
+                                    flush_sleep.cancel();
                                     events.push(format!("out:{data}"));
                                 }
                             }
                         }
                         Some(None) | None => {
+                            flush_sleep.cancel();
                             if let Some(data) = outbox.take() {
                                 events.push(format!("out:{data}"));
                             }
@@ -14504,7 +14385,7 @@ mod tests {
         sender.await.unwrap();
         assert_eq!(
             timer_fires, 1,
-            "idle periods and max_bytes FlushNow must not re-fire the pinned sleep"
+            "idle periods and max_bytes FlushNow must not re-fire flush_sleep"
         );
         assert_eq!(
             events,

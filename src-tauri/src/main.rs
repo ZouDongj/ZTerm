@@ -5,6 +5,7 @@
 
 mod background_e2e;
 mod execution_trust;
+mod precise_timer;
 mod system_animation;
 mod update_http;
 mod update_release;
