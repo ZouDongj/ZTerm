@@ -169,6 +169,9 @@
     let lastCleanBaseGlyph = null;
     let lastCleanBaseRect = null;
     let lastCleanBufferState = null;
+    let lastObservedBufType = null;
+    let lastObservedViewportY = null;
+    let inRenderRows = false;
 
     function invalidateCleanBase() {
       cleanBaseReady = false;
@@ -188,6 +191,12 @@
         cols: finite(terminal.cols, 0),
         rows: finite(terminal.rows, 0),
       };
+    }
+
+    function syncObservedViewport() {
+      const active = terminal.buffer?.active;
+      lastObservedBufType = active?.type || 'normal';
+      lastObservedViewportY = finite(active?.viewportY, terminal._core?.buffer?.ydisp);
     }
 
     function canUseRenderDebouncer() {
@@ -887,7 +896,7 @@
       instrumentation.softwareCaret = { active: false, reason };
       clearSoftwareVisual();
       syncIdleTextarea();
-      scheduleContinuation();
+      if (!inRenderRows) scheduleContinuation();
     }
 
     function rgbAttribute(value) {
@@ -1200,6 +1209,31 @@
       instrumentation.drawTimestamps.push(clock());
       trim(instrumentation.drawTimestamps, MAX_TIMESTAMPS);
 
+      const currentBuf = bufferGeometrySnapshot();
+      const viewportScrolled = lastObservedBufType !== null
+        && Number.isFinite(lastObservedViewportY)
+        && Number.isFinite(currentBuf.viewportY)
+        && currentBuf.type === lastObservedBufType
+        && currentBuf.viewportY !== lastObservedViewportY;
+      lastObservedBufType = currentBuf.type;
+      lastObservedViewportY = currentBuf.viewportY;
+      if (viewportScrolled) {
+        // Mouse-wheel, scrollbar, and touch scrolling update viewportY via
+        // BufferService.scrollLines(..., suppressScrollEvent: true) without
+        // emitting terminal.onScroll. Invalidate software-caret ownership and
+        // snap the cursor motion anchor on this same frame before drawing.
+        inRenderRows = true;
+        try {
+          softwareCaretPort.invalidate('scroll');
+        } finally {
+          inRenderRows = false;
+        }
+        invalidateCleanBase();
+        snapBeforeNextDraw = true;
+        diagnostic.held = false;
+        motion.animating = false;
+      }
+
       const cursorBeforeBase = readCursor();
       const ownsCursor = enabled && cursorBeforeBase.drawable;
       const coreService = renderer._coreService;
@@ -1223,7 +1257,6 @@
       const targetSame = lastTarget !== null
         && cursorBeforeBase.x === lastTarget.x
         && cursorBeforeBase.y === lastTarget.y;
-      const currentBuf = bufferGeometrySnapshot();
       const bufferSame = lastCleanBufferState !== null
         && currentBuf.active === lastCleanBufferState.active
         && currentBuf.coreActive === lastCleanBufferState.coreActive
@@ -1419,8 +1452,8 @@
       }
     };
 
-    addSubscription(terminal.onScroll?.(function () { softwareCaretPort.invalidate('scroll'); requestSnap(); }));
-    addSubscription(terminal.onResize?.(function () { softwareCaretPort.invalidate('resize'); requestSnap(); }));
+    addSubscription(terminal.onScroll?.(function () { syncObservedViewport(); softwareCaretPort.invalidate('scroll'); requestSnap(); }));
+    addSubscription(terminal.onResize?.(function () { syncObservedViewport(); softwareCaretPort.invalidate('resize'); requestSnap(); }));
     addDomSubscription(terminal.element, 'focusin', requestSnap);
     addDomSubscription(terminal.element, 'focusout', requestSnap);
     if (mediaQuery?.addEventListener) {
@@ -2177,6 +2210,9 @@
       dispose() {
         if (disposed) return;
         disposed = true;
+        lastObservedBufType = null;
+        lastObservedViewportY = null;
+        inRenderRows = false;
         cancelContinuation();
         cancelBlinkHoldTimer();
         postParse?.reset('dispose');
