@@ -6,27 +6,76 @@
   /* The app is dark-only; keep native form controls/scrollbars dark even
      when Windows is in light app mode. */
   color-scheme:dark;
-  --accent-rgb:97,175,239;--accent:rgb(var(--accent-rgb));--accent-contrast:#10161d;--term-bg:#282c34;
-  --titlebar-h:46px;
-  /* Text ladder: pure white never used; 92/62/40 keeps a calm hierarchy */
-  --t1:rgba(255,255,255,.92);--t2:rgba(255,255,255,.62);--t3:rgba(255,255,255,.40);
-  --text-1:var(--t1);--text-2:var(--t2);--text-3:var(--t3);
+
+  /* Text ladder (pure white never used; D8 lifts tertiary text from .40 to .47) */
+  --text-1:rgba(255,255,255,.92);--text-2:rgba(255,255,255,.62);--text-3:rgba(255,255,255,.47);
+  --text-accent:#9cc8ee;--text-accent-bright:#b8d9f5;--text-accent-strong:#cfe4fb;
+  --text-danger:#f19b92;--text-danger-soft:#f2b8b5;--text-danger-strong:#eed2d0;
+
+  /* Accent (user-configurable via --accent-rgb) + three tonal stops + focus ring */
+  --accent-rgb:97,175,239;--accent:rgb(var(--accent-rgb));--accent-contrast:#10161d;
+  --accent-soft:rgba(var(--accent-rgb),.12);--accent-tonal:rgba(var(--accent-rgb),.16);
+  --accent-strong:rgba(var(--accent-rgb),.24);--accent-ring:rgba(var(--accent-rgb),.5);
+
+  /* Status & window chrome */
+  --status-ok:#6ccb5f;--status-ok-alt:#7dd58a;--status-idle:#8a8f99;
+  --status-error:#ff6b60;--status-warn:#ffb74d;--danger-bg:rgba(242,184,181,.18);
+  --win-close-hover:#c42b1c;--win-close-press:#a02015;
+
+  /* Surface ladder */
+  --term-bg:#282c34;                   /* follows active terminal scheme (JS inline override) */
+  --surface-pane:var(--term-bg);
+  --surface-float:rgba(43,46,54,.66);  /* L2 acrylic, paired with --blur-acrylic */
+  --surface-dialog:rgba(22,25,31,.94); /* dialogs and large panels (readability first) */
+  --surface-settings:rgba(30,35,45,.94);
+  --surface-win:#12141b;               /* opaque fallbacks: badges, menus outside the material */
+  --surface-card:rgba(255,255,255,.028); /* cards inside the settings surface */
+  --scrim:rgba(0,0,0,.44);
+
+  /* Stroke, fill & unified field system */
   --stroke:rgba(255,255,255,.085);--stroke-soft:rgba(255,255,255,.055);
-  --fill-hover:rgba(255,255,255,.055);--fill-press:rgba(255,255,255,.03);
-  --acrylic:rgba(43,46,54,.66);
-  --surface-win:#12141b;      /* opaque fallbacks: badges, menus outside the material */
-  --surface-float:rgba(30,33,41,.88); /* dialogs and large panels (readability first) */
-  --surface-card:rgba(255,255,255,.028); /* cards inside the settings glass */
-  /* One field system for settings controls and dialog forms. */
+  --fill-hover:rgba(255,255,255,.055);--fill-press:rgba(255,255,255,.03);--fill-active:rgba(255,255,255,.09);
+  --hairline:linear-gradient(180deg,rgba(255,255,255,.10),rgba(255,255,255,.02) 55%,rgba(255,255,255,0));
   --field-bg:rgba(255,255,255,.06);
   --field-radius:9px;
   --field-height:34px;
   --field-font-size:14px;
   --field-pad:0 11px;
   --field-focus:inset 0 0 0 2px rgba(var(--accent-rgb),.55);
+
+  /* Typography */
+  --font-ui:"JetBrainsMonoNL NF","HarmonyOS Sans SC",monospace,system-ui,sans-serif;
+  --font-mono:"Cascadia Code",Consolas,monospace;
+  --fs-10:10px;--fs-11:11px;--fs-12:12px;--fs-13:13px;--fs-14:14px;--fs-16:16px;--fs-18:18px;
+  --fw-regular:400;--fw-medium:500;--fw-semibold:600;
+
+  /* Spacing (4px base) */
+  --sp-1:4px;--sp-2:8px;--sp-3:12px;--sp-4:16px;--sp-5:20px;--sp-6:24px;--sp-8:32px;
+
+  /* Radii */
+  --r-xs:4px;--r-s:6px;--r-m:8px;--r-field:9px;--r-l:12px;--r-xl:14px;
+
+  /* Shadows & blur (D3: shared acrylic blur token; settings surface has no blur) */
   --shadow-pane:0 14px 34px -10px rgba(2,4,10,.45);
   --shadow-float:0 18px 44px rgba(0,0,0,.46),0 3px 10px rgba(0,0,0,.32);
-  --ease:cubic-bezier(.2,.8,.3,1);
+  --shadow-dialog:0 34px 90px rgba(0,0,0,.6),0 18px 44px rgba(0,0,0,.3);
+  --shadow-settings:0 24px 60px -12px rgba(0,0,0,.62),0 2px 10px rgba(0,0,0,.35);
+  --blur-acrylic:blur(26px) saturate(1.45);
+  --blur-dialog:blur(32px) saturate(1.5);
+
+  /* Motion */
+  --ease:cubic-bezier(.2,.8,.3,1);--ease-out:cubic-bezier(.05,.7,.1,1);
+  --dur-hover:.06s;--dur-fast:.13s;--dur-base:.2s;--dur-exit:.15s;--dur-strip:.18s;--dur-dock:.18s;
+
+  /* Layout */
+  --titlebar-h:46px;--tab-h:28px;--statusbar-h:26px;--pane-header-h:30px;
+  --row-h:58px;--settings-row-h:60px;
+
+  /* Legacy token bridges */
+  --t1:var(--text-1);
+  --t2:var(--text-2);
+  --t3:var(--text-3);
+  --acrylic:var(--surface-float);
 }
 @property --transfer-progress{
   syntax:'<number>';
@@ -116,11 +165,15 @@ body.no-animations .startup-splash.leaving{transition:none}
 body.no-animations .startup-splash .startup-logo{animation:none}
 body.no-animations .startup-splash .cell{transition:none}
 
-/* Animations toggle */
+/* Animations toggle (in-app setting + OS reduced-motion bridge via ZTermReducedMotion) */
 .window.no-animations *,
 .window.no-animations *::before,
-.window.no-animations *::after{transition:none!important;animation:none!important}
-.window.no-animations.win-in{animation:none!important}
+.window.no-animations *::after,
+body.reduced-motion *,
+body.reduced-motion *::before,
+body.reduced-motion *::after{transition:none!important;animation:none!important}
+.window.no-animations.win-in,
+body.reduced-motion .window.win-in{animation:none!important}
 
 /* Titlebar (transparent: the window material shows through). 46px = the
    original 38px band plus the 8px gap the pane used to sit below it: the
@@ -151,7 +204,7 @@ body.no-animations .startup-splash .cell{transition:none}
    overflow, scrolling via the arrows/wheel instead of pinning equal widths.
    Widths change instantly, never through a transition (layout-animation
    stalls the WebView2 pump — see .tab-exit). */
-.tab{display:flex;align-items:center;gap:7px;padding:5px 12px;font-size:12.5px;color:var(--text-2);cursor:pointer;border-radius:12px;transition:background 0.12s,color 0.12s;white-space:nowrap;height:28px;min-width:110px;max-width:240px;-webkit-app-region:no-drag;user-select:none}/* min-width mirrors TAB_CONTENT_MIN, max-width mirrors TAB_MAX_WIDTH in tabstrip-layout.js — the sparse flip is decided from these measured content widths */
+.tab{display:flex;align-items:center;gap:7px;padding:5px 12px;font-size:13px;color:var(--text-2);cursor:pointer;border-radius:12px;transition:background 0.12s,color 0.12s;white-space:nowrap;height:28px;min-width:110px;max-width:240px;-webkit-app-region:no-drag;user-select:none}/* min-width mirrors TAB_CONTENT_MIN, max-width mirrors TAB_MAX_WIDTH in tabstrip-layout.js — the sparse flip is decided from these measured content widths */
 #tabbar.tabbar-sharing .tab,#tabbar.tabbar-overflow .tab{flex:0 0 auto;min-width:0;max-width:none}
 #tabbar.tabbar-overflow .tab{width:100px}/* mirrors TAB_MIN_WIDTH in tabstrip-layout.js; keeps default overflow tabs at 100px before inline pinning runs (render() restores scrollLeft after _relayout) */
 #tabbar.tabbar-adaptive .tab,#tabbar.tabbar-adaptive.tabbar-overflow .tab{flex:0 0 auto;width:auto;min-width:72px;max-width:240px}/* mirrors TAB_ADAPTIVE_MIN and TAB_MAX_WIDTH in tabstrip-layout.js; keeps short titles compact and prevents equal-width pinning in adaptive overflow */
@@ -186,7 +239,8 @@ body.no-animations .startup-splash .cell{transition:none}
    the active tab never carries it (switchTo consumes the flag). */
 .tab-icon.bg-unread{background:rgb(var(--accent-rgb))}
 @keyframes status-spin{to{transform:rotate(360deg)}}
-.tab-close{font-size:13px;line-height:1;color:var(--text-3);cursor:pointer;opacity:0;pointer-events:none;transition:opacity 0.12s,color 0.12s;flex-shrink:0}
+.tab-close{display:inline-flex;align-items:center;justify-content:center;flex:none;width:16px;height:16px;border-radius:5px;font-size:0;line-height:1;color:var(--text-3);cursor:pointer;opacity:0;pointer-events:none;transition:opacity 0.12s,color 0.12s,background-color 0.12s}
+.tab-close > svg{display:block;width:14px;height:14px}
 /* Pin the trailing action group (reconnect + close) to the tab's trailing
    edge: the auto margin absorbs any free width (min-width and expanded
    states), so the close button rests at the edge like WT/Chrome instead of
@@ -196,7 +250,7 @@ body.no-animations .startup-splash .cell{transition:none}
    than the .tab button reset's margin:0. */
 .tab .tab-name + button{margin-left:auto}
 .tab:hover .tab-close,.tab.active .tab-close,.tab-close:focus-visible{opacity:0.7;pointer-events:auto}
-.tab-close:hover{opacity:1!important;color:#f19b92}
+.tab-close:hover{opacity:1!important;color:#f19b92;background:rgba(255,255,255,.08)}
 /* ── Tab drag-to-split ── */
 .tab.dragging{opacity:0.35}
 /* While dragging: global grabbing cursor + suppress hover/selection on other elements */
@@ -212,7 +266,7 @@ body.tab-dragging{user-select:none}
 .tab.drag-over-left{box-shadow:inset 2px 0 0 0 rgba(var(--accent-rgb),0.6)}
 .tab.drag-over-right{box-shadow:inset -2px 0 0 0 rgba(var(--accent-rgb),0.6)}
 .tab-rename-input{background:rgba(var(--accent-rgb),0.1);border:1px solid rgba(var(--accent-rgb),0.35);border-radius:6px;padding:2px 6px;color:var(--text-1);font-size:13px;font-family:inherit;outline:none;width:110px}
-.tab-context-menu{position:fixed;background:var(--acrylic);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:blur(26px) saturate(1.45);backdrop-filter:blur(26px) saturate(1.45);z-index:200;overflow:hidden;min-width:180px;padding:4px;user-select:none}
+.tab-context-menu{position:fixed;background:var(--acrylic);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);z-index:200;overflow:hidden;min-width:180px;padding:4px;user-select:none}
 .tab-context-item{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:8px 12px;font-size:12px;color:var(--text-2);cursor:pointer;border-radius:8px;transition:background 0.12s}
 .tab-context-item:hover{background:rgba(var(--accent-rgb),0.14);color:var(--text-1)}
 /* Shared menu item states (app-context-menu / tab-context-menu): disabled
@@ -245,17 +299,23 @@ body.tab-dragging{user-select:none}
 .drop-zone .zone-right{top:0;right:0;bottom:0;width:30%;background:linear-gradient(270deg,rgba(var(--accent-rgb),0.28),transparent)}
 .drop-zone .zone-top{top:0;left:0;right:0;height:30%;background:linear-gradient(180deg,rgba(var(--accent-rgb),0.28),transparent)}
 .drop-zone .zone-bottom{bottom:0;left:0;right:0;height:30%;background:linear-gradient(0deg,rgba(var(--accent-rgb),0.28),transparent)}
-.tab-reconnect{font-size:12px;cursor:pointer;color:#ffb74d;opacity:0;pointer-events:none;transition:opacity 0.12s,color 0.12s;flex-shrink:0}
-.tab:hover .tab-reconnect,.tab.active .tab-reconnect,.tab-reconnect:focus-visible{opacity:0.7;pointer-events:auto}
-.tab-reconnect:hover{opacity:1!important}
+/* Reconnect micro-icons: 16x16 box, optically aligned to .tab-close (14px X)
+   via 11px / stroke-width 2.6 on the 24-grid rotate-cw path. The busy spinner
+   always carries .tab-reconnect too, so base box/SVG/focus-ring rules cascade
+   to it without duplicating busy selectors. */
+.tab-reconnect{display:inline-flex;align-items:center;justify-content:center;flex:none;width:16px;height:16px;border-radius:5px;font-size:0;cursor:pointer;color:#ffb74d;opacity:0;pointer-events:none;transition:opacity 0.12s,color 0.12s,background-color 0.12s}
+.tab:hover .tab-reconnect,.tab.active .tab-reconnect,.tab-reconnect:focus-visible{opacity:0.8;pointer-events:auto}
+.tab-reconnect:hover{opacity:1!important;background:rgba(255,255,255,.08)}
 /* Manual reconnect affordance (connected tabs). Same stable-slot contract as
    .tab-reconnect: the slot is always reserved, hover/focus reveals it by
    opacity only — the earlier zero-width-to-20px max-width hover animation
    reflowed the whole tab bar per frame and fed an event→layout→event loop
    that could pin the main thread. Never animate layout here. */
-.tab-reconnect-normal{font-size:12px;cursor:pointer;color:var(--text-2);opacity:0;pointer-events:none;transition:opacity 0.12s,color 0.12s;flex-shrink:0}
-.tab:hover .tab-reconnect-normal,.tab-reconnect-normal:focus-visible{opacity:0.5;pointer-events:auto}
-.tab-reconnect-normal:hover{opacity:1!important;color:rgb(var(--accent-rgb))}
+.tab-reconnect-normal{display:inline-flex;align-items:center;justify-content:center;flex:none;width:16px;height:16px;border-radius:5px;font-size:0;cursor:pointer;color:var(--text-2);opacity:0;pointer-events:none;transition:opacity 0.12s,color 0.12s,background-color 0.12s}
+.tab:hover .tab-reconnect-normal,.tab-reconnect-normal:focus-visible{opacity:0.8;pointer-events:auto}
+.tab-reconnect-normal:hover{opacity:1!important;color:rgb(var(--accent-rgb));background:rgba(255,255,255,.08)}
+.tab-reconnect > svg,.tab-reconnect-normal > svg{display:block;width:11px;height:11px}
+.tab-reconnect > svg *,.tab-reconnect-normal > svg *{stroke-width:2.6}
 /* The busy spinner hides unless the tab is hovered or the button is
    keyboard-focused: the connecting state is already carried by the left
    status dot, so .tab.active alone must not reveal it. It stays inert in
@@ -270,7 +330,8 @@ body.tab-dragging{user-select:none}
    opacity only — never animate layout here (see the max-width reflow
    note above). */
 .tab-reconnect-busy,.tab.active .tab-reconnect-busy{opacity:0!important;pointer-events:none}
-.tab:hover .tab-reconnect-busy,.tab-reconnect-busy:focus-visible{opacity:0.72!important;pointer-events:none}
+.tab:hover .tab-reconnect-busy,.tab-reconnect-busy:focus-visible{opacity:0.8!important;pointer-events:none}
+.tab-reconnect:focus-visible,.tab-reconnect-normal:focus-visible,.tab-close:focus-visible{outline:none;box-shadow:0 0 0 2px var(--accent-ring)}
 /* transition must stay off transform: closeTab holds a WAAPI slide on this
    button while the dying tab's slot fades, and cancelling that hold must land
    on the same frame the slot collapses — `all` would glide the reset. */
@@ -338,7 +399,7 @@ body.hide-statusbar .main{margin-bottom:12px}
 .split-spanner.drop-zone.h::after{width:80px;height:4px}
 .split-spanner.drop-highlight::after{background:rgb(var(--accent-rgb));width:4px;height:80px}
 .split-spanner.drop-highlight.h::after{width:80px;height:4px}
-.pane-header{height:30px;display:flex;align-items:center;padding:0 10px;gap:7px;font-size:10.5px;color:var(--text-2);font-weight:500;flex-shrink:0;background:transparent;cursor:move;user-select:none}
+.pane-header{height:30px;display:flex;align-items:center;padding:0 10px;gap:7px;font-size:11px;color:var(--text-2);font-weight:500;flex-shrink:0;background:transparent;cursor:move;user-select:none}
 .pane-header .label{flex:1;display:flex;align-items:center;gap:6px}
 .pane-header .dot{width:7px;height:7px;border-radius:50%}
 .pane-header .dot.local{background:#7dd58a}
@@ -370,16 +431,16 @@ body.hide-statusbar .main{margin-bottom:12px}
 .pane-drop-zone.drag-over{background:transparent;border:none}
 .drop-hint{position:fixed;z-index:9997;pointer-events:none;border-radius:8px;background:rgba(var(--accent-rgb),0.09);box-shadow:inset 0 0 0 1.5px rgba(var(--accent-rgb),0.55),0 0 30px rgba(var(--accent-rgb),0.2),inset 0 1px 0 rgba(255,255,255,0.1);opacity:0;transition:left 0.18s var(--ease),top 0.18s var(--ease),width 0.18s var(--ease),height 0.18s var(--ease),opacity 0.13s}
 .drop-hint.show{opacity:1}
-.drop-hint .dh{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);display:flex;align-items:center;gap:7px;height:26px;padding:0 10px;border-radius:8px;background:rgba(13,16,23,0.8);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);box-shadow:inset 0 0 0 1px rgba(255,255,255,0.08),0 4px 14px rgba(0,0,0,0.35);font-size:11px;color:var(--t2);white-space:nowrap;max-width:calc(100% - 16px);overflow:hidden}
+.drop-hint .dh{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);display:flex;align-items:center;gap:7px;height:26px;padding:0 10px;border-radius:8px;background:rgba(13,16,23,0.8);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);box-shadow:inset 0 0 0 1px rgba(255,255,255,0.08),0 4px 14px rgba(0,0,0,0.35);font-size:11px;color:var(--t2);white-space:nowrap;max-width:calc(100% - 16px);overflow:hidden}
 .drop-hint .dh-dot{width:6px;height:6px;border-radius:50%;background:var(--accent-live,#61afef);box-shadow:0 0 8px rgba(var(--accent-rgb),0.7);flex:none}
 .drop-hint .dh-name{color:var(--t1);overflow:hidden;text-overflow:ellipsis;max-width:150px}
 .drop-hint .dh-action{font-weight:500;color:var(--t2);white-space:nowrap}
-.pane-drag-ghost{position:fixed;z-index:9999;pointer-events:none;background:rgba(15,19,27,0.88);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:5px 11px;font-size:11px;color:var(--t1);box-shadow:var(--shadow-float);opacity:0.94;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pane-drag-ghost{position:fixed;z-index:9999;pointer-events:none;background:rgba(15,19,27,0.88);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:5px 11px;font-size:11px;color:var(--t1);box-shadow:var(--shadow-float);opacity:0.94;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* Global grabbing cursor during drag (overrides the terminal's I-beam) */
 body.pane-dragging, body.pane-dragging *{cursor:grabbing!important}
 
 /* ── Search bar ── */
-.search-bar{position:absolute;top:8px;left:50%;width:min(520px,calc(100% - 24px));display:flex;align-items:center;gap:8px;padding:6px 10px 6px 12px;background:var(--acrylic);border-radius:9px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:blur(28px) saturate(1.5);backdrop-filter:blur(28px) saturate(1.5);z-index:15;opacity:0;pointer-events:none;transform:translateX(-50%) translateY(-4px);transition:opacity 0.2s,transform 0.2s}
+.search-bar{position:absolute;top:8px;left:50%;width:min(520px,calc(100% - 24px));display:flex;align-items:center;gap:8px;padding:6px 10px 6px 12px;background:var(--acrylic);border-radius:9px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);z-index:15;opacity:0;pointer-events:none;transform:translateX(-50%) translateY(-4px);transition:opacity 0.2s,transform 0.2s}
 .search-bar.open{opacity:1;pointer-events:auto;transform:translateX(-50%) translateY(0)}
 .search-bar input{background:transparent;border:none;color:var(--text-1);font-size:12px;font-family:inherit;outline:none;flex:1;min-width:0}
 .search-bar input:focus{box-shadow:none;background:transparent}
@@ -403,7 +464,7 @@ svg{vertical-align:-0.16em}
 
 /* Statusbar */
 /* Shared low-latency tooltip (native title attr has a ~1s OS delay) */
-.zt-tip{position:fixed;z-index:400;max-width:280px;padding:5px 9px;background:var(--surface-float);color:var(--text-1);font-size:12px;border-radius:8px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:blur(18px) saturate(1.3);backdrop-filter:blur(18px) saturate(1.3);pointer-events:none;opacity:0;transition:opacity 0.12s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.zt-tip{position:fixed;z-index:400;max-width:280px;padding:5px 9px;background:var(--surface-dialog);color:var(--text-1);font-size:12px;border-radius:8px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);pointer-events:none;opacity:0;transition:opacity 0.12s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .zt-tip.show{opacity:1}
 
 .statusbar{height:26px;background:transparent;display:flex;align-items:center;padding:0 14px;gap:16px;font-size:12px;color:var(--text-2);flex-shrink:0;overflow:hidden;transition:height 0.18s ease,opacity 0.15s ease;position:relative;z-index:12}
@@ -412,27 +473,24 @@ svg{vertical-align:-0.16em}
 body.hide-statusbar .statusbar{height:0;opacity:0;pointer-events:none}
 .statusbar span{display:flex;align-items:center;gap:5px}
 
-/* Scrollbar (from prototype) */
+/* Scrollbar (neutral low-contrast chrome; accent stays reserved for state/selection) */
 ::-webkit-scrollbar{width:6px;height:6px}
 ::-webkit-scrollbar-track{background:transparent}
-::-webkit-scrollbar-thumb{background:rgba(var(--accent-rgb),0.15);border-radius:3px}
-::-webkit-scrollbar-thumb:hover{background:rgba(var(--accent-rgb),0.3)}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:3px}
+::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.26)}
 ::-webkit-scrollbar-corner{background:transparent}
 
 /* ── Settings page ── */
-/* Settings is a large supporting surface, not a transient flyout: per the
-   Acrylic guidance it stays in the SAME material family as the window, rather
-   than introducing a second coloured desktop mesh. One neutral in-app tint +
-   blur + fine noise over the same opaque Ink material; a single faint neutral
-   specular is the only light, so the page reads as a frosted version of the
-   window. */
+/* Settings is a full-page supporting surface (terminal sits display:none behind
+   it), so no-op backdrop-filter is disabled while keeping the Ink tint, noise,
+   specular highlight, and elevation shadow. */
 .settings-pane{position:absolute;top:0;left:0;right:0;bottom:0;display:none;flex-direction:column;
   background:
     url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='120'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/></filter><rect width='120' height='120' filter='url(%23n)' opacity='.045'/></svg>") 0 0/120px 120px repeat,
     radial-gradient(90% 70% at 16% -10%,rgba(255,255,255,.045),transparent 62%),
-    rgba(30,35,45,.94);
-  -webkit-backdrop-filter:blur(40px) saturate(1.12) brightness(1.04);backdrop-filter:blur(40px) saturate(1.12) brightness(1.04);
-  box-shadow:0 24px 60px -12px rgba(0,0,0,.62),0 2px 10px rgba(0,0,0,.35);overflow:hidden;border-radius:12px}
+    var(--surface-settings);
+  -webkit-backdrop-filter:none;backdrop-filter:none;
+  box-shadow:var(--shadow-settings);overflow:hidden;border-radius:12px}
 .settings-pane.active{display:flex}
 .settings-header{height:46px;display:flex;align-items:center;padding:0 16px;gap:10px;flex-shrink:0}
 .settings-header .back-btn{width:30px;height:30px;border-radius:9px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--text-2);transition:background 0.12s,color 0.12s;background:none;border:none}
@@ -450,13 +508,13 @@ body.hide-statusbar .statusbar{height:0;opacity:0;pointer-events:none}
 .settings-content::-webkit-scrollbar{width:9px}
 .settings-content::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:99px;border:2px solid transparent;background-clip:content-box}
 .settings-content::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.24);background-clip:content-box}
-.settings-content h2{font-size:15px;color:var(--text-1);font-weight:600;margin-bottom:4px}
+.settings-content h2{font-size:16px;color:var(--text-1);font-weight:600;margin-bottom:4px}
 .settings-content .desc{font-size:12px;color:var(--text-2);margin-bottom:16px;line-height:1.5}
 .settings-page{display:none;max-width:900px;margin:0 auto;width:100%}
 .settings-page.active{display:block}
 
 /* Windows Terminal style setting cards */
-/* Type ladder: page h2 15/600 > row title 14/500 > section 12/600+tracking
+/* Type ladder: page h2 16/600 > row title 14/500 > section 12/600+tracking
    (structure layer) > desc 12/400. Section labels must read as grouping, not
    content: 12px + letter-spacing keeps them clearly below row titles. */
 .settings-section{font-size:12px;color:var(--text-3);font-weight:600;letter-spacing:0.06em;margin:30px 0 10px}
@@ -469,7 +527,7 @@ body.hide-statusbar .statusbar{height:0;opacity:0;pointer-events:none}
    card must read as a calm container, not a dense strip. Its top-lit hairline
    comes from the shared ::before rule. */
 .settings-card{position:relative;background:var(--surface-card);border-radius:14px;padding:6px 16px}
-.settings-row{display:flex;align-items:center;min-height:54px;padding:10px 0;gap:16px}
+.settings-row{display:flex;align-items:center;min-height:var(--settings-row-h);padding:14px 0;gap:16px}
 #shell-visibility-list .settings-row{height:48px;min-height:48px;padding:0}
 .settings-card-label{flex:1;min-width:0}
 .settings-card-title{font-size:14px;color:var(--text-1);font-weight:500;line-height:20px}
@@ -519,7 +577,7 @@ body.hide-statusbar .statusbar{height:0;opacity:0;pointer-events:none}
 /* Custom color picker */
 .color-picker-overlay{position:fixed;inset:0;z-index:300;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,0.44)}
 .color-picker-overlay.open{display:flex}
-.color-picker{position:relative;background:var(--acrylic);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:blur(26px) saturate(1.45);backdrop-filter:blur(26px) saturate(1.45);padding:16px;width:280px;animation:panelIn 0.2s cubic-bezier(0.05,0.7,0.1,1)}
+.color-picker{position:relative;background:var(--acrylic);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);padding:16px;width:280px;animation:panelIn 0.2s cubic-bezier(0.05,0.7,0.1,1)}
 .color-picker-canvas{width:100%;height:150px;border-radius:10px;cursor:crosshair;position:relative;margin-bottom:12px;background:linear-gradient(to right,#fff,transparent),linear-gradient(to top,#000,transparent)}
 .color-picker-canvas-dot{position:absolute;width:13px;height:13px;border:2px solid #fff;border-radius:50%;box-shadow:0 0 4px rgba(0,0,0,0.6);transform:translate(-50%,-50%);pointer-events:none}
 .color-picker-hue{width:100%;height:12px;border-radius:6px;cursor:pointer;position:relative;margin-bottom:12px;background:linear-gradient(to right,#f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00)}
@@ -531,11 +589,11 @@ body.hide-statusbar .statusbar{height:0;opacity:0;pointer-events:none}
 .color-picker-hex input{flex:1;background:rgba(255,255,255,0.045);border:1.5px solid transparent;border-radius:9px;padding:7px 10px;color:var(--text-1);font-size:12px;font-family:inherit;outline:none;transition:all 0.12s}
 .color-picker-hex input:focus{background:rgba(var(--accent-rgb),0.08);border-color:rgba(var(--accent-rgb),0.4)}
 .color-picker-actions{display:flex;gap:8px;justify-content:flex-end}
-.color-picker-actions button{padding:6px 14px;border-radius:14px;font-size:12px;cursor:pointer;border:none;font-family:inherit;transition:all 0.12s}
-.color-picker-cancel{background:transparent;color:var(--text-2)}
-.color-picker-cancel:hover{background:rgba(255,255,255,0.06)}
-.color-picker-ok{background:rgb(var(--accent-rgb));color:var(--accent-contrast);font-weight:600}
-.color-picker-ok:hover{filter:brightness(1.1)}
+.color-picker-actions button{height:30px;padding:0 14px;border-radius:var(--r-m);font-size:12px;cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;justify-content:center;transition:background-color 0.12s,color 0.12s,border-color 0.12s,filter 0.12s}
+.color-picker-cancel{background:rgba(255,255,255,.04);color:var(--text-2);border:1px solid rgba(255,255,255,.09)}
+.color-picker-cancel:hover{background:rgba(255,255,255,.08);color:var(--text-1);border-color:rgba(255,255,255,.15)}
+.color-picker-ok{background:var(--accent);color:var(--accent-contrast);border:1px solid transparent;font-weight:500;filter:none}
+.color-picker-ok:hover{background:var(--accent);color:var(--accent-contrast);filter:brightness(1.08)}
 
 /* Toggle switch */
 .toggle-row{display:flex;align-items:center;justify-content:space-between;padding:11px 0}
@@ -559,10 +617,8 @@ body.hide-statusbar .statusbar{height:0;opacity:0;pointer-events:none}
 .kb-table td{color:var(--text-2)}
 .kb-table td kbd{background:rgba(var(--accent-rgb),0.12);padding:3px 8px;border-radius:6px;color:#9cc8ee;font-family:inherit;font-size:11px}
 .kb-table tr:hover td{background:rgba(255,255,255,0.02)}
-.shortcut-edit-btn,.shortcut-reset-btn{font-size:11px;padding:3px 12px;border-radius:12px;background:transparent;border:1px solid rgba(var(--accent-rgb),0.3);color:var(--text-2);cursor:pointer;transition:all 0.12s}
-.shortcut-reset-btn{margin-left:6px;padding:3px 8px}
-.shortcut-edit-btn:hover,.shortcut-reset-btn:hover{background:rgba(var(--accent-rgb),0.1)}
-.shortcut-edit-btn.capturing{color:#8fc1ee;border-color:rgba(var(--accent-rgb),0.55);background:rgba(var(--accent-rgb),0.12)}
+/* .shortcut-edit-btn / .shortcut-reset-btn live right after .btn-outline below
+   because shortcuts.js attaches both classes (btn-outline + shortcut-*-btn). */
 
 /* About */
 .about-info{text-align:center;padding:20px 0}
@@ -580,7 +636,7 @@ body.hide-statusbar .statusbar{height:0;opacity:0;pointer-events:none}
 .menu-backdrop.open{display:block}
 /* Suppress hover on tabbar buttons while menu is open */
 body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none!important;color:var(--text-3)!important}
-.menu-popup{position:fixed;background:var(--acrylic);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:blur(26px) saturate(1.45);backdrop-filter:blur(26px) saturate(1.45);z-index:300;min-width:220px;padding:6px;opacity:0;pointer-events:none;transform:translateY(-6px);transition:opacity 0.13s ease,transform 0.13s ease;user-select:none}
+.menu-popup{position:fixed;background:var(--acrylic);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);z-index:300;min-width:220px;padding:6px;opacity:0;pointer-events:none;transform:translateY(-6px);transition:opacity 0.13s ease,transform 0.13s ease;user-select:none}
 .menu-popup.open{opacity:1;pointer-events:auto;transform:translateY(0)}
 .menu-item{display:flex;align-items:center;gap:12px;padding:8px 12px;font-size:14px;color:var(--text-2);cursor:pointer;border-radius:8px;transition:background 0.12s,color 0.12s;user-select:none}
 .menu-item:hover{background:rgba(var(--accent-rgb),0.14);color:var(--text-1)}
@@ -588,17 +644,17 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
 .menu-item.disabled:hover{background:none;color:var(--text-2)}
 .menu-icon{font-size:14px;width:16px;text-align:center;flex-shrink:0;line-height:1}
 .menu-label{flex:1;min-width:0;white-space:nowrap;font-weight:500}
-.menu-shortcut{font-size:10.5px;font-family:inherit;color:var(--text-2);background:rgba(255,255,255,0.05);padding:1px 5px;border-radius:4px;flex-shrink:0;line-height:1.4}
+.menu-shortcut{font-size:11px;font-family:inherit;color:var(--text-2);background:rgba(255,255,255,0.05);padding:1px 5px;border-radius:4px;flex-shrink:0;line-height:1.4}
 
 /* ── Overlay system ── */
 .overlay{position:fixed;inset:0;z-index:30;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,0.44)}
 .overlay.open{display:flex}
 .overlay-backdrop{position:absolute;inset:0}
 
-.panel{position:relative;background:rgba(22,25,31,0.94);border-radius:14px;box-shadow:0 34px 90px rgba(0,0,0,0.6),0 18px 44px rgba(0,0,0,0.3);-webkit-backdrop-filter:blur(32px) saturate(1.5);backdrop-filter:blur(32px) saturate(1.5);display:flex;flex-direction:column;overflow:hidden;animation:panelIn 0.2s cubic-bezier(0.05,0.7,0.1,1)}
+.panel{position:relative;background:var(--surface-dialog);border-radius:14px;box-shadow:var(--shadow-dialog);-webkit-backdrop-filter:var(--blur-dialog);backdrop-filter:var(--blur-dialog);display:flex;flex-direction:column;overflow:hidden;animation:panelIn 0.2s cubic-bezier(0.05,0.7,0.1,1)}
 @keyframes panelIn{from{opacity:0;transform:scale(0.97) translateY(-10px)}to{opacity:1;transform:scale(1) translateY(0)}}
 .panel-header{display:flex;align-items:center;gap:10px;height:46px;padding:0 14px;flex-shrink:0;user-select:none}
-.panel-header h3{font-size:12.5px;font-weight:600;color:var(--text-1)}
+.panel-header h3{font-size:13px;font-weight:600;color:var(--text-1)}
 .panel-header .spacer{flex:1}
 .panel-close{width:26px;height:26px;border-radius:7px;border:none;background:transparent;color:var(--text-3);cursor:pointer;font-size:14px;display:flex;align-items:center;justify-content:center;transition:background 0.12s,color 0.12s}
 .panel-close:hover{background:rgba(255,255,255,0.07);color:var(--text-1)}
@@ -614,51 +670,48 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
 .palette-panel .ss-results{max-height:480px;min-height:90px}
 .palette-empty{display:none;padding:28px 16px;text-align:center;color:var(--text-2);font-size:12px}
 /* V3 group title (shared by quick commands and the command palette), mirrors .ss-section-label */
-.v3-section{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--text-3);min-height:29px;padding:1px 13px 5px;user-select:none}
+.v3-section{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--text-3);min-height:29px;padding:1px 12px 5px;user-select:none}
 .v3-section:not(:first-child){margin-top:12px;padding-top:3px}
-/* V3 list item, mirrors .ss-row: a transparent border reserves space for the selected outline, and a left accent bar marks selection.
-   The selected state's three visual changes (background/border/indicator) share one synchronized 70ms ease-out transition; the indicator
-   is always rendered and fades in via opacity — a pseudo-element created/destroyed with the selected state cannot transition, and
-   appearing asynchronously is exactly the source of the "laggy" feel during fast switching. */
-.v3-item{position:relative;display:flex;align-items:center;gap:11px;padding:9px 11px;border:1px solid transparent;border-radius:7px;cursor:pointer;user-select:none;margin-bottom:1px;transition:background-color .07s ease-out,border-color .07s ease-out}
-.v3-item:hover:not([data-selected]){background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.05)}
-.v3-item[data-selected]{background:rgba(var(--accent-rgb),.14);border-color:rgba(var(--accent-rgb),.28)}
-.v3-item::before{content:"";position:absolute;left:-1px;top:9px;bottom:9px;width:2px;background:rgb(var(--accent-rgb));border-radius:2px;opacity:0;transition:opacity .07s ease-out}
-.v3-item[data-selected]::before{opacity:1}
-.v3-name{flex:1;min-width:0;font-size:13.5px;font-weight:500;line-height:19px;color:var(--text-1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* V3 list item, mirrors .ss-row: neutral luminance selection layer with 8px
+   radius and 42px row height (matching .ss-search); no left accent bar. */
+.v3-item{position:relative;display:flex;align-items:center;gap:11px;padding:10px 11px;border:1px solid transparent;border-radius:var(--r-m);cursor:pointer;user-select:none;margin-bottom:1px;transition:background-color .08s ease-out,border-color .08s ease-out,color .08s ease-out}
+.v3-item:hover:not([data-selected]){background:var(--fill-hover);border-color:transparent}
+.v3-item[data-selected]{background:rgba(255,255,255,.075);border-color:transparent}
+.v3-name{flex:1;min-width:0;font-size:14px;font-weight:500;line-height:20px;color:var(--text-1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* No hardcoded font stack: the command text inherits the UI font, which in
    follow mode IS the configured terminal font. */
 .v3-cmd{font-size:12px;color:var(--text-2);max-width:55%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .v3-kbd{font-size:10px;color:var(--text-3);background:rgba(255,255,255,.06);padding:2px 7px;border-radius:5px;flex-shrink:0;font-family:inherit}
+.v3-item[data-selected] .v3-kbd{background:rgba(255,255,255,.1);color:var(--text-2)}
 
 /* Panel items (session selector / SSH manager etc.) */
 /* ── Session selector (new-session overlay, extends prototype A; container-scoped) ── */
 .session-selector{width:min(548px,calc(100vw - 32px));max-height:calc(100vh - 83px);display:flex;flex-direction:column;overflow:hidden}
-.ss-header{display:flex;align-items:center;justify-content:space-between;padding:20px 21px 14px;flex-shrink:0;user-select:none}
-.ss-header h3{font-size:16px;font-weight:500;color:var(--text-1);letter-spacing:.2px}
-.ss-close{display:flex;align-items:center;justify-content:center;width:27px;height:27px;border-radius:5px;border:none;background:transparent;color:var(--text-3);cursor:pointer;margin-right:-4px;transition:all .12s}
+.ss-header{display:flex;align-items:center;justify-content:space-between;padding:18px 16px 12px;flex-shrink:0;user-select:none}
+.ss-header h3{font-size:16px;font-weight:600;color:var(--text-1);letter-spacing:.1px}
+.ss-close{display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:6px;border:none;background:transparent;color:var(--text-3);cursor:pointer;margin-right:-6px;transition:all .12s}
 .ss-close:hover{background:rgba(255,255,255,.07);color:var(--text-1)}
-.ss-search{display:flex;align-items:center;gap:9px;height:42px;margin:0 18px;padding:0 12px;background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.14);border-radius:9px;color:var(--text-3);flex-shrink:0;transition:border-color .12s,background .12s}
-.ss-search:focus-within{border-color:rgba(var(--accent-rgb),.55);background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 1px rgba(var(--accent-rgb),.13)}
-.ss-search input{flex:1;min-width:0;height:100%;background:none;border:0;outline:none;color:var(--text-1);font-size:13.5px;font-family:inherit;padding:0}
+.ss-search{display:flex;align-items:center;gap:9px;height:42px;margin:0 16px;padding:0 12px;background:var(--field-bg);border:1px solid transparent;border-radius:var(--field-radius);color:var(--text-3);flex-shrink:0;transition:background-color .12s,border-color .12s,box-shadow .12s,color .12s}
+.ss-search:hover{background:rgba(255,255,255,.08)}
+.ss-search:focus-within{border-color:rgba(var(--accent-rgb),.55);background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 1px rgba(var(--accent-rgb),.13);color:var(--text-2)}
+.ss-search input{flex:1;min-width:0;height:100%;background:none;border:0;outline:none;color:var(--text-1);font-size:14px;font-family:inherit;padding:0}
 .ss-search input::placeholder{color:var(--text-3)}
 .ss-search input::-webkit-search-cancel-button{-webkit-appearance:none}
 .ss-clear{width:23px;height:23px;display:flex;align-items:center;justify-content:center;border:none;background:transparent;color:var(--text-3);border-radius:4px;cursor:pointer}
 .ss-clear[hidden]{display:none}
 .ss-clear:hover{background:rgba(255,255,255,.07);color:var(--text-1)}
-.ss-results{overflow-y:auto;overscroll-behavior:contain;min-height:0;max-height:431px;padding:10px 10px 11px;flex:1}
-.ss-section-label{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--text-3);min-height:29px;padding:1px 13px 5px;user-select:none}
+.ss-results{overflow-y:auto;overscroll-behavior:contain;min-height:0;max-height:431px;padding:10px 10px 12px 16px;scrollbar-gutter:stable;flex:1}
+.ss-section-label{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--text-3);min-height:29px;padding:1px 12px 5px;user-select:none}
 .ss-section:not(:first-child) .ss-section-label{margin-top:12px;padding-top:3px}
-.ss-row{position:relative;display:flex;align-items:center;gap:11px;min-height:58px;padding:9px 11px;border:1px solid transparent;border-radius:7px;cursor:pointer;user-select:none;margin-bottom:1px}
-.ss-row:hover:not([aria-selected=true]){background:rgba(255,255,255,.045)}
-.ss-row[aria-selected=true]{background:rgba(var(--accent-rgb),.14);border-color:rgba(var(--accent-rgb),.28)}
-.ss-row[aria-selected=true]::before{content:"";position:absolute;left:-1px;top:15px;bottom:15px;width:2px;background:rgb(var(--accent-rgb));border-radius:2px}
+.ss-row{position:relative;display:flex;align-items:center;gap:11px;min-height:58px;padding:9px 11px;border:1px solid transparent;border-radius:var(--r-m);cursor:pointer;user-select:none;margin-bottom:1px;transition:background-color .08s ease-out,border-color .08s ease-out,color .08s ease-out}
+.ss-row:hover:not([aria-selected=true]){background:var(--fill-hover);border-color:transparent}
+.ss-row[aria-selected=true]{background:rgba(255,255,255,.075);border-color:transparent}
 .ss-row-icon{width:25px;flex:none;display:flex;align-items:center;justify-content:center;color:var(--text-3)}
-.ss-row[aria-selected=true] .ss-row-icon{color:var(--text-2)}
+.ss-row[aria-selected=true] .ss-row-icon{color:var(--text-accent-bright)}
 .ss-identity{min-width:0;flex:1;display:flex;flex-direction:column}
-.ss-primary{display:block;font-size:13.5px;font-weight:500;line-height:19px;color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ss-primary.host{font-family:"Cascadia Code",Consolas,monospace;font-weight:400;font-size:12.5px;letter-spacing:.1px}
-.ss-meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;color:var(--text-2);font-size:11.5px;margin-top:3px;line-height:17px}
+.ss-primary{display:block;font-size:14px;font-weight:500;line-height:20px;color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ss-primary.host{font-family:"Cascadia Code",Consolas,monospace;font-weight:400;font-size:13px;letter-spacing:.1px}
+.ss-meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap;color:var(--text-2);font-size:12px;margin-top:3px;line-height:18px}
 .ss-meta .mono{font-family:"Cascadia Code",Consolas,monospace;font-size:11px;font-variant-numeric:tabular-nums}
 .ss-meta .dot{color:var(--text-3)}
 .ss-key{color:var(--text-3);display:flex;align-items:center}
@@ -668,7 +721,7 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
 .ss-empty{min-height:220px;display:flex;align-items:center;justify-content:center;flex-direction:column;padding:32px 20px;text-align:center}
 .ss-empty strong{font-size:13px;font-weight:400;color:var(--text-2)}
 .ss-empty p{font-size:11px;line-height:1.7;color:var(--text-3);margin:10px 0 0}
-.ss-footer{display:flex;justify-content:space-between;align-items:center;gap:14px;border-top:1px solid rgba(255,255,255,.08);padding:12px 21px;min-height:45px;flex-shrink:0;user-select:none}
+.ss-footer{display:flex;justify-content:space-between;align-items:center;gap:14px;border-top:1px solid rgba(255,255,255,.08);padding:12px 16px;min-height:45px;flex-shrink:0;user-select:none}
 .ss-hints{display:flex;align-items:center;gap:13px;color:var(--text-3);font-size:10px;white-space:nowrap}
 .ss-hints span{display:flex;align-items:center;gap:4px}
 .ss-hints kbd{font-size:10px;color:var(--text-2);font-family:inherit}
@@ -678,7 +731,7 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
 .panel-section-title{font-size:12px;font-weight:600;color:var(--text-2);text-transform:uppercase;letter-spacing:0.5px;padding:12px 12px 6px}
 
 /* ── SFTP side dock ── */
-.sftp-window{position:absolute;right:0;top:0;bottom:0;width:calc(100% - 12px);background:var(--acrylic);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:blur(26px) saturate(1.45);backdrop-filter:blur(26px) saturate(1.45);overflow:hidden;display:flex;flex-direction:column}
+.sftp-window{position:absolute;right:0;top:0;bottom:0;width:calc(100% - 12px);background:var(--acrylic);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);overflow:hidden;display:flex;flex-direction:column}
 .sftp-window.drag-over{outline:2px dashed rgba(var(--accent-rgb),0.5);outline-offset:-8px;background:rgba(var(--accent-rgb),0.04)}
 /* SFTP side dock: a fixed-width panel CLIPPED onto the right edge of .main —
    the open/close animation moves only the clip (clip-path), so the panel
@@ -801,9 +854,9 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
    .overlay used); the window itself re-enables pointer events. */
 #transfer-panel{position:fixed;inset:0;z-index:30;pointer-events:none;background:transparent;display:none}
 #transfer-panel.open{display:block}
-.transfer-btn{position:relative;width:26px;height:26px;border-radius:8px;display:none;align-items:center;justify-content:center;color:var(--text-3);cursor:pointer;margin-left:4px;flex-shrink:0;-webkit-app-region:no-drag;user-select:none}
+.transfer-btn{position:relative;width:26px;height:26px;border-radius:50%;display:none;align-items:center;justify-content:center;color:var(--text-3);cursor:pointer;margin-left:4px;flex-shrink:0;-webkit-app-region:no-drag;user-select:none}
 /* Reserve static 4px clearance before .win-controls (which adds margin-left:2px
-   for 6px total) so the outside-ring .transfer-count pill stays clear of the
+   for 6px total) so the outside-ring .transfer-count badge stays clear of the
    minimize button with zero layout shift when progress states toggle. */
 #transfer-btn{margin-right:4px}
 .transfer-btn svg{position:relative}
@@ -812,42 +865,37 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
 .transfer-btn:hover{background:rgba(var(--accent-rgb),0.14);color:var(--text-1)}
 .transfer-btn.on{background:rgba(var(--accent-rgb),0.14);color:var(--text-1)}
 .transfer-btn.progress-active,
-.transfer-btn.progress-indeterminate{color:var(--text-1)}
-.transfer-btn.progress-complete{color:#7dd58a}
+.transfer-btn.progress-indeterminate{color:var(--text-2)}
+.transfer-btn.progress-active:hover,
+.transfer-btn.progress-indeterminate:hover{color:var(--text-1)}
+.transfer-btn.progress-complete{color:var(--status-ok-alt)}
 /* Always-mounted semantic progress ring around the transfer icon:
-   uses border-area clipping when available and radial-gradient masking
-   as fallback for current Chromium/WebView2 runtimes. */
+   22px diameter with a true 1.5px stroke rendered via radial-gradient masking
+   (Chromium rounds border-width:1.5px to 1px, so masking replaces border-area). */
 progress.transfer-progress-ring{
-  --ring-thickness:2px;
-  --ring-track:rgba(255,255,255,0.14);
+  --ring-thickness:1.5px;
+  --ring-track:rgba(255,255,255,.10);
   --ring-fill:rgb(var(--accent-rgb));
   position:absolute;
-  inset:1px;
-  width:24px;
-  height:24px;
+  inset:2px;
+  width:22px;
+  height:22px;
   border-radius:50%;
   appearance:none;
   -webkit-appearance:none;
   pointer-events:none;
   opacity:0;
   background:conic-gradient(var(--ring-fill) calc(var(--transfer-progress) * 1%),var(--ring-track) 0);
-  background-clip:border-area;
-  border:var(--ring-thickness) solid transparent;
-  background-origin:border-box;
+  background-clip:border-box;
+  border:0;
+  -webkit-mask-image:radial-gradient(farthest-side,transparent calc(100% - var(--ring-thickness) - 0.5px),#000 calc(100% - var(--ring-thickness)));
+  mask-image:radial-gradient(farthest-side,transparent calc(100% - var(--ring-thickness) - 0.5px),#000 calc(100% - var(--ring-thickness)));
   transition:--transfer-progress 0s var(--ease),opacity 0.16s var(--ease);
 }
 progress.transfer-progress-ring::-webkit-progress-bar{display:none;background:none}
 progress.transfer-progress-ring::-webkit-progress-value{display:none;background:none}
 progress.transfer-progress-ring::-moz-progress-bar{display:none;background:none}
 progress.transfer-progress-ring::slider-fill{display:none;background:none}
-@supports not (background-clip: border-area){
-  progress.transfer-progress-ring{
-    border:0;
-    background-clip:border-box;
-    -webkit-mask-image:radial-gradient(farthest-side,transparent calc(100% - var(--ring-thickness) - 0.5px),#000 calc(100% - var(--ring-thickness)));
-    mask-image:radial-gradient(farthest-side,transparent calc(100% - var(--ring-thickness) - 0.5px),#000 calc(100% - var(--ring-thickness)));
-  }
-}
 .transfer-btn.progress-active progress.transfer-progress-ring{opacity:1}
 .transfer-btn.progress-indeterminate progress.transfer-progress-ring{
   opacity:1;
@@ -855,12 +903,12 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
 }
 .transfer-btn.progress-complete progress.transfer-progress-ring{
   opacity:1;
-  --ring-fill:#7dd58a;
+  --ring-fill:var(--status-ok-alt);
   --transfer-progress:100;
 }
 .transfer-btn.progress-complete-fade progress.transfer-progress-ring{
   opacity:0;
-  --ring-fill:#7dd58a;
+  --ring-fill:var(--status-ok-alt);
 }
 @media (prefers-reduced-motion: no-preference){
   .transfer-btn.progress-active progress.transfer-progress-ring,
@@ -880,21 +928,40 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
 .transfer-count{position:absolute;bottom:-2px;right:-2px;min-width:13px;height:13px;padding:0 3px;border-radius:7px;background:rgb(var(--accent-rgb));color:var(--accent-contrast);font-size:9px;font-weight:600;display:flex;align-items:center;justify-content:center;pointer-events:none}
 .transfer-count:empty{display:none}
 .transfer-count.pulse{animation:transferPulse 0.4s cubic-bezier(0.05,0.7,0.1,1)}
-/* Keep the count pill outside the 24x24 ring perimeter (bottom-right quadrant)
-   so the 30%-45% progress arc remains unobstructed. */
+/* Chrome-style count badge: hidden during single-transfer progress and
+   completion; only shown when two or more transfers are active (.count-multi),
+   anchored at bottom-right without obscuring the icon arrow. */
 .transfer-btn.progress-active .transfer-count,
 .transfer-btn.progress-indeterminate .transfer-count,
-.transfer-btn.progress-complete .transfer-count{
-  bottom:-5px;
-  right:-5px;
-  min-width:11px;
-  height:11px;
-  padding:0 2.5px;
-  border-radius:6px;
-  font-size:8px;
+.transfer-btn.progress-complete .transfer-count{display:none}
+.transfer-btn.count-multi.progress-active .transfer-count,
+.transfer-btn.count-multi.progress-indeterminate .transfer-count{
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  top:auto;
+  left:auto;
+  right:-4px;
+  bottom:-4px;
+  width:12px;
+  height:12px;
+  min-width:12px;
+  padding:0;
+  border-radius:50%;
+  background:var(--surface-win);
+  color:rgb(var(--accent-rgb));
+  box-shadow:none;
+  font-size:0;
+  font-weight:600;
   line-height:1;
-  box-shadow:0 0 0 1px var(--surface-win);
   pointer-events:none;
+}
+.transfer-btn.count-multi.progress-active .transfer-count::after,
+.transfer-btn.count-multi.progress-indeterminate .transfer-count::after{
+  content:attr(data-badge);
+  font-size:9px;
+  font-weight:600;
+  line-height:1;
 }
 .transfer-badge-dot{display:none;position:absolute;top:2px;right:2px;width:8px;height:8px;border-radius:50%;background:rgb(var(--accent-rgb));border:2px solid var(--surface-win)}
 .transfer-btn.has-active .transfer-badge-dot{display:block}
@@ -905,7 +972,7 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
 /* Transfer flyout: anchored below the top-bar button (position set inline),
    grouped-by-session collapsible list. pointer-events:auto re-enables hits
    on the flyout over the click-transparent #transfer-panel layer. */
-.transfer-window{position:absolute;top:var(--titlebar-h);background:var(--acrylic);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:blur(26px) saturate(1.45);backdrop-filter:blur(26px) saturate(1.45);overflow:hidden;width:360px;max-height:min(440px, calc(100vh - 60px));display:flex;flex-direction:column;animation:panelIn 0.2s cubic-bezier(0.05,0.7,0.1,1);pointer-events:auto}
+.transfer-window{position:absolute;top:var(--titlebar-h);background:var(--acrylic);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);overflow:hidden;width:360px;max-height:min(440px, calc(100vh - 60px));display:flex;flex-direction:column;animation:panelIn 0.2s cubic-bezier(0.05,0.7,0.1,1);pointer-events:auto}
 .transfer-header{display:flex;align-items:center;gap:6px;padding:10px 10px 6px 14px;flex-shrink:0}
 .transfer-header h2{font-size:10.5px;color:var(--text-3);font-weight:600;letter-spacing:0.8px;margin:0}
 .transfer-header-count{min-width:16px;padding:1px 7px;border-radius:7px;background:rgba(255,255,255,0.08);color:var(--text-3);font-size:10px;text-align:center;font-variant-numeric:tabular-nums}
@@ -915,9 +982,10 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
 .transfer-group-btn:hover{background:rgba(var(--accent-rgb),0.14);color:var(--text-1)}
 .transfer-close{width:26px;height:26px;border-radius:8px;border:none;background:transparent;color:var(--text-3);cursor:pointer;font-size:14px;display:flex;align-items:center;justify-content:center;transition:all 0.12s}
 .transfer-close:hover{background:rgba(var(--accent-rgb),0.14);color:var(--text-1)}
-.transfer-panel-body{flex:1;overflow-y:auto;padding:0 8px 10px;min-height:100px;scrollbar-width:thin;scrollbar-color:var(--text-3) transparent}
+.transfer-panel-body{flex:1;overflow-y:auto;padding:0 8px 10px;min-height:100px;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.14) transparent}
 .transfer-panel-body::-webkit-scrollbar{width:6px}
-.transfer-panel-body::-webkit-scrollbar-thumb{background:var(--text-3);border-radius:3px;opacity:0.5}
+.transfer-panel-body::-webkit-scrollbar-thumb{background:rgba(255,255,255,.14);border-radius:3px}
+.transfer-panel-body::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.26)}
 .transfer-panel-body::-webkit-scrollbar-track{background:transparent}
 .transfer-empty{padding:26px 0;text-align:center;color:var(--text-3);font-size:11.5px}
 .transfer-group{margin-top:2px}
@@ -1086,16 +1154,24 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
   .ssh-mgr-btn{width:28px;height:28px}
   .ss-header{padding:17px 15px 12px}
   .ss-search{margin:0 15px}
+  .ss-results{padding:10px 9px 12px 15px}
   .ss-footer{padding:12px 15px;gap:8px}
   .ss-hints{gap:8px;font-size:9px}
 }
 
 /* ── Buttons ── */
-.btn-primary{background:rgba(var(--accent-rgb),0.16);color:#cfe4fb;border:none;height:30px;padding:0 14px;border-radius:8px;font-size:11.5px;font-weight:500;cursor:pointer;transition:background 0.12s,color 0.12s;font-family:inherit;display:inline-flex;align-items:center;justify-content:center;gap:6px}
-.btn-primary:hover{background:rgba(var(--accent-rgb),0.26);color:#e2eefb}
-.btn-primary:active{background:rgba(var(--accent-rgb),0.2)}
-.btn-outline{background:rgba(255,255,255,0.04);color:var(--text-2);border:1px solid rgba(255,255,255,0.09);height:30px;padding:0 12px;border-radius:8px;font-size:11.5px;cursor:pointer;transition:background 0.12s,color 0.12s,border-color 0.12s;font-family:inherit;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn-primary{background:var(--accent);color:var(--accent-contrast);border:none;height:30px;padding:0 14px;border-radius:8px;font-size:12px;font-weight:500;cursor:pointer;transition:background-color 0.12s,color 0.12s,filter 0.12s,border-color 0.12s;font-family:inherit;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn-primary:hover{background:var(--accent);color:var(--accent-contrast);filter:brightness(1.08)}
+.btn-primary:active{background:var(--accent);color:var(--accent-contrast);filter:brightness(.94)}
+.btn-outline{background:rgba(255,255,255,0.04);color:var(--text-2);border:1px solid rgba(255,255,255,0.09);height:30px;padding:0 12px;border-radius:8px;font-size:12px;cursor:pointer;transition:background 0.12s,color 0.12s,border-color 0.12s;font-family:inherit;display:inline-flex;align-items:center;justify-content:center;gap:6px}
 .btn-outline:hover{background:rgba(255,255,255,0.08);color:var(--text-1);border-color:rgba(255,255,255,0.15)}
+/* Shortcut-row inline Edit / Reset buttons carry .btn-outline too; keeping
+   these rules after .btn-outline ensures 26px height, 10px reset padding,
+   neutral --fill-hover, and .capturing accent precedence on hover. */
+.shortcut-edit-btn,.shortcut-reset-btn{height:26px;padding:0 12px;border-radius:var(--r-m);border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.04);color:var(--text-2);font-size:12px;font-family:inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background-color 0.12s,color 0.12s,border-color 0.12s}
+.shortcut-reset-btn{margin-left:6px;padding:0 10px}
+.shortcut-edit-btn:hover,.shortcut-reset-btn:hover{background:var(--fill-hover);color:var(--text-1);border-color:rgba(255,255,255,.15)}
+.shortcut-edit-btn.capturing{color:var(--text-accent-bright);border-color:var(--accent-ring);background:var(--accent-tonal)}
 
 /* ── Form fields ── */
 .form-group{display:flex;flex-direction:column;gap:5px}
@@ -1120,7 +1196,26 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
 .ssh-toggle-title{font-size:12px;color:var(--text-1);line-height:18px;font-weight:450}
 .ssh-toggle-desc{font-size:10.5px;color:var(--text-3);line-height:1.5;margin-top:2px}
 .form-group select:not(.styled-select){appearance:none;cursor:pointer}
-.form-group select:not(.styled-select) option{background:var(--surface-float);color:var(--text-1)}
+.form-group select:not(.styled-select) option{background:var(--surface-dialog);color:var(--text-1)}
+
+/* Highlight-rule modal color rows: align hex inputs and color swatches to the
+   shared 34px field system (inline swatch background stays JS-driven). */
+#hl-edit-fgcolor,#hl-edit-bgcolor{
+  flex:1;min-width:0;height:var(--field-height);padding:0 11px;
+  border:1.5px solid transparent;border-right:none;
+  border-radius:var(--field-radius) 0 0 var(--field-radius);
+  background:var(--field-bg);color:var(--text-1);
+  font-size:var(--field-font-size);line-height:normal;
+  font-family:inherit;outline:none;box-sizing:border-box;
+  transition:background-color .12s,box-shadow .12s;
+}
+#hl-edit-fgcolor:focus-visible,#hl-edit-bgcolor:focus-visible{box-shadow:var(--field-focus)}
+#hl-fg-dot,#hl-bg-dot{
+  width:36px;height:var(--field-height);flex-shrink:0;cursor:pointer;
+  border-radius:0 var(--field-radius) var(--field-radius) 0;
+  border:1.5px solid rgba(var(--accent-rgb),.22);border-left:none;
+  box-sizing:border-box;
+}
 
 /* SSH saved-password status row: visually identical to an input box (same height, width, border radius, and text color) */
 .ssh-pwd-status{display:flex;align-items:center;gap:8px;background:var(--field-bg);border:1.5px solid transparent;border-radius:var(--field-radius);padding:8px 11px;font-size:12px;color:var(--text-1);transition:all 0.12s;line-height:1.2;min-height:var(--field-height)}
@@ -1152,19 +1247,19 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
 .cust-dropdown.open .dd-trigger::after{transform:translateY(-50%) rotate(180deg)}
 .cust-dropdown .dd-trigger:hover{background:rgba(255,255,255,0.07)}
 .cust-dropdown.open .dd-trigger{background:rgba(var(--accent-rgb),0.08);border-color:rgba(var(--accent-rgb),0.4)}
-.cust-dropdown .dd-menu{position:absolute;top:calc(100% + 4px);left:0;right:0;background:rgba(30,33,41,.97);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:blur(20px) saturate(1.2);backdrop-filter:blur(20px) saturate(1.2);z-index:50;overflow:hidden;opacity:0;pointer-events:none;transform:translateY(-6px);transition:opacity 0.2s,transform 0.2s;max-height:240px;overflow-y:auto}
+.cust-dropdown .dd-menu{position:absolute;top:calc(100% + 4px);left:0;right:0;background:rgba(30,33,41,.97);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);z-index:50;overflow:hidden;opacity:0;pointer-events:none;transform:translateY(-6px);transition:opacity 0.2s,transform 0.2s;max-height:240px;overflow-y:auto}
 .cust-dropdown.open .dd-menu{opacity:1;pointer-events:auto;transform:translateY(0)}
 .cust-dropdown .dd-option{padding:8px 12px;font-size:14px;color:var(--text-2);cursor:pointer;transition:background 0.12s;font-family:inherit}
 .cust-dropdown .dd-option:hover{background:rgba(var(--accent-rgb),0.1);color:var(--text-1)}
 .cust-dropdown .dd-option.selected{background:rgba(var(--accent-rgb),0.16);color:var(--text-1);font-weight:500}
-.cust-dropdown .dd-option.new-group{color:#8fc1ee;border-top:1px solid var(--hairline, rgba(255,255,255,0.05));margin-top:4px;padding-top:10px}
+.cust-dropdown .dd-option.new-group{color:#8fc1ee;border-top:1px solid rgba(255,255,255,0.05);margin-top:4px;padding-top:10px}
 
 /* Combobox (input + suggestion dropdown) */
 .cust-combo{position:relative}
 .cust-combo input{background:rgba(255,255,255,0.045);border:1.5px solid transparent;border-radius:10px;padding:8px 12px;color:var(--text-1);font-size:12px;font-family:inherit;outline:none;transition:all 0.12s;width:100%}
 .cust-combo input:focus{border-color:rgba(var(--accent-rgb),0.4);background-color:rgba(var(--accent-rgb),0.08)}
 .cust-combo input::placeholder{color:var(--text-3)}
-.cust-combo .dd-menu{position:absolute;top:calc(100% + 4px);left:0;right:0;background:rgba(30,33,41,.97);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:blur(20px) saturate(1.2);backdrop-filter:blur(20px) saturate(1.2);z-index:50;opacity:0;pointer-events:none;transform:translateY(-6px);transition:opacity 0.2s,transform 0.2s;max-height:180px;overflow-y:auto}
+.cust-combo .dd-menu{position:absolute;top:calc(100% + 4px);left:0;right:0;background:rgba(30,33,41,.97);border-radius:12px;box-shadow:var(--shadow-float);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic);z-index:50;opacity:0;pointer-events:none;transform:translateY(-6px);transition:opacity 0.2s,transform 0.2s;max-height:180px;overflow-y:auto}
 .cust-combo .dd-menu.open{opacity:1;pointer-events:auto;transform:translateY(0)}
 .cust-combo .dd-option{padding:8px 12px;font-size:12px;color:var(--text-2);cursor:pointer;transition:background 0.12s;font-family:inherit}
 .cust-combo .dd-option:hover,.cust-combo .dd-option.active{background:rgba(var(--accent-rgb),0.1);color:var(--text-1)}
@@ -1205,7 +1300,7 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
 .ssh-tab-panel{grid-area:1/1;display:flex;flex-direction:column;visibility:hidden;opacity:0;pointer-events:none;transition:opacity 0.18s var(--ease),visibility 0.18s;min-width:0}
 .ssh-tab-panel.active{visibility:visible;opacity:1;pointer-events:auto}
 .ssh-edit-panes{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:1fr}
-.ssh-edit-footer .btn-primary,.ssh-edit-footer .btn-outline{height:28px;border-radius:7px;padding:0 11px;font-size:11px}
+.ssh-edit-footer .btn-primary,.ssh-edit-footer .btn-outline{height:30px;border-radius:var(--r-m);padding:0 14px;font-size:12px}
 #ssh-tab-conn,#ssh-tab-scripts{min-height:300px}
 /* Keep the dialog usable at the 600×400 minimum window: cap the panel, let
    the body scroll, and pin the footer to the visible bottom edge. */
@@ -1242,7 +1337,7 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
 .toast.error{background:#f2b8b5;color:#5f2120}
 .toast.error::before{mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round'%3E%3Cline x1='18' y1='6' x2='6' y2='18'/%3E%3Cline x1='6' y1='6' x2='18' y2='18'/%3E%3C/svg%3E");-webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round'%3E%3Cline x1='18' y1='6' x2='6' y2='18'/%3E%3Cline x1='6' y1='6' x2='18' y2='18'/%3E%3C/svg%3E")}
 /* Terminal link hover tip: shows the real target URL plus a gesture hint */
-.link-tip{position:fixed;z-index:90;max-width:480px;background:var(--surface-float);color:var(--text-1);border:1px solid var(--stroke);border-radius:6px;padding:6px 10px;font-size:12px;line-height:1.5;pointer-events:none;opacity:0;transition:opacity 0.12s;word-break:break-all;box-shadow:var(--shadow-float);-webkit-backdrop-filter:blur(18px) saturate(1.3);backdrop-filter:blur(18px) saturate(1.3)}
+.link-tip{position:fixed;z-index:90;max-width:480px;background:var(--surface-dialog);color:var(--text-1);border:1px solid var(--stroke);border-radius:6px;padding:6px 10px;font-size:12px;line-height:1.5;pointer-events:none;opacity:0;transition:opacity 0.12s;word-break:break-all;box-shadow:var(--shadow-float);-webkit-backdrop-filter:var(--blur-acrylic);backdrop-filter:var(--blur-acrylic)}
 .link-tip.show{opacity:1}
 .link-tip-target{display:block}
 .link-tip-hint{display:block;color:var(--text-3);font-size:11px;margin-top:2px}
@@ -1252,7 +1347,7 @@ progress.transfer-progress-ring::slider-fill{display:none;background:none}
 #confirm-msg.execution-review{max-height:min(55vh,440px);overflow:auto;text-align:left;white-space:pre-wrap;font-size:13px;line-height:1.6}
 .execution-remember{display:flex;align-items:center;gap:8px;margin-top:14px;color:var(--text-2);font-size:12px;line-height:1.5}
 .execution-remember input{accent-color:var(--accent)}
-.btn-danger{background:rgba(242,184,181,0.18);border:1px solid rgba(242,184,181,0.18);color:#eed2d0;height:30px;padding:0 16px;border-radius:8px;font-size:11.5px;font-weight:500;cursor:pointer;transition:all 0.12s;font-family:inherit;display:inline-flex;align-items:center;justify-content:center}
+.btn-danger{background:rgba(242,184,181,0.18);border:1px solid rgba(242,184,181,0.18);color:#eed2d0;height:30px;padding:0 16px;border-radius:8px;font-size:12px;font-weight:500;cursor:pointer;transition:all 0.12s;font-family:inherit;display:inline-flex;align-items:center;justify-content:center}
 .btn-danger:hover{background:rgba(242,184,181,0.28);border-color:rgba(242,184,181,0.28);color:#fef0ef}
 
 
@@ -1273,22 +1368,28 @@ button:active:not(:disabled),.tab:active,.menu-item:active,
 .v3-item:active,.sftp-item:active{
   filter:brightness(0.88);
 }
+/* Solid accent primary buttons use a lighter 6% press dim (0.94) so filled
+   accent surfaces stay legible on press without being overridden by the
+   generic button:active:not(:disabled) catch-all above. */
+button.btn-primary:active:not(:disabled),
+button.color-picker-ok:active:not(:disabled){
+  filter:brightness(.94);
+}
 button:disabled,.menu-item.disabled,.shortcut-edit-btn:disabled{
   opacity:0.45;pointer-events:none;
 }
 
 /* ── Round B: immediate pointer feedback ──
    Hover/press feedback is a direct response, not a 120ms animation. Keep the
-   longer durations only for overlays, panels and toggles (state changes), and
-   give every clickable row/control an explicit pressed fill on top of the
-   shared button brightness. No layout, palette or material changes here. */
+   longer durations for overlays, panels, toggles, and v1/v2-refined list rows
+   & micro-icons, and give clickable rows/controls an explicit pressed fill. */
 :root{--motion-hover:.06s}
 
-.tab,.tab-close,.tab-scroll-btn,.menu-item,.settings-sidebar-item,
-.settings-quiet-action,.settings-primary-add,.accent-swatch,
+.tab,.tab-scroll-btn,.menu-item,.settings-sidebar-item,
+.settings-quiet-action,.accent-swatch,
 .ssh-mgr-row,.ssh-mgr-row::before,.ssh-mgr-server,.ssh-mgr-btn,.ssh-item,.ssh-item-btn,
-.ss-row,.dd-option,.dd-trigger,
-.auth-tab,.panel-tab,.form-section-add,.shortcut-edit-btn,
+.dd-option,.dd-trigger,
+.auth-tab,.panel-tab,.form-section-add,
 #btn-menu,#btn-add-tab,.win-ctrl,
 button,input,select,textarea:where(:not(.xterm-helper-textarea)),
 .settings-card-control input,.settings-card-control select,

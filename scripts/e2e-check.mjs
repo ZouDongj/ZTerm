@@ -33,6 +33,7 @@ import { writeBackgroundJson } from './e2e-background-json.mjs';
 import { consentCancellationPassed, executionConsent, createSshFailureApproval, createUiSshFixture, createSshFailureEndpoint } from './e2e-execution-fixtures.mjs';
 import { runWebglAtlasChecks } from './e2e-webgl-atlas.mjs';
 import { respawnDesktopProcess, runWithDesktopRetry } from './e2e-desktop-retry.mjs';
+import { classifyAnimationPhaseSkip } from './e2e-reduced-motion-skip.mjs';
 import { runSupervisedScript } from './e2e-process-supervisor.mjs';
 import { createOwnedCleanupCoordinator } from './e2e-owned-cleanup.mjs';
 
@@ -5235,7 +5236,6 @@ async function main() {
       const panel = document.querySelector('#overlay-qc .qc-panel');
       const items = [...document.querySelectorAll('#qc-list .v3-item')];
       const sel = document.querySelector('#qc-list .v3-item[data-selected]');
-      const unsel = document.querySelector('#qc-list .v3-item:not([data-selected])');
       const itemCs = items.length ? getComputedStyle(items[0]) : null;
       const barCs = sel ? getComputedStyle(sel, '::before') : null;
       return {
@@ -5248,31 +5248,41 @@ async function main() {
         rows: items.length,
         roleOpt: items.length > 0 && items.every(e => e.getAttribute('role') === 'option' && ['true', 'false'].includes(e.getAttribute('aria-selected'))),
         selAria: sel ? sel.getAttribute('aria-selected') : '',
-        selAccent: sel ? getComputedStyle(sel).backgroundColor : '',
-        selBar: sel ? getComputedStyle(sel, '::before').width : '',
+        selBg: sel ? getComputedStyle(sel).backgroundColor : '',
+        barContent: barCs ? barCs.content : '',
         itemTransProp: itemCs ? itemCs.transitionProperty : '',
         itemTransDur: itemCs ? itemCs.transitionDuration : '',
-        barOp: barCs ? barCs.opacity : '',
-        barTransProp: barCs ? barCs.transitionProperty : '',
-        unselBarOp: unsel ? getComputedStyle(unsel, '::before').opacity : '',
+        bodyReduced: document.body.classList.contains('reduced-motion'),
+        rmSnapshot: (typeof ZTermReducedMotion !== 'undefined' && ZTermReducedMotion?.snapshot) ? ZTermReducedMotion.snapshot() : null,
         manage: panel.querySelector('.ss-manage')?.textContent,
         hints: panel.querySelectorAll('.ss-hints kbd').length
       };
     })()`).catch(() => null);
+    const isNeutralSelBg = (bg) => {
+      const m = String(bg || '').match(/rgba\(\s*255\s*,\s*255\s*,\s*255\s*,\s*([0-9.]+)\s*\)/);
+      return !!m && Math.abs(parseFloat(m[1]) - 0.075) < 0.005;
+    };
+    const v3ItemTransOk = (s) => {
+      if (!s || s.barContent !== 'none') return false;
+      // Fail-closed: only an authoritative native animations-off snapshot
+      // authorizes D7's transition:none!important path; otherwise require 80ms.
+      if (classifyAnimationPhaseSkip(s.rmSnapshot).skip === true) {
+        return s.bodyReduced === true && s.itemTransProp === 'none' && s.itemTransDur === '0s';
+      }
+      return s.bodyReduced === false &&
+        s.itemTransProp.includes('background-color') && s.itemTransProp.includes('border-color') &&
+        s.itemTransProp.includes('color') && s.itemTransDur.includes('0.08s');
+    };
     const qcOk = !!qcStruct && qcStruct.open === true && qcStruct.title === '快捷命令' && qcStruct.close === true &&
       qcStruct.searchBox === true && qcStruct.focus === 'qc-input' && qcStruct.rows >= 1 &&
       qcStruct.sections.length >= 1 && qcStruct.roleOpt === true && qcStruct.selAria === 'true' &&
-      qcStruct.selAccent.includes('0.14') && qcStruct.selBar === '2px' &&
+      isNeutralSelBg(qcStruct.selBg) && qcStruct.barContent === 'none' &&
       (qcStruct.manage || '').includes('管理命令') && qcStruct.hints === 3;
     check('快捷命令浮窗：选择器风格结构 + 数据与选中态', qcOk === true, JSON.stringify(qcStruct));
-    // Selection chrome transitions in one synced 70ms ease-out (background +
-    // border on the row, opacity on the always-rendered indicator bar — a bar
-    // created/destroyed with the selection state cannot transition).
-    const qcTransOk = !!qcStruct &&
-      qcStruct.itemTransProp.includes('background-color') && qcStruct.itemTransProp.includes('border-color') &&
-      qcStruct.itemTransDur.includes('0.07s') &&
-      qcStruct.barTransProp.includes('opacity') && qcStruct.barOp === '1' && qcStruct.unselBarOp === '0';
-    check('快捷命令浮窗：选中态 70ms 同步过渡 + 指示条渐显', qcTransOk === true, JSON.stringify(qcStruct));
+    // Selection chrome transitions background-color, border-color, and color at 80ms ease-out
+    // using a neutral luminance layer without a left accent bar (or transition:none under D7 reduced motion).
+    const qcTransOk = v3ItemTransOk(qcStruct);
+    check('快捷命令浮窗：选中态 80ms 过渡 + 中性亮度层无左竖条', qcTransOk === true, JSON.stringify(qcStruct));
     await shot('qc-overlay');
     const qcEsc = await cdp.eval(`(() => {
       document.getElementById('qc-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
@@ -5303,19 +5313,20 @@ async function main() {
         roleOpt: narrowed > 0 && narrowedItems.every(e => e.getAttribute('role') === 'option' && ['true', 'false'].includes(e.getAttribute('aria-selected'))),
         selAria: sel ? sel.getAttribute('aria-selected') : '',
         hasKbd: !!document.querySelector('#palette-list .v3-kbd'),
-        selAccent: sel ? getComputedStyle(sel).backgroundColor : '',
+        selBg: sel ? getComputedStyle(sel).backgroundColor : '',
+        barContent: barCs ? barCs.content : '',
         itemTransProp: itemCs ? itemCs.transitionProperty : '',
         itemTransDur: itemCs ? itemCs.transitionDuration : '',
-        barOp: barCs ? barCs.opacity : '',
+        bodyReduced: document.body.classList.contains('reduced-motion'),
+        rmSnapshot: (typeof ZTermReducedMotion !== 'undefined' && ZTermReducedMotion?.snapshot) ? ZTermReducedMotion.snapshot() : null,
         hints: panel.querySelectorAll('.ss-hints kbd').length
       };
     })()`).catch(() => null);
     const palOk = !!palStruct && palStruct.open === true && palStruct.title === '命令面板' && palStruct.close === true &&
       palStruct.focus === 'palette-input' && palStruct.all >= 10 && palStruct.narrowed >= 1 && palStruct.narrowed < palStruct.all &&
       palStruct.roleOpt === true && palStruct.selAria === 'true' &&
-      palStruct.hasKbd === true && palStruct.selAccent.includes('0.14') && palStruct.hints === 3 &&
-      palStruct.itemTransProp.includes('background-color') && palStruct.itemTransProp.includes('border-color') &&
-      palStruct.itemTransDur.includes('0.07s') && palStruct.barOp === '1';
+      palStruct.hasKbd === true && isNeutralSelBg(palStruct.selBg) && palStruct.hints === 3 &&
+      v3ItemTransOk(palStruct);
     check('命令面板浮窗：选择器风格结构 + 搜索过滤', palOk === true, JSON.stringify(palStruct));
     await shot('palette-overlay');
     const palEsc = await cdp.eval(`(() => {

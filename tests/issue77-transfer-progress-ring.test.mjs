@@ -32,12 +32,6 @@ function mountProgressRing(vmEnv) {
         getPropertyValue(k) { return cssVars.get(String(k)) || ''; },
         removeProperty(k) { cssVars.delete(String(k)); },
     };
-    ring.removeAttribute = function removeAttribute(k) {
-        delete this['$' + k];
-    };
-    ring.hasAttribute = function hasAttribute(k) {
-        return Object.prototype.hasOwnProperty.call(this, '$' + k);
-    };
     ring.setAttribute('max', '100');
     ring.setAttribute('value', '0');
     btn.appendChild(ring);
@@ -530,6 +524,66 @@ test('TransferManager._renderRing is null-safe when .transfer-progress-ring is a
     assert.equal(btn.classList.contains('progress-indeterminate'), false);
 });
 
+test('TransferManager._render toggles .count-multi and data-badge for Chrome-style >=2 badge with 9+ cap', async () => {
+    const vm = await loadSftpVm();
+    const { btn } = mountProgressRing(vm);
+    const countEl = btn.querySelector('.transfer-count');
+    assert.ok(countEl, '.transfer-count element exists');
+
+    // 1 active transfer (indeterminate): ring only, no count-multi / data-badge.
+    const ids = [];
+    ids.push(vm.TransferManager.add('f1.bin', 'download', 'sessA', 'D:\\f1.bin'));
+    assert.equal(btn.classList.contains('progress-indeterminate'), true);
+    assert.equal(btn.classList.contains('count-multi'), false, 'single transfer hides multi badge');
+    assert.equal(countEl.getAttribute('data-badge'), null);
+    assert.equal(String(countEl.textContent), '1', 'textContent stays purely numeric');
+
+    // 2 active transfers (indeterminate -> determinate): badge shows "2".
+    ids.push(vm.TransferManager.add('f2.bin', 'download', 'sessA', 'D:\\f2.bin'));
+    assert.equal(btn.classList.contains('progress-indeterminate'), true);
+    assert.equal(btn.classList.contains('count-multi'), true, 'two indeterminate transfers arm count-multi');
+    assert.equal(countEl.getAttribute('data-badge'), '2');
+    assert.equal(String(countEl.textContent), '2');
+
+    vm.TransferManager.update(ids[0], 50, 100);
+    vm.TransferManager.update(ids[1], 25, 100);
+    vm.ctx.__tq.advance(300);
+    assert.equal(btn.classList.contains('progress-active'), true);
+    assert.equal(btn.classList.contains('count-multi'), true);
+    assert.equal(countEl.getAttribute('data-badge'), '2');
+
+    // 9 active transfers: exact "9".
+    for (let i = 3; i <= 9; i++) {
+        ids.push(vm.TransferManager.add(`f${i}.bin`, 'upload', 'sessA', undefined, `/srv/f${i}.bin`));
+    }
+    assert.equal(btn.classList.contains('count-multi'), true);
+    assert.equal(countEl.getAttribute('data-badge'), '9');
+    assert.equal(String(countEl.textContent), '9');
+
+    // 10..12 active transfers: data-badge caps at "9+" while textContent stays exact numeric.
+    for (let i = 10; i <= 12; i++) {
+        ids.push(vm.TransferManager.add(`f${i}.bin`, 'upload', 'sessA', undefined, `/srv/f${i}.bin`));
+    }
+    assert.equal(btn.classList.contains('count-multi'), true);
+    assert.equal(countEl.getAttribute('data-badge'), '9+', 'active > 9 displays 9+ in data-badge');
+    assert.equal(String(countEl.textContent), '12', 'textContent keeps raw active count for pulse/tests');
+
+    // Complete/cancel back down to 1 -> badge clears; down to 0 -> textContent clears too.
+    for (let i = ids.length - 1; i >= 1; i--) {
+        if (i % 2 === 0) vm.TransferManager.complete(ids[i]);
+        else vm.TransferManager.cancel(ids[i]);
+    }
+    assert.equal(btn.classList.contains('count-multi'), false, 'dropping to 1 active clears count-multi');
+    assert.equal(countEl.getAttribute('data-badge'), null, 'dropping to 1 active removes data-badge');
+    assert.equal(String(countEl.textContent), '1');
+
+    vm.TransferManager.complete(ids[0]);
+    assert.equal(btn.classList.contains('progress-complete'), true);
+    assert.equal(btn.classList.contains('count-multi'), false);
+    assert.equal(countEl.getAttribute('data-badge'), null);
+    assert.equal(String(countEl.textContent), '');
+});
+
 // ── 3. Static HTML & CSS contract assertions ─────────────────────────────────
 
 test('renderer.html loads sftp-progress-ring.js right before sftp.js and mounts semantic <progress> inside #transfer-btn', () => {
@@ -549,7 +603,7 @@ test('renderer.html loads sftp-progress-ring.js right before sftp.js and mounts 
     assert.ok(markup.includes('<span class="transfer-badge-dot"></span>'), 'keeps .transfer-badge-dot node');
 });
 
-test('app.css satisfies Modern Web Guidance progress-ring contract (registered @property, mask fallback, reduced-motion, forced-colors)', () => {
+test('app.css satisfies Modern Web Guidance progress-ring contract (registered @property, 22px 1.5px mask, Chrome >=2 badge, reduced-motion, forced-colors)', () => {
     // Top-level @property registration.
     assert.match(appCss, /@property\s+--transfer-progress\s*\{[\s\S]*?syntax\s*:\s*'<number>'[\s\S]*?inherits\s*:\s*true[\s\S]*?initial-value\s*:\s*0/,
         'registers --transfer-progress numeric @property');
@@ -568,18 +622,25 @@ test('app.css satisfies Modern Web Guidance progress-ring contract (registered @
     assert.doesNotMatch(appCss, /progress\.transfer-progress-ring::(?:-[a-z]+-progress-(?:bar|value)|slider-fill)\s*,/,
         'never comma-groups vendor progress pseudo-elements in a single selector list');
 
-    // Ring geometry, border-area clipping, and radial-gradient mask fallback.
-    assert.match(appCss, /progress\.transfer-progress-ring\s*\{[\s\S]*?width\s*:\s*24px[\s\S]*?height\s*:\s*24px[\s\S]*?background-clip\s*:\s*border-area/,
-        'ring uses 24x24 geometry with border-area clipping');
-    assert.match(appCss, /@supports\s+not\s*\(background-clip:\s*border-area\)\s*\{[\s\S]*?progress\.transfer-progress-ring\s*\{[\s\S]*?mask-image\s*:\s*radial-gradient\(farthest-side,/,
-        'provides radial-gradient(farthest-side, ...) mask fallback when border-area is unsupported');
+    // Ring geometry: 22x22 / inset:2px / true 1.5px stroke via radial-gradient mask
+    // (Chromium snaps border-width:1.5px to 1px, so masking replaces border-area).
+    const ringBase = appCss.match(/(?:^|\n)\s*progress\.transfer-progress-ring\s*\{([^}]*)\}/);
+    assert.ok(ringBase, 'base progress.transfer-progress-ring rule exists');
+    const ringBody = ringBase[1];
+    assert.match(ringBody, /--ring-thickness\s*:\s*1\.5px/, 'uses 1.5px ring thickness');
+    assert.match(ringBody, /--ring-track\s*:\s*rgba\(255,255,255,\.10\)/, 'uses 10% neutral ring track');
+    assert.match(ringBody, /inset\s*:\s*2px/, 'insets 22px ring 2px inside 26px button');
+    assert.match(ringBody, /width\s*:\s*22px[\s\S]*?height\s*:\s*22px/, 'uses 22x22 ring geometry');
+    assert.match(ringBody, /border\s*:\s*0\b/, 'clears border for mask rendering');
+    assert.match(ringBody, /background-clip\s*:\s*border-box/, 'uses border-box background clipping with mask');
+    assert.match(ringBody, /mask-image\s*:\s*radial-gradient\(farthest-side,/, 'uses radial-gradient(farthest-side, ...) mask');
 
-    // Indeterminate rule must use background-image so it does not reset background-clip: border-area.
+    // Indeterminate rule must use background-image rather than shorthand background.
     assert.match(appCss, /\.transfer-btn\.progress-indeterminate\s+progress\.transfer-progress-ring\s*\{[\s\S]*?background-image\s*:\s*conic-gradient\(/,
         'indeterminate ring uses background-image rather than shorthand background');
 
     // Clean completion fade-out preserves green fill while opacity fades out.
-    assert.match(appCss, /\.transfer-btn\.progress-complete-fade\s+progress\.transfer-progress-ring\s*\{[\s\S]*?opacity\s*:\s*0[\s\S]*?--ring-fill\s*:\s*#7dd58a/,
+    assert.match(appCss, /\.transfer-btn\.progress-complete-fade\s+progress\.transfer-progress-ring\s*\{[\s\S]*?opacity\s*:\s*0[\s\S]*?--ring-fill\s*:\s*(?:var\(--status-ok-alt\)|#7dd58a)/,
         'completion fade-out preserves green fill while opacity fades to 0');
 
     // Reduced-motion gating: smooth --transfer-progress transition only on active/complete states.
@@ -592,8 +653,13 @@ test('app.css satisfies Modern Web Guidance progress-ring contract (registered @
     assert.match(appCss, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?progress\.transfer-progress-ring\s*\{[\s\S]*?forced-color-adjust\s*:\s*none[\s\S]*?--ring-fill\s*:\s*CanvasText[\s\S]*?--ring-track\s*:\s*Canvas/,
         'preserves ring visibility in Windows forced-colors mode');
 
-    // Suppress badge dot while ring is visible, position compact count pill outside the ring, keep 26x26 geometry and static clearance.
-    assert.match(appCss, /\.transfer-btn\{[^}]*width:26px;height:26px/, 'titlebar button keeps 26x26 geometry');
+    // Circular 26x26 button, toned-down active icon (restored on hover), static clearance, click-through count.
+    assert.match(appCss, /\.transfer-btn\{[^}]*width:26px;height:26px;border-radius:50%/,
+        'titlebar button keeps 26x26 circular geometry matching #btn-add-tab/#btn-menu');
+    assert.match(appCss, /\.transfer-btn\.progress-active\s*,\s*\.transfer-btn\.progress-indeterminate\s*\{\s*color\s*:\s*var\(--text-2\)\s*\}/,
+        'tones active transfer icon to --text-2 so the accent ring leads visually');
+    assert.match(appCss, /\.transfer-btn\.progress-active:hover\s*,\s*\.transfer-btn\.progress-indeterminate:hover\s*\{\s*color\s*:\s*var\(--text-1\)\s*\}/,
+        'restores active transfer icon to --text-1 on hover');
     assert.match(appCss, /(?:^|\n)\s*#transfer-btn\s*\{[^}]*margin-right\s*:\s*4px/,
         'reserves static 4px right margin on #transfer-btn so badge clearance causes zero layout shift');
     assert.doesNotMatch(appCss, /(?:#transfer-btn|\.transfer-btn)\.progress-(?:active|indeterminate|complete)[^{]*\{[^}]*margin-right\s*:/,
@@ -601,22 +667,27 @@ test('app.css satisfies Modern Web Guidance progress-ring contract (registered @
     assert.match(appCss, /(?:^|\n)\s*\.transfer-count\s*\{[^}]*pointer-events\s*:\s*none/,
         'keeps base .transfer-count click-through so protruding badge never intercepts adjacent clicks');
 
-    const activeCountRule = appCss.match(
-        /\.transfer-btn\.progress-active\s+\.transfer-count\s*,\s*\.transfer-btn\.progress-indeterminate\s+\.transfer-count\s*,\s*\.transfer-btn\.progress-complete\s+\.transfer-count\s*\{([^}]*)\}/,
+    // Chrome-style count badge: hidden by default during progress, revealed only on .count-multi (>=2).
+    assert.match(appCss, /\.transfer-btn\.progress-active\s+\.transfer-count\s*,\s*\.transfer-btn\.progress-indeterminate\s+\.transfer-count\s*,\s*\.transfer-btn\.progress-complete\s+\.transfer-count\s*\{\s*display\s*:\s*none\s*\}/,
+        'hides .transfer-count by default during single-transfer progress and completion');
+
+    const multiCountRule = appCss.match(
+        /\.transfer-btn\.count-multi\.progress-active\s+\.transfer-count\s*,\s*\.transfer-btn\.count-multi\.progress-indeterminate\s+\.transfer-count\s*\{([^}]*)\}/,
     );
-    assert.ok(activeCountRule, 'defines outside-ring .transfer-count positioning for active, indeterminate, and complete states');
-    const activeCountBody = activeCountRule[1];
-    assert.match(activeCountBody, /bottom\s*:\s*-5px/, 'anchors ring-active .transfer-count at bottom: -5px');
-    assert.match(activeCountBody, /right\s*:\s*-5px/, 'anchors ring-active .transfer-count at right: -5px');
-    assert.match(activeCountBody, /min-width\s*:\s*11px/, 'compacts ring-active .transfer-count min-width to 11px');
-    assert.match(activeCountBody, /height\s*:\s*11px/, 'compacts ring-active .transfer-count height to 11px');
-    assert.match(activeCountBody, /padding\s*:\s*0\s+2\.5px/, 'compacts ring-active .transfer-count horizontal padding');
-    assert.match(activeCountBody, /border-radius\s*:\s*6px/, 'uses 6px pill radius on compact .transfer-count');
-    assert.match(activeCountBody, /font-size\s*:\s*8px/, 'uses 8px font-size on compact .transfer-count');
-    assert.match(activeCountBody, /line-height\s*:\s*1(?:\s*;|\s*$)/, 'uses unitless line-height: 1 on compact .transfer-count');
-    assert.match(activeCountBody, /box-shadow\s*:\s*0\s+0\s+0\s+1px\s+var\(--surface-win\)/,
-        'separates .transfer-count pill from the ring with a 1px surface cutout shadow');
-    assert.match(activeCountBody, /pointer-events\s*:\s*none/, 'keeps ring-active .transfer-count click-through');
+    assert.ok(multiCountRule, 'defines Chrome-style >=2 .count-multi .transfer-count rule');
+    const multiCountBody = multiCountRule[1];
+    assert.match(multiCountBody, /display\s*:\s*flex/, 'reveals multi-transfer badge as flex container');
+    assert.match(multiCountBody, /right\s*:\s*-4px/, 'anchors multi badge at right: -4px');
+    assert.match(multiCountBody, /bottom\s*:\s*-4px/, 'anchors multi badge at bottom: -4px');
+    assert.match(multiCountBody, /width\s*:\s*12px[\s\S]*?height\s*:\s*12px/, 'uses 12x12 circular multi badge');
+    assert.match(multiCountBody, /border-radius\s*:\s*50%/, 'uses circular 50% radius on multi badge');
+    assert.match(multiCountBody, /background\s*:\s*var\(--surface-win\)/, 'uses toolbar surface cutout background');
+    assert.match(multiCountBody, /color\s*:\s*rgb\(var\(--accent-rgb\)\)/, 'uses accent numeral ink');
+    assert.match(multiCountBody, /font-size\s*:\s*0\b/, 'hides raw numeric textContent when ::after displays data-badge');
+    assert.match(multiCountBody, /pointer-events\s*:\s*none/, 'keeps multi badge click-through');
+
+    assert.match(appCss, /\.transfer-btn\.count-multi\.progress-active\s+\.transfer-count::after\s*,\s*\.transfer-btn\.count-multi\.progress-indeterminate\s+\.transfer-count::after\s*\{[^}]*content\s*:\s*attr\(data-badge\)[^}]*font-size\s*:\s*9px/,
+        'renders capped data-badge text via ::after at 9px');
 
     assert.match(appCss, /\.transfer-btn\.progress-active\s+\.transfer-badge-dot\s*,\s*\.transfer-btn\.progress-indeterminate\s+\.transfer-badge-dot\s*\{\s*display\s*:\s*none\s*\}/,
         'suppresses corner badge dot while progress ring is active');

@@ -36,8 +36,10 @@ function mkEl(over = {}) {
         tagName: 'DIV', style: {}, dataset: {}, children: [],
         _listeners: new Map(), _cw: 0, _ch: 0, parentElement: null,
         className: '', id: '', innerHTML: '', textContent: '', value: '',
-        setAttribute(k, v) { if (k === 'id') this.id = v; this['$' + k] = v; },
+        setAttribute(k, v) { const s = String(v); if (k === 'id') this.id = s; this['$' + k] = s; },
         getAttribute(k) { const v = this['$' + k]; return v === undefined ? null : v; },
+        removeAttribute(k) { if (k === 'id') this.id = ''; delete this['$' + k]; },
+        hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this, '$' + k); },
         appendChild(c) {
             if (c.parentElement) {
                 const i = c.parentElement.children.indexOf(c);
