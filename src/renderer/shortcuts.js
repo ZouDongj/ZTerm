@@ -642,9 +642,9 @@ async function loadAboutInfo() {
         if (!info) return;
         const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
         set('about-ver', '版本 ' + (info.version || '?'));
-        set('about-fw', 'Electron ' + (info.electron || '?'));
-        set('about-engine', 'xterm.js ' + (info.xterm || '?') + ' + node-pty');
-        set('about-ssh', 'russh ' + (info.russh || '?'));
+        set('about-fw', info.electron || 'Tauri 2');
+        set('about-engine', (info.xterm || 'xterm.js') + ' + portable-pty');
+        set('about-ssh', info.russh || 'russh');
     } catch(e) {}
     // Reset the update card each time the about page opens: no stale result.
     _stopUpdatePoll();

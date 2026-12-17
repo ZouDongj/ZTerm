@@ -621,10 +621,11 @@ function bindReducedMotionBodyClass(reducedMotion, doc = (typeof document !== 'u
     // Top-bar menu shortcut hints must reflect user customization: fill them right after loadSettings
     if (typeof updateMenuShortcuts === 'function') updateMenuShortcuts();
     const _winEl = document.querySelector('.window');
-    if (_winEl && _settingsConfig.animations === false) {
-        _winEl.classList.add('no-animations');
-        // The splash lives outside .window, so sibling selectors cannot reach it: mirror the anchor onto body (app.css depends on it)
-        document.body.classList.add('no-animations');
+    if (_settingsConfig.animations === false) {
+        if (_winEl && _winEl.classList) _winEl.classList.add('no-animations');
+        // Mirror onto body so elements outside .window (startup splash and
+        // sibling overlays like session selector / SSH template picker) honor it.
+        if (document.body && document.body.classList) document.body.classList.add('no-animations');
     }
     // The font preload and initial native reduced-motion query must land before
     // the first terminal opens and draws; everything above does not create terminals.

@@ -5236,8 +5236,10 @@ async function main() {
       const panel = document.querySelector('#overlay-qc .qc-panel');
       const items = [...document.querySelectorAll('#qc-list .v3-item')];
       const sel = document.querySelector('#qc-list .v3-item[data-selected]');
+      const unsel = items.find(e => !e.hasAttribute('data-selected'));
       const itemCs = items.length ? getComputedStyle(items[0]) : null;
       const barCs = sel ? getComputedStyle(sel, '::before') : null;
+      const unselBarCs = unsel ? getComputedStyle(unsel, '::before') : null;
       return {
         open: document.getElementById('overlay-qc').classList.contains('open'),
         title: document.getElementById('qc-title')?.textContent,
@@ -5249,7 +5251,12 @@ async function main() {
         roleOpt: items.length > 0 && items.every(e => e.getAttribute('role') === 'option' && ['true', 'false'].includes(e.getAttribute('aria-selected'))),
         selAria: sel ? sel.getAttribute('aria-selected') : '',
         selBg: sel ? getComputedStyle(sel).backgroundColor : '',
-        barContent: barCs ? barCs.content : '',
+        barWidth: barCs ? barCs.width : '',
+        barOp: barCs ? barCs.opacity : '',
+        barTransProp: barCs ? barCs.transitionProperty : '',
+        barTransDur: barCs ? barCs.transitionDuration : '',
+        hasUnsel: !!unsel,
+        unselBarOp: unselBarCs ? unselBarCs.opacity : '',
         itemTransProp: itemCs ? itemCs.transitionProperty : '',
         itemTransDur: itemCs ? itemCs.transitionDuration : '',
         bodyReduced: document.body.classList.contains('reduced-motion'),
@@ -5262,27 +5269,34 @@ async function main() {
       const m = String(bg || '').match(/rgba\(\s*255\s*,\s*255\s*,\s*255\s*,\s*([0-9.]+)\s*\)/);
       return !!m && Math.abs(parseFloat(m[1]) - 0.075) < 0.005;
     };
+    const isSelectedBar = (s) => !!s && s.barWidth === '3px' &&
+      Math.abs(parseFloat(s.barOp) - 0.95) < 0.01 &&
+      (!s.hasUnsel || s.unselBarOp === '0');
     const v3ItemTransOk = (s) => {
-      if (!s || s.barContent !== 'none') return false;
+      if (!isSelectedBar(s)) return false;
       // Fail-closed: only an authoritative native animations-off snapshot
-      // authorizes D7's transition:none!important path; otherwise require 80ms.
+      // authorizes D7's transition:none!important path; otherwise require 80ms row + 100ms bar.
       if (classifyAnimationPhaseSkip(s.rmSnapshot).skip === true) {
-        return s.bodyReduced === true && s.itemTransProp === 'none' && s.itemTransDur === '0s';
+        return s.bodyReduced === true &&
+          s.itemTransProp === 'none' && s.itemTransDur === '0s' &&
+          s.barTransProp === 'none' && s.barTransDur === '0s';
       }
       return s.bodyReduced === false &&
         s.itemTransProp.includes('background-color') && s.itemTransProp.includes('border-color') &&
-        s.itemTransProp.includes('color') && s.itemTransDur.includes('0.08s');
+        s.itemTransProp.includes('color') && s.itemTransDur.includes('0.08s') &&
+        s.barTransProp.includes('opacity') && s.barTransProp.includes('scale') &&
+        s.barTransDur.includes('0.1s');
     };
     const qcOk = !!qcStruct && qcStruct.open === true && qcStruct.title === '快捷命令' && qcStruct.close === true &&
       qcStruct.searchBox === true && qcStruct.focus === 'qc-input' && qcStruct.rows >= 1 &&
       qcStruct.sections.length >= 1 && qcStruct.roleOpt === true && qcStruct.selAria === 'true' &&
-      isNeutralSelBg(qcStruct.selBg) && qcStruct.barContent === 'none' &&
+      isNeutralSelBg(qcStruct.selBg) && isSelectedBar(qcStruct) &&
       (qcStruct.manage || '').includes('管理命令') && qcStruct.hints === 3;
     check('快捷命令浮窗：选择器风格结构 + 数据与选中态', qcOk === true, JSON.stringify(qcStruct));
     // Selection chrome transitions background-color, border-color, and color at 80ms ease-out
-    // using a neutral luminance layer without a left accent bar (or transition:none under D7 reduced motion).
+    // with the unified 3px left accent bar (100ms opacity/scale, or transition:none under D7 reduced motion).
     const qcTransOk = v3ItemTransOk(qcStruct);
-    check('快捷命令浮窗：选中态 80ms 过渡 + 中性亮度层无左竖条', qcTransOk === true, JSON.stringify(qcStruct));
+    check('快捷命令浮窗：选中态 80ms 过渡 + 中性亮度层与左侧强调竖条', qcTransOk === true, JSON.stringify(qcStruct));
     await shot('qc-overlay');
     const qcEsc = await cdp.eval(`(() => {
       document.getElementById('qc-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
@@ -5302,8 +5316,10 @@ async function main() {
       const narrowedItems = [...document.querySelectorAll('#palette-list .v3-item')];
       const narrowed = narrowedItems.length;
       const sel = document.querySelector('#palette-list .v3-item[data-selected]');
+      const unsel = narrowedItems.find(e => !e.hasAttribute('data-selected'));
       const itemCs = narrowedItems.length ? getComputedStyle(narrowedItems[0]) : null;
       const barCs = sel ? getComputedStyle(sel, '::before') : null;
+      const unselBarCs = unsel ? getComputedStyle(unsel, '::before') : null;
       return {
         open: document.getElementById('overlay-palette').classList.contains('open'),
         title: document.getElementById('palette-title')?.textContent,
@@ -5314,7 +5330,12 @@ async function main() {
         selAria: sel ? sel.getAttribute('aria-selected') : '',
         hasKbd: !!document.querySelector('#palette-list .v3-kbd'),
         selBg: sel ? getComputedStyle(sel).backgroundColor : '',
-        barContent: barCs ? barCs.content : '',
+        barWidth: barCs ? barCs.width : '',
+        barOp: barCs ? barCs.opacity : '',
+        barTransProp: barCs ? barCs.transitionProperty : '',
+        barTransDur: barCs ? barCs.transitionDuration : '',
+        hasUnsel: !!unsel,
+        unselBarOp: unselBarCs ? unselBarCs.opacity : '',
         itemTransProp: itemCs ? itemCs.transitionProperty : '',
         itemTransDur: itemCs ? itemCs.transitionDuration : '',
         bodyReduced: document.body.classList.contains('reduced-motion'),
