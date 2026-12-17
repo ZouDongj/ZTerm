@@ -2002,13 +2002,7 @@ function wireTerminal(tab, tabId) {
             }
             try {
                 const clipboard = require('electron').clipboard;
-                if (_settingsConfig.richTextCopy) {
-                    // Rich text copy: convert ANSI to HTML
-                    const html = _ansiToHtml(sel, term);
-                    clipboard.write({ text, html });
-                } else {
-                    clipboard.writeText(text);
-                }
+                clipboard.writeText(text);
             } catch(e) {}
         }
     });
@@ -2289,13 +2283,7 @@ function wireTerminalToPane(tab, pane) {
             }
             try {
                 const clipboard = require('electron').clipboard;
-                if (_settingsConfig.richTextCopy) {
-                    // Rich text copy: convert ANSI to HTML
-                    const html = _ansiToHtml(sel, term);
-                    clipboard.write({ text, html });
-                } else {
-                    clipboard.writeText(text);
-                }
+                clipboard.writeText(text);
             } catch(e) {}
         }
     });

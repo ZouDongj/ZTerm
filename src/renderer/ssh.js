@@ -91,10 +91,17 @@ function openSessionSelector() {
     const items = getSessionItems('');
     const defId = 'local_' + getDefaultLocalProfile().id;
     _sessionSel.activeId = items.some(i => i.id === defId) ? defId : (items.length ? items[0].id : null);
-    // Scroll the preselected row into view: the default local profile is not
-    // necessarily among the first few items.
-    _syncSessionSelection(true);
+    // Apply aria-selected and aria-activedescendant before opening so the
+    // first visible paint holds the selected state without flashing a CSS
+    // transition when scrollTop resets.
+    _syncSessionSelection(false);
     openOverlay('overlay-sessions');
+    const list = document.getElementById('sessions-list');
+    if (list) list.scrollTop = 0;
+    // Scroll the preselected row into view after opening so scrollIntoView
+    // runs on a visible layout box; resetting scrollTop first clears stale
+    // scroll offsets while leaving first-fold selections at the top.
+    _syncSessionSelection(true);
     _bindSessionKeys();
     // Focus only while this exact opening is still live (a close/reopen within
     // the delay must not steal focus back).
@@ -1163,8 +1170,13 @@ function openSSHTemplatePicker(opener) {
     _updateSshTemplateClearBtn();
     const items = renderSSHTemplateList('');
     _sshTpl.activeId = items.length ? items[0].id : null;
-    _syncSshTemplateSelection(true);
+    // Apply aria-selected before opening so the first visible paint has no
+    // transition flash when scrollTop resets.
+    _syncSshTemplateSelection(false);
     openOverlay('overlay-ssh-template');
+    const list = document.getElementById('ssh-template-list');
+    if (list) list.scrollTop = 0;
+    _syncSshTemplateSelection(true);
     _bindSshTemplateKeys();
     // Focus only while this exact opening is still live.
     const openToken = _sshTpl;
