@@ -7,13 +7,14 @@ const GAP_PX = 8; // fixed pixel gap between panes
 // never touches unrelated animations (CSS color transitions, bell flash)
 // living on the same element.
 const STRIP_SLIDE_ID = 'zterm-strip-slide';
+const STRIP_SLIDE_TIMING = { duration: 180, easing: 'cubic-bezier(0.05, 0.7, 0.1, 1)' };
 const _stripInlineHolds = new WeakMap();
 
-function _holdStripSlideInline(el, transform) {
-    if (!el.style) return;
+function _holdStripSlideInline(el, offset) {
+    if (!el.style || !Number.isFinite(offset)) return;
     const previous = el.style.transform || '';
-    el.style.transform = transform;
-    _stripInlineHolds.set(el, { value: el.style.transform, previous });
+    el.style.transform = `translateX(${offset}px)`;
+    _stripInlineHolds.set(el, { value: el.style.transform, previous, offset });
 }
 
 function _cancelStripSlides(el) {
@@ -28,30 +29,60 @@ function _cancelStripSlides(el) {
     try { el.getAnimations().forEach(a => { if (a.id === STRIP_SLIDE_ID) a.cancel(); }); } catch (e) {}
 }
 
-// An element's current composited translateX (0 when unanimated): the
-// computed style reflects in-flight WAAPI values, so a follow-up slide
-// chains from where the tab actually is instead of snapping back to 0.
+// An element's current composited translateX (0 when unanimated): prefers the
+// cached numeric offset of an owned inline hold (avoiding interleaved
+// getComputedStyle recalculations across followers during burst closes), and
+// otherwise reads computed style (reflecting in-flight WAAPI values) so a
+// follow-up slide chains from where the tab actually is instead of snapping to 0.
 function _stripSlideOffset(el) {
+    const inline = _stripInlineHolds.get(el);
+    if (inline && el.style && el.style.transform === inline.value && Number.isFinite(inline.offset)) {
+        return inline.offset;
+    }
     try {
-        const t = getComputedStyle(el).transform;
-        if (!t || t === 'none') return 0;
-        const e = new DOMMatrixReadOnly(t).e;
-        return Number.isFinite(e) ? e : 0;
-    } catch (e) { return 0; }
+        if (typeof getComputedStyle === 'function' && typeof DOMMatrixReadOnly === 'function') {
+            const t = getComputedStyle(el).transform;
+            if (t && t !== 'none') {
+                const e = new DOMMatrixReadOnly(t).e;
+                if (Number.isFinite(e)) return e;
+            }
+        }
+    } catch (e) {}
+    return 0;
+}
+
+// Execute (or snap under reduced motion) a composited tab-strip slide.
+// Always cancels any prior strip-owned slide first so toggling reduced motion
+// mid-flight retires active WAAPI holds without touching unrelated animations.
+function _runStripSlide(el, from, to, fill, reducedMotion) {
+    _cancelStripSlides(el);
+    if (reducedMotion) {
+        if (fill === 'forwards' && Number.isFinite(to) && Math.abs(to) >= 0.5) {
+            _holdStripSlideInline(el, to);
+        }
+        return;
+    }
+    if (!Number.isFinite(from) || !Number.isFinite(to)) return;
+    if (fill === 'forwards' && Math.abs(from - to) < 0.5) {
+        if (Math.abs(to) >= 0.5) _holdStripSlideInline(el, to);
+        return;
+    }
+    if (typeof el.animate !== 'function') return;
+    try {
+        const opts = fill ? { ...STRIP_SLIDE_TIMING, fill } : { ...STRIP_SLIDE_TIMING };
+        const anim = el.animate(
+            [{ transform: `translateX(${from}px)` }, { transform: `translateX(${to}px)` }],
+            opts);
+        anim.id = STRIP_SLIDE_ID;
+    } catch (e) {}
 }
 
 // Slide a strip tab by `delta` from its CURRENT visual offset — a rapid
 // close burst retargets the follower mid-flight instead of restarting it
 // from 0 (which read as a right-then-left jump).
-function _slideStripTab(el, delta, fill) {
+function _slideStripTab(el, delta, fill, reducedMotion) {
     const from = _stripSlideOffset(el);
-    _cancelStripSlides(el);
-    try {
-        const anim = el.animate(
-            [{ transform: `translateX(${from}px)` }, { transform: `translateX(${from + delta}px)` }],
-            { duration: 180, easing: 'cubic-bezier(0.05, 0.7, 0.1, 1)', fill: fill || 'none' });
-        anim.id = STRIP_SLIDE_ID;
-    } catch (e) {}
+    _runStripSlide(el, from, from + delta, fill || 'none', reducedMotion);
 }
 
 // Clean up per-backend-session renderer caches when a session is torn down or
@@ -1646,14 +1677,16 @@ const TabManager = {
             // discards element-level animations) via _reholdStripSlides.
             const vp = document.getElementById('tab-viewport');
             const dx = (tabEl.offsetWidth || 0) + 2; // one slot + the strip gap
-            if (vp && !this._dragTab && Number.isFinite(dx) && dx > 0 && typeof tabEl.animate === 'function') {
+            const reducedMotion = this._isStripReducedMotion();
+            if (vp && !this._dragTab && Number.isFinite(dx) && dx > 0
+                && (reducedMotion || typeof tabEl.animate === 'function')) {
                 let past = false;
                 vp.querySelectorAll('.tab').forEach(el => {
                     if (el === tabEl) { past = true; return; }
-                    if (!past || typeof el.animate !== 'function') return;
+                    if (!past || (!reducedMotion && typeof el.animate !== 'function')) return;
                     // A sibling already dying keeps its own slot+slide.
                     if (this._closingTabs.has(el.getAttribute('data-tab'))) return;
-                    _slideStripTab(el, -dx, 'forwards');
+                    _slideStripTab(el, -dx, 'forwards', reducedMotion);
                 });
                 // The add/menu buttons are flex siblings AFTER the viewport
                 // (app.css #tab-viewport keeps them outside the clip), so the
@@ -1674,7 +1707,9 @@ const TabManager = {
                 if (!buttonsStay) {
                     for (const btnId of ['btn-add-tab', 'btn-menu']) {
                         const btn = document.getElementById(btnId);
-                        if (btn && typeof btn.animate === 'function') _slideStripTab(btn, -dx, 'forwards');
+                        if (btn && (reducedMotion || typeof btn.animate === 'function')) {
+                            _slideStripTab(btn, -dx, 'forwards', reducedMotion);
+                        }
                     }
                 }
             }
@@ -2304,6 +2339,7 @@ const TabManager = {
     // measured into the new animation, not into FLIP's dx).
     _reholdStripSlides(vp, prevRects) {
         if (!vp || this._dragTab || this._closingTabs.size === 0 || !vp.querySelectorAll) return;
+        const reducedMotion = this._isStripReducedMotion();
         let cumDx = 0;
         vp.querySelectorAll('.tab').forEach(el => {
             const tabId = el.getAttribute('data-tab');
@@ -2311,25 +2347,22 @@ const TabManager = {
                 cumDx += (el.offsetWidth || 0) + 2; // dying slot + strip gap
                 return;
             }
-            if (cumDx <= 0 || typeof el.animate !== 'function' || !el.getBoundingClientRect) return;
+            if (cumDx <= 0) return;
+            const to = -cumDx;
+            if (reducedMotion) {
+                el._stripSlideHeld = true;
+                _runStripSlide(el, to, to, 'forwards', true);
+                return;
+            }
+            if (typeof el.animate !== 'function' || !el.getBoundingClientRect) return;
+            _cancelStripSlides(el); // drop any stale hold on reused nodes BEFORE measuring pure layout
             const prev = prevRects ? prevRects.get(tabId) : null;
             const layoutLeft = el.getBoundingClientRect().left;
             // Continue from where the OLD element visually was (its in-flight
             // slide is in the capture), never from the bare layout position.
             const from = prev == null ? 0 : prev - layoutLeft;
-            const to = -cumDx;
             el._stripSlideHeld = true;
-            _cancelStripSlides(el);
-            if (Math.abs(from - to) < 0.5) {
-                _holdStripSlideInline(el, `translateX(${to}px)`);
-                return;
-            }
-            try {
-                const anim = el.animate(
-                    [{ transform: `translateX(${from}px)` }, { transform: `translateX(${to}px)` }],
-                    { duration: 180, easing: 'cubic-bezier(0.05, 0.7, 0.1, 1)', fill: 'forwards' });
-                anim.id = STRIP_SLIDE_ID;
-            } catch (e) {}
+            _runStripSlide(el, from, to, 'forwards', false);
         });
     },
 
@@ -2345,42 +2378,45 @@ const TabManager = {
         const bar = document.getElementById('tabbar');
         if (!bar) return;
         // Same skip conditions as the close-initiation slide: in the pinned
-        // states a close never moves the buttons, so there is no hold to
-        // re-anchor.
+        // states a close never moves the buttons, so retire any obsolete hold
+        // from a prior sparse state immediately instead of waiting for doRemove.
         if (bar.classList.contains('tabbar-overflow')
-            || (bar.classList.contains('tabbar-sharing') && !this._deferStripRelayout)) return;
+            || (bar.classList.contains('tabbar-sharing') && !this._deferStripRelayout)) {
+            for (const btnId of ['btn-add-tab', 'btn-menu']) {
+                const btn = document.getElementById(btnId);
+                if (btn) _cancelStripSlides(btn);
+            }
+            return;
+        }
+        const reducedMotion = this._isStripReducedMotion();
         let cumDx = 0;
         vp.querySelectorAll('.tab').forEach(el => {
             if (this._closingTabs.has(el.getAttribute('data-tab'))) cumDx += (el.offsetWidth || 0) + 2;
         });
         for (const btnId of ['btn-add-tab', 'btn-menu']) {
             const btn = document.getElementById(btnId);
-            if (!btn || typeof btn.animate !== 'function' || !btn.getBoundingClientRect) continue;
+            if (!btn) continue;
+            const to = -cumDx;
+            if (reducedMotion) {
+                _runStripSlide(btn, to, to, 'forwards', true);
+                continue;
+            }
+            if (typeof btn.animate !== 'function' || !btn.getBoundingClientRect) continue;
             _cancelStripSlides(btn); // drop the stale hold BEFORE measuring the pure layout position
             const layoutLeft = btn.getBoundingClientRect().left;
             const prev = prevRects ? prevRects.get(btnId) : null;
             const from = prev == null ? 0 : prev - layoutLeft;
-            const to = -cumDx;
-            if (Math.abs(from - to) < 0.5) {
-                _holdStripSlideInline(btn, `translateX(${to}px)`);
-                continue;
-            }
-            try {
-                const anim = btn.animate(
-                    [{ transform: `translateX(${from}px)` }, { transform: `translateX(${to}px)` }],
-                    { duration: 180, easing: 'cubic-bezier(0.05, 0.7, 0.1, 1)', fill: 'forwards' });
-                anim.id = STRIP_SLIDE_ID;
-            } catch (e) {}
+            _runStripSlide(btn, from, to, 'forwards', false);
         }
     },
 
     // FLIP helpers for the tab strip. Positions are animated with WAAPI
     // composite transforms only — layout-property transitions stay banned on
     // the strip (they stall the WebView2 host message pump; see the .tab-exit
-    // comment in app.css). Returns null while a tab drag is live: drag
-    // positions are pointer-driven and must never be smoothed.
+    // comment in app.css). Returns null while a tab drag or reduced motion is
+    // active: drag positions are pointer-driven and reduced motion skips FLIP.
     _captureStripRects(vp) {
-        if (!vp || this._dragTab || !vp.querySelectorAll) return null;
+        if (!vp || this._dragTab || this._isStripReducedMotion() || !vp.querySelectorAll) return null;
         const rects = new Map();
         vp.querySelectorAll('.tab').forEach(el => {
             const r = el.getBoundingClientRect && el.getBoundingClientRect();
@@ -2398,28 +2434,26 @@ const TabManager = {
     },
 
     _applyStripFlip(vp, prevRects) {
-        if (!vp || !prevRects || prevRects.size === 0 || this._dragTab) return;
+        if (!vp || this._dragTab || !vp.querySelectorAll) return;
+        const canFlip = !this._isStripReducedMotion() && !!(prevRects && prevRects.size > 0);
         vp.querySelectorAll('.tab').forEach(el => {
             // A re-held close slide owns this tab's offset for this render.
-            if (el._stripSlideHeld) return;
-            if (typeof el.animate !== 'function') return;
+            if (el._stripSlideHeld) {
+                el._stripSlideHeld = false;
+                return;
+            }
+            // Cancel any stale strip slide/hold BEFORE measuring pure layout or
+            // returning early (reduced motion, empty prevRects, or dx === 0 on
+            // reused nodes such as renameKeep after doRemove). Only our own
+            // tagged slides are touched — CSS transitions and bell flash stay.
+            _cancelStripSlides(el);
+            if (!canFlip || typeof el.animate !== 'function' || !el.getBoundingClientRect) return;
             const prev = prevRects.get(el.getAttribute('data-tab'));
             if (prev == null) return; // newborn tab: no prior position to slide from
             const r = el.getBoundingClientRect();
             const dx = prev - r.left;
             if (!Number.isFinite(dx) || Math.abs(dx) < 0.5) return;
-            // Cancel a still-running (or forwards-filled) strip slide: its
-            // composite offset was measured into dx, so cancelling +
-            // re-animating from dx chains the motion instead of
-            // double-applying it. Only our own tagged slides are touched —
-            // CSS transitions and the bell flash share the element.
-            _cancelStripSlides(el);
-            try {
-                const anim = el.animate(
-                    [{ transform: `translateX(${dx}px)` }, { transform: 'translateX(0px)' }],
-                    { duration: 180, easing: 'cubic-bezier(0.05, 0.7, 0.1, 1)' });
-                anim.id = STRIP_SLIDE_ID;
-            } catch (e) {}
+            _runStripSlide(el, dx, 0, null, false);
         });
     },
 
