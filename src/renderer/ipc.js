@@ -399,6 +399,12 @@ ipcRenderer.on('pty-output', (event, { tabId, data, nativeTrace }) => {
             if (pane) {
                 diagnostics?.routed(diagnostic, pane, data);
                 if (!tab._contentBuffer) tab._contentBuffer = '';
+                if (pane.term && ptyBuffers[tabId]) {
+                    const pending = ptyBuffers[tabId];
+                    delete ptyBuffers[tabId];
+                    _writeBufferedOutput(tab, pane, pending,
+                        pane.term._ztermReplayPending ? { conservative: true } : undefined);
+                }
                 // Observe the RAW bytes first, then the transport filter,
                 // then write with a parse-watermark callback.
                 const inkSeq = _inkFeed(pane, tab, pane, data);
@@ -1206,8 +1212,8 @@ ipcRenderer.on('pty-exit', (event, { tabId }) => {
     for (const tab of TabManager.tabs) {
         if (tab.splitRoot) {
             const pane = _findPaneByBackendId(tab, tabId);
-            if (pane && pane.term) {
-                _writeTerm(pane.term, '\r\n\x1b[33m[Process exited]\x1b[0m\r\n');
+            if (pane) {
+                if (pane.term) _writeTerm(pane.term, '\r\n\x1b[33m[Process exited]\x1b[0m\r\n');
                 tab.connected = false;
                 // Local twin of an SSH failure: process gone, id retained —
                 // pending input for THIS pane is cancelled.

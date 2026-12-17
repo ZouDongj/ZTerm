@@ -476,6 +476,18 @@ function _sshConnectWithCredentials(tab, pane) {
     send(null);
 }
 
+const _TABS_CRED_DECRYPT_FAIL_MSG = '已保存的密码无法在此计算机上解密，请编辑该连接并重新输入密码';
+
+function _isTabsCredentialDecryptFailure(res, err) {
+    if (typeof _isCredentialDecryptFailure === 'function') {
+        return _isCredentialDecryptFailure(res, err);
+    }
+    const kind = res && (res.errorKind || res.kind);
+    if (kind === 'credential-decrypt-failed') return true;
+    const msg = String((res && res.error) || (err && err.message) || err || '');
+    return /decrypt|解密/i.test(msg);
+}
+
 // Pane header connection state — single source of truth shared by buildPane,
 // the _renderSplit node-reuse branch and the ipc.js SSH lifecycle paths. Same
 // predicate family as pane-fields.js paneConnectedState: an explicit
@@ -1149,9 +1161,10 @@ const TabManager = {
                     ipcRenderer.invoke('register-credential', {
                         encryptedPassword: sshOpts._encryptedPwd,
                         privateKeyPath: sshOpts.privateKey,
-                    }).then(({ credId, error, errorKind, kind }) => {
+                    }).then((res) => {
+                        const { credId, error, errorKind, kind } = res || {};
                         const reTab = this.tabs.find(x => x.id === capturedId);
-                        if (!reTab || reTab.connected) {
+                        if (!reTab || this._closingTabs.has(reTab.id) || reTab.connected) {
                             // The registration outlived its consumer (the tab
                             // closed or connected another way): nobody will
                             // hold this handle — release the plaintext now.
@@ -1159,6 +1172,7 @@ const TabManager = {
                             return;
                         }
                         if (error || !credId) {
+                            if (credId) ipcRenderer.send('revoke-credential', { credId });
                             failRestoreRegistration(reTab, error, errorKind || kind);
                             return;
                         }
@@ -1166,7 +1180,7 @@ const TabManager = {
                         _sshConnectWithCredentials(reTab, null);
                     }).catch((e) => {
                         const reTab = this.tabs.find(x => x.id === capturedId);
-                        if (reTab && !reTab.connected) {
+                        if (reTab && !this._closingTabs.has(reTab.id) && !reTab.connected) {
                             failRestoreRegistration(reTab, (e && e.message) || e, null);
                         }
                     });
@@ -4871,16 +4885,52 @@ const TabManager = {
             p._bgUnreadPendingVisit = true;
             if (p.type === 'ssh' && p._sshHost) {
                 const prof = (this.sshProfiles || []).find(x => x.id === p._sshProfileId);
+                const isPaneAlive = () => this.tabs.includes(tab)
+                    && !this._closingTabs.has(tab.id)
+                    && !p._closing
+                    && !!tab.splitRoot
+                    && getAllPanes(tab).includes(p);
+                const failPaneRestore = (res, err) => {
+                    p.connected = false;
+                    if (_isTabsCredentialDecryptFailure(res, err)) {
+                        p._sshErrored = true;
+                        if (typeof showToast === 'function') {
+                            const msg = typeof _CRED_DECRYPT_FAIL_MSG === 'string'
+                                ? _CRED_DECRYPT_FAIL_MSG
+                                : _TABS_CRED_DECRYPT_FAIL_MSG;
+                            showToast(msg, true);
+                        }
+                    }
+                    if (typeof _updatePaneDot === 'function') _updatePaneDot(p, false);
+                    else if (typeof _refreshPaneHeaderState === 'function') _refreshPaneHeaderState(p);
+                    if (typeof _aggregateSplitConnected === 'function') _aggregateSplitConnected(tab);
+                    this.render();
+                };
                 // Credential registration is async; spawn the backend when it completes
                 const doSpawn = (credId) => {
                     if (credId) p._sshCredId = credId;
                     this._spawnBackendForPane(p, tab);
                 };
-                if (prof && (prof.encryptedPassword !== undefined || prof.privateKeyPath)) {
+                if (prof && (prof.encryptedPassword || prof.privateKeyPath)) {
                     ipcRenderer.invoke('register-credential', {
-                        encryptedPassword: prof.encryptedPassword,
-                        privateKeyPath: prof.privateKeyPath,
-                    }).then(({ credId }) => doSpawn(credId)).catch(() => doSpawn(null));
+                        encryptedPassword: prof.encryptedPassword || '',
+                        privateKeyPath: prof.privateKeyPath || '',
+                    }).then((res) => {
+                        const { credId, error } = res || {};
+                        if (!isPaneAlive() || p.connected || p._pendingAttempt) {
+                            if (credId) ipcRenderer.send('revoke-credential', { credId });
+                            return;
+                        }
+                        if (error || !credId) {
+                            if (credId) ipcRenderer.send('revoke-credential', { credId });
+                            failPaneRestore(res, null);
+                            return;
+                        }
+                        doSpawn(credId);
+                    }).catch((e) => {
+                        if (!isPaneAlive() || p.connected || p._pendingAttempt) return;
+                        failPaneRestore(null, e);
+                    });
                 } else {
                     doSpawn(null);
                 }
