@@ -197,3 +197,78 @@ test('a throwing focus restore in the hostkey cleanup still drains the overlay s
     assert.equal(overlay.classList.contains('open'), false, 'the hostkey dialog is closed');
     assert.equal(decisions(ctx, 'ssh_F').length, 1, 'the pending decision was still sent');
 });
+
+test('host-key verification ssh-error never auto-retries even when host, path, or OS text matches handshake keywords', async () => {
+    const hostkeyMsg = 'SSH host key verification (network.corp:22): read known_hosts C:\\Users\\geoff\\AppData\\Roaming\\ZTerm\\known_hosts.json: The semaphore timeout period has expired';
+    for (const { label, payload } of [
+        {
+            label: 'explicit retryable:false with keyword-heavy hostkey error',
+            payload: { error: hostkeyMsg, retryable: false },
+        },
+        {
+            label: 'prefix guard without retryable field',
+            payload: { error: hostkeyMsg },
+        },
+        {
+            label: 'explicit retryable:false on rejected key for keyword-bearing hostname',
+            payload: { error: 'SSH connect (tcp/handshake network.corp:22): Unknown server key', retryable: false },
+        },
+    ]) {
+        const ctx = loadVm();
+        const toasts = [];
+        ctx.showToast = (msg, isError) => toasts.push({ msg, isError: !!isError });
+        const invokes = [];
+        ctx.ipcRenderer.invoke = (cmd, p) => {
+            invokes.push({ cmd, payload: p });
+            return new Promise(() => {});
+        };
+        const tab = pendingSshTab(ctx, 't_hk_err');
+        const attemptId = tab._pendingAttempt;
+        await new Promise(r => setTimeout(r, 0));
+        ctx.__emit('ssh-connecting', { tabId: 'ssh_hk_err', attemptId });
+        const initialConnects = invokes.filter(i => i.cmd === 'ssh-connect').length;
+        assert.equal(initialConnects, 1, `${label}: initial ssh-connect started`);
+
+        ctx.__emit('ssh-error', { tabId: 'ssh_hk_err', attemptId, ...payload });
+
+        const termText = tab.term.buffer.active.lines.map(l => l.text).join('\n');
+        assert.equal(tab._sshRetried || 0, 0, `${label}: must not consume retry budget`);
+        assert.equal(tab._sessionFailed, true, `${label}: must mark session failed immediately`);
+        assert.equal(tab._sshErrored, true, `${label}: must mark tab errored immediately`);
+        assert.equal(tab._sshConnecting, false, `${label}: must clear connecting flag`);
+        assert.ok(
+            termText.includes('[SSH Error]') && termText.includes(payload.error),
+            `${label}: must write actionable [SSH Error] into terminal`
+        );
+        assert.ok(
+            !termText.includes('retrying in'),
+            `${label}: must not print retry notice`
+        );
+        assert.ok(
+            toasts.some(t => t.isError && t.msg.includes(payload.error)),
+            `${label}: must surface actionable error in error toast`
+        );
+
+        // Advancing well past every retry backoff window must never spawn a retry connect.
+        ctx.__tq.advance(30000);
+        await new Promise(r => setTimeout(r, 0));
+        assert.equal(
+            invokes.filter(i => i.cmd === 'ssh-connect').length,
+            initialConnects,
+            `${label}: advancing virtual clock must not spawn any retry ssh-connect`
+        );
+    }
+
+    // Control guard: a retryable transient handshake timeout still enters auto-retry in this harness.
+    const ctrlCtx = loadVm();
+    const ctrlTab = pendingSshTab(ctrlCtx, 't_hk_ctrl');
+    const ctrlAttempt = ctrlTab._pendingAttempt;
+    ctrlCtx.__emit('ssh-connecting', { tabId: 'ssh_hk_ctrl', attemptId: ctrlAttempt });
+    ctrlCtx.__emit('ssh-error', {
+        tabId: 'ssh_hk_ctrl',
+        attemptId: ctrlAttempt,
+        error: 'SSH connect (tcp/handshake 10.0.0.1:22): timed out after 30s (no response)',
+        retryable: true,
+    });
+    assert.equal(ctrlTab._sshRetried, 1, 'control guard: retryable transient error still auto-retries');
+});

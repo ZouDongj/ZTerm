@@ -731,6 +731,31 @@ pub struct SshHandler {
     /// pauses ssh_connect's establishment deadline so user thinking time never
     /// counts as a stuck server (P3-08).
     pub user_waiting: Arc<std::sync::atomic::AtomicBool>,
+    /// Actionable failure reason recorded when `check_server_key` fails closed
+    /// due to a `known_hosts` path, read, parse, or write error, so
+    /// `ssh_connect` surfaces the real cause instead of russh's generic
+    /// "Unknown server key".
+    pub hostkey_error: Arc<Mutex<Option<String>>>,
+}
+
+/// Format a failed `russh::client::connect` error for `ssh-error` and RPC
+/// return. When `check_server_key` recorded an actionable `known_hosts`
+/// failure before returning `Ok(false)`, surface that reason directly instead
+/// of russh's opaque `Unknown server key`.
+fn format_ssh_connect_error(addr: &str, hostkey_error: Option<&str>, err: &russh::Error) -> String {
+    if let Some(reason) = hostkey_error {
+        format!("SSH host key verification ({addr}): {reason}")
+    } else {
+        format!("SSH connect (tcp/handshake {addr}): {err}")
+    }
+}
+
+/// Host-key verification failures (either a fail-closed `known_hosts` error or
+/// a rejected server key) are deterministic and must never trigger renderer
+/// handshake auto-retries, even if the hostname, profile path, or OS error
+/// message happens to contain transient-error keywords.
+fn ssh_connect_error_is_retryable(hostkey_error: Option<&str>, err: &russh::Error) -> bool {
+    hostkey_error.is_none() && !matches!(err, russh::Error::UnknownKey)
 }
 
 /// Classify a session-level disconnect into a UI kind + human-readable text.
@@ -935,62 +960,49 @@ impl russh::client::Handler for SshHandler {
         use russh::keys::HashAlg;
         let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
         let algorithm = server_public_key.algorithm().to_string();
-        let status = match known_hosts_check(&self.host, self.port, &fingerprint).await {
-            Ok(status) => status,
-            Err(err) => {
-                eprintln!(
-                    "[zterm] known_hosts check failed closed for {}:{}: {}",
-                    self.host, self.port, err
-                );
-                return Ok(false);
-            }
-        };
-        match status {
-            HostKeyStatus::Known => Ok(true),
-            HostKeyStatus::Unknown => {
-                known_hosts_trust(&self.host, self.port, &algorithm, &fingerprint).await;
-                Ok(true)
-            }
-            HostKeyStatus::Mismatch {
-                old_algorithm,
-                old_fingerprint,
-            } => {
+        let host = self.host.clone();
+        let port = self.port;
+        let tab_id = self.tab_id.clone();
+        let attempt = self.attempt.clone();
+        let app = self.app.clone();
+        let decisions = Arc::clone(&self.decisions);
+        let user_waiting = Arc::clone(&self.user_waiting);
+        let new_algorithm = algorithm.clone();
+        let new_fingerprint = fingerprint.clone();
+        let accepted = verify_server_host_key(
+            known_hosts_path(),
+            &self.host,
+            self.port,
+            &algorithm,
+            &fingerprint,
+            &self.hostkey_error,
+            move |old_algorithm, old_fingerprint| async move {
                 // Fingerprint changed, possible MITM: suspend the connection until the user decides (parity with the Electron version's onHostKey)
                 let (tx, rx) = oneshot::channel::<HostKeyDecision>();
-                self.decisions.lock().insert(self.tab_id.clone(), tx);
-                let _ = self.app.emit(
+                decisions.lock().insert(tab_id.clone(), tx);
+                let _ = app.emit(
                     "ssh-hostkey-mismatch",
                     json!({
-                        "tabId": self.tab_id,
-                        "attemptId": self.attempt,
-                        "host": self.host,
-                        "port": self.port,
+                        "tabId": tab_id,
+                        "attemptId": attempt,
+                        "host": host,
+                        "port": port,
                         "oldAlgorithm": old_algorithm,
                         "oldFingerprint": old_fingerprint,
-                        "newAlgorithm": algorithm,
-                        "newFingerprint": fingerprint,
+                        "newAlgorithm": new_algorithm,
+                        "newFingerprint": new_fingerprint,
                     }),
                 );
                 // The dialog's wait is user time, not a stuck server: pause the
                 // connect deadline while it is outstanding (P3-08).
-                self.user_waiting
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                let decision = rx.await;
-                self.user_waiting
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-                match decision {
-                    Ok(decision) => {
-                        if decision.accept && decision.trust {
-                            known_hosts_trust(&self.host, self.port, &algorithm, &fingerprint)
-                                .await;
-                        }
-                        Ok(decision.accept)
-                    }
-                    // No response (tab close / window exit force-rejects as fallback) → refuse the connection
-                    Err(_) => Ok(false),
-                }
-            }
-        }
+                user_waiting.store(true, std::sync::atomic::Ordering::Relaxed);
+                let decision = rx.await.ok();
+                user_waiting.store(false, std::sync::atomic::Ordering::Relaxed);
+                decision
+            },
+        )
+        .await;
+        Ok(accepted)
     }
 
     async fn disconnected(
@@ -1028,33 +1040,77 @@ impl russh::client::Handler for SshHandler {
 // Parity with the Electron version's known-hosts.js: %APPDATA%/ZTerm/known_hosts.json
 // Format: { "host:port": { "algorithm": "ssh-ed25519", "fingerprint": "SHA256:..." } }
 
-fn known_hosts_path() -> PathBuf {
-    let base = std::env::var("APPDATA")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("ZTerm").join("known_hosts.json")
+fn known_hosts_path() -> Result<PathBuf, String> {
+    known_hosts_path_from(std::env::var_os("APPDATA"), std::env::var_os("HOME"))
 }
 
-fn load_known_hosts_at(path: &std::path::Path) -> Value {
-    if path.exists() {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            if let Ok(v) = serde_json::from_str::<Value>(&content) {
-                return v;
-            }
+/// Derive the account-isolated `known_hosts.json` path from per-account
+/// environment roots (`APPDATA`, falling back to `HOME`), reusing
+/// `AccountDirs` so `%APPDATA%\ZTerm\known_hosts.json` is preserved and a
+/// missing account profile fails closed instead of falling back to `"."`.
+fn known_hosts_path_from(
+    appdata: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    let roaming = appdata
+        .filter(|value| !value.is_empty())
+        .or_else(|| home.filter(|value| !value.is_empty()));
+    let dirs = account_dirs_from(roaming, None)
+        .map_err(|err| format!("known_hosts path unavailable: {err}"))?;
+    Ok(dirs.known_hosts_path())
+}
+
+/// Read and validate `known_hosts.json` fail-closed.
+/// Only a genuine `NotFound` maps to an empty JSON object (first-time TOFU).
+/// Any other IO error, invalid JSON, or non-object JSON root returns `Err`
+/// without modifying the file on disk.
+fn load_known_hosts_at(path: &std::path::Path) -> Result<Value, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(format!("read known_hosts {}: {e}", path.display())),
+    };
+    let parsed = serde_json::from_str::<Value>(&content).map_err(|e| {
+        // Avoid serde_json's "EOF" wording so truncated files never match the
+        // renderer's transient-handshake retry heuristic.
+        if e.is_eof() {
+            format!(
+                "parse known_hosts {}: unexpected end of JSON at line {} column {}",
+                path.display(),
+                e.line(),
+                e.column()
+            )
+        } else {
+            format!("parse known_hosts {}: {e}", path.display())
+        }
+    })?;
+    if !parsed.is_object() {
+        return Err(format!(
+            "invalid known_hosts {}: expected JSON object",
+            path.display()
+        ));
+    }
+    Ok(parsed)
+}
+
+fn save_known_hosts_at(path: &std::path::Path, hosts: &Value) -> Result<(), String> {
+    if !hosts.is_object() {
+        return Err(format!(
+            "refusing to save non-object known_hosts {}",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create known_hosts directory {}: {e}", parent.display()))?;
         }
     }
-    json!({})
-}
-
-fn save_known_hosts_at(path: &std::path::Path, hosts: &Value) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let serialized = serde_json::to_string_pretty(hosts)
+        .map_err(|e| format!("serialize known_hosts {}: {e}", path.display()))?;
     // Atomic write: tmp + rename (parity with known-hosts.js)
-    let _ = atomic_write_config(
-        path,
-        &serde_json::to_string_pretty(hosts).unwrap_or_default(),
-    );
+    atomic_write_config(path, &serialized)
+        .map_err(|e| format!("write known_hosts {}: {e}", path.display()))
 }
 
 #[derive(Debug)]
@@ -1067,8 +1123,8 @@ enum HostKeyStatus {
     },
 }
 
-/// Known-host entry comparison (pure logic, unit-testable): no record → Unknown;
-/// matching fingerprint → Known; mismatch → Mismatch (carries the old algorithm and fingerprint).
+/// Known-host entry comparison (pure logic, unit-testable): no record -> Unknown;
+/// matching fingerprint -> Known; mismatch -> Mismatch (carries the old algorithm and fingerprint).
 fn check_known_host_entry(entry: Option<&Value>, fingerprint: &str) -> HostKeyStatus {
     match entry {
         None => HostKeyStatus::Unknown,
@@ -1093,24 +1149,12 @@ fn check_known_host_entry(entry: Option<&Value>, fingerprint: &str) -> HostKeySt
     }
 }
 
-async fn known_hosts_check(
-    host: &str,
-    port: u16,
-    fingerprint: &str,
-) -> Result<HostKeyStatus, String> {
-    known_hosts_check_at(
-        known_hosts_path(),
-        host.to_string(),
-        port,
-        fingerprint.to_string(),
-    )
-    .await
-}
-
 /// Read the known-hosts file on the blocking pool under `KNOWN_HOSTS_WRITE_LOCK`
 /// so a concurrent trust rewrite cannot race with the check and a slow or
-/// AV-scanned APPDATA read cannot park an async worker. A blocking-task failure
-/// returns Err so `check_server_key` fails closed instead of auto-trusting.
+/// AV-scanned APPDATA read cannot park an async worker. Any IO, parse, root
+/// shape, or blocking-task failure returns `Err` so verification fails closed
+/// instead of auto-trusting or overwriting existing entries.
+#[cfg(test)]
 async fn known_hosts_check_at(
     path: PathBuf,
     host: String,
@@ -1120,44 +1164,193 @@ async fn known_hosts_check_at(
     let id = format!("{}:{}", host, port);
     tokio::task::spawn_blocking(move || {
         let _guard = KNOWN_HOSTS_WRITE_LOCK.lock();
-        let hosts = load_known_hosts_at(&path);
-        check_known_host_entry(hosts.get(&id), &fingerprint)
+        let hosts = load_known_hosts_at(&path)?;
+        Ok(check_known_host_entry(hosts.get(&id), &fingerprint))
     })
     .await
-    .map_err(|e| format!("known_hosts check task failed: {e}"))
+    .map_err(|e| format!("known_hosts check task failed: {e}"))?
 }
 
-async fn known_hosts_trust(host: &str, port: u16, algorithm: &str, fingerprint: &str) {
-    known_hosts_trust_at(
-        known_hosts_path(),
-        host.to_string(),
-        port,
-        algorithm.to_string(),
-        fingerprint.to_string(),
-    )
-    .await;
+fn insert_and_save_known_host(
+    path: &std::path::Path,
+    hosts: &mut Value,
+    id: String,
+    algorithm: String,
+    fingerprint: String,
+) -> Result<(), String> {
+    let obj = hosts.as_object_mut().ok_or_else(|| {
+        format!(
+            "invalid known_hosts {}: expected JSON object",
+            path.display()
+        )
+    })?;
+    obj.insert(
+        id,
+        json!({ "algorithm": algorithm, "fingerprint": fingerprint }),
+    );
+    save_known_hosts_at(path, hosts)
+}
+
+#[derive(Debug)]
+enum HostKeyTofuOutcome {
+    /// Entry matched an existing record or was atomically persisted on first use.
+    Accepted,
+    /// Existing entry had a different fingerprint; disk was not modified.
+    Mismatch {
+        old_algorithm: String,
+        old_fingerprint: String,
+    },
+}
+
+/// Atomically check a host key and persist it on genuine first use (TOFU)
+/// under a single `KNOWN_HOSTS_WRITE_LOCK` critical section on the blocking
+/// pool. Eliminates the check-then-act window where concurrent first-use
+/// connects to the same `host:port` could overwrite each other's fingerprint
+/// without triggering a mismatch prompt, and avoids reading the file twice on
+/// first connect. Existing differing keys are never overwritten; any IO,
+/// parse, non-object-root, or save failure fails closed without wiping disk.
+async fn known_hosts_check_or_tofu_at(
+    path: PathBuf,
+    host: String,
+    port: u16,
+    algorithm: String,
+    fingerprint: String,
+) -> Result<HostKeyTofuOutcome, String> {
+    tokio::task::spawn_blocking(move || {
+        let _guard = KNOWN_HOSTS_WRITE_LOCK.lock();
+        let id = format!("{}:{}", host, port);
+        let mut hosts = load_known_hosts_at(&path)?;
+        match check_known_host_entry(hosts.get(&id), &fingerprint) {
+            HostKeyStatus::Known => Ok(HostKeyTofuOutcome::Accepted),
+            HostKeyStatus::Unknown => {
+                insert_and_save_known_host(&path, &mut hosts, id, algorithm, fingerprint)?;
+                Ok(HostKeyTofuOutcome::Accepted)
+            }
+            HostKeyStatus::Mismatch {
+                old_algorithm,
+                old_fingerprint,
+            } => Ok(HostKeyTofuOutcome::Mismatch {
+                old_algorithm,
+                old_fingerprint,
+            }),
+        }
+    })
+    .await
+    .map_err(|e| format!("known_hosts check task failed: {e}"))?
 }
 
 /// Serialize load-modify-save so concurrent trusts cannot overwrite each
 /// other's records, and run it on the blocking pool: both this write and the
 /// check read in check_server_key touch APPDATA from an async task, and a slow
 /// or AV-scanned read must not park a runtime worker (and every other
-/// session's I/O behind it).
+/// session's I/O behind it). Reloads fail-closed via `load_known_hosts_at` so
+/// an unreadable or corrupt file is never wiped, and propagates all save errors.
 async fn known_hosts_trust_at(
     path: PathBuf,
     host: String,
     port: u16,
     algorithm: String,
     fingerprint: String,
-) {
-    let _ = tokio::task::spawn_blocking(move || {
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
         let _guard = KNOWN_HOSTS_WRITE_LOCK.lock();
         let id = format!("{}:{}", host, port);
-        let mut hosts = load_known_hosts_at(&path);
-        hosts[id] = json!({ "algorithm": algorithm, "fingerprint": fingerprint });
-        save_known_hosts_at(&path, &hosts);
+        let mut hosts = load_known_hosts_at(&path)?;
+        insert_and_save_known_host(&path, &mut hosts, id, algorithm, fingerprint)
     })
-    .await;
+    .await
+    .map_err(|e| format!("known_hosts trust task failed: {e}"))?
+}
+
+/// Verify a server's host key against `known_hosts` with fail-closed semantics:
+/// - Resets `hostkey_error` on entry so stale state cannot leak across calls.
+/// - Any path-resolution, read, parse, or non-object-root error fails closed
+///   (returns `false` and records an actionable reason in `hostkey_error`),
+///   never falling back to TOFU or overwriting the file.
+/// - First-use TOFU runs check + persist atomically under a single
+///   `KNOWN_HOSTS_WRITE_LOCK` acquisition; if saving fails, verification fails
+///   closed and records the save error.
+/// - On a mismatch where the user accepts and trusts (`accept && trust`),
+///   persisting the replacement key must succeed or verification fails closed
+///   with the save error recorded (never silently ignored or clobbered by the
+///   post-connect toast).
+/// - On a mismatch where the user rejects or dismisses the dialog, returns
+///   `false` without setting `hostkey_error` (ordinary key rejection).
+async fn verify_server_host_key<F, Fut>(
+    path: Result<PathBuf, String>,
+    host: &str,
+    port: u16,
+    algorithm: &str,
+    fingerprint: &str,
+    hostkey_error: &Mutex<Option<String>>,
+    prompt_mismatch: F,
+) -> bool
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = Option<HostKeyDecision>>,
+{
+    *hostkey_error.lock() = None;
+    let path = match path {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!(
+                "[zterm] known_hosts path failed closed for {}:{}: {}",
+                host, port, err
+            );
+            *hostkey_error.lock() = Some(err);
+            return false;
+        }
+    };
+    let outcome = match known_hosts_check_or_tofu_at(
+        path.clone(),
+        host.to_string(),
+        port,
+        algorithm.to_string(),
+        fingerprint.to_string(),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            eprintln!(
+                "[zterm] known_hosts verification failed closed for {}:{}: {}",
+                host, port, err
+            );
+            *hostkey_error.lock() = Some(err);
+            return false;
+        }
+    };
+    match outcome {
+        HostKeyTofuOutcome::Accepted => true,
+        HostKeyTofuOutcome::Mismatch {
+            old_algorithm,
+            old_fingerprint,
+        } => match prompt_mismatch(old_algorithm, old_fingerprint).await {
+            Some(decision) => {
+                if decision.accept && decision.trust {
+                    if let Err(err) = known_hosts_trust_at(
+                        path,
+                        host.to_string(),
+                        port,
+                        algorithm.to_string(),
+                        fingerprint.to_string(),
+                    )
+                    .await
+                    {
+                        eprintln!(
+                            "[zterm] known_hosts save failed closed after mismatch approval for {}:{}: {}",
+                            host, port, err
+                        );
+                        *hostkey_error.lock() = Some(err);
+                        return false;
+                    }
+                }
+                decision.accept
+            }
+            // No response (tab close / window exit force-rejects as fallback) -> refuse the connection
+            None => false,
+        },
+    }
 }
 
 // ── Credential store ──
@@ -1302,6 +1495,10 @@ struct AccountDirs {
 impl AccountDirs {
     fn anchor_config_path(&self) -> PathBuf {
         self.roaming_root.join("ZTerm").join("config.json")
+    }
+
+    fn known_hosts_path(&self) -> PathBuf {
+        self.roaming_root.join("ZTerm").join("known_hosts.json")
     }
 
     fn default_data_dir(&self) -> PathBuf {
@@ -4612,6 +4809,11 @@ pub async fn ssh_connect(
     // The handler sets this while a host-key-mismatch dialog awaits the user:
     // the connect deadline pauses for it (thinking time is not a tarpit).
     let user_waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Shared host-key verification failure slot: check_server_key records
+    // actionable known_hosts path/read/parse/write failures here before
+    // returning Ok(false), so ssh_connect surfaces the real cause instead of
+    // russh's generic "Unknown server key".
+    let hostkey_error = Arc::new(Mutex::new(None::<String>));
 
     // The handshake races the cancel flag and a pausable deadline (P3-08): a
     // tarpitted peer or a tab close no longer parks the task forever.
@@ -4629,6 +4831,7 @@ pub async fn ssh_connect(
                 decisions: decision_state.inner().clone(),
                 disconnect_reason: Arc::clone(&disconnect_reason),
                 user_waiting: Arc::clone(&user_waiting),
+                hostkey_error: Arc::clone(&hostkey_error),
             },
         ),
         &cancel_flag,
@@ -4644,11 +4847,14 @@ pub async fn ssh_connect(
             // indistinguishable between TCP drops, handshake failures and
             // auth rejections once wrapped; the phase narrows server-side
             // vs credential-side causes on the first report.
+            let hostkey_reason = hostkey_error.lock().clone();
+            let msg = format_ssh_connect_error(&addr, hostkey_reason.as_deref(), &e);
+            let retryable = ssh_connect_error_is_retryable(hostkey_reason.as_deref(), &e);
             let _ = app.emit(
                 "ssh-error",
-                json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": format!("SSH connect (tcp/handshake {addr}): {e}") }),
+                json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": msg, "retryable": retryable }),
             );
-            format!("SSH connect (tcp/handshake {addr}): {e}")
+            msg
         })?,
         EstablishOutcome::Cancelled => {
             return Ok(json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }));
@@ -11035,7 +11241,8 @@ mod tests {
             "ssh-ed25519".to_string(),
             "SHA256:abc".to_string(),
         )
-        .await;
+        .await
+        .unwrap();
 
         let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["example.test:2222"]["algorithm"], "ssh-ed25519");
@@ -11096,10 +11303,690 @@ mod tests {
 
         let _ = release_tx.send(());
         holder.join().unwrap();
-        runtime.block_on(write_task).unwrap();
+        runtime.block_on(write_task).unwrap().unwrap();
         let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["blocked.test:22"]["fingerprint"], "SHA256:blocked");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_hosts_path_from_uses_account_root_and_fails_closed_when_missing() {
+        let missing = known_hosts_path_from(None, None).unwrap_err();
+        assert!(
+            missing.contains("known_hosts path unavailable"),
+            "missing account root must explain why known_hosts is unavailable: {missing}"
+        );
+        assert!(known_hosts_path_from(Some(std::ffi::OsString::new()), None).is_err());
+        assert!(known_hosts_path_from(
+            Some(std::ffi::OsString::new()),
+            Some(std::ffi::OsString::new())
+        )
+        .is_err());
+
+        // Preserves %APPDATA%\ZTerm\known_hosts.json parity for existing users.
+        let from_appdata = known_hosts_path_from(
+            Some(std::ffi::OsString::from("P:/users/a/roaming")),
+            Some(std::ffi::OsString::from("P:/users/a")),
+        )
+        .unwrap();
+        assert_eq!(
+            from_appdata,
+            PathBuf::from("P:/users/a/roaming/ZTerm/known_hosts.json")
+        );
+
+        // Falls back to HOME only when APPDATA is absent or empty.
+        let from_home =
+            known_hosts_path_from(None, Some(std::ffi::OsString::from("P:/users/a"))).unwrap();
+        assert_eq!(
+            from_home,
+            PathBuf::from("P:/users/a/ZTerm/known_hosts.json")
+        );
+        let from_home_empty_appdata = known_hosts_path_from(
+            Some(std::ffi::OsString::new()),
+            Some(std::ffi::OsString::from("P:/users/a")),
+        )
+        .unwrap();
+        assert_eq!(
+            from_home_empty_appdata,
+            PathBuf::from("P:/users/a/ZTerm/known_hosts.json")
+        );
+    }
+
+    #[tokio::test]
+    async fn known_hosts_first_use_then_known_mismatch_and_multi_host_preserve() {
+        let dir = config_test_dir("known_hosts_first_use");
+        let path = dir.join("nested").join("known_hosts.json");
+
+        // Genuine first use (missing parent dir + file): returns Unknown without creating file.
+        let first = known_hosts_check_at(
+            path.clone(),
+            "alpha.test".to_string(),
+            22,
+            "SHA256:alpha1".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(first, HostKeyStatus::Unknown));
+        assert!(!path.exists());
+
+        // Trust creates parent dir and persists entry; subsequent check returns Known.
+        known_hosts_trust_at(
+            path.clone(),
+            "alpha.test".to_string(),
+            22,
+            "ssh-ed25519".to_string(),
+            "SHA256:alpha1".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            known_hosts_check_at(
+                path.clone(),
+                "alpha.test".to_string(),
+                22,
+                "SHA256:alpha1".to_string(),
+            )
+            .await
+            .unwrap(),
+            HostKeyStatus::Known
+        ));
+
+        // Changed key reports Mismatch with original algorithm and fingerprint.
+        match known_hosts_check_at(
+            path.clone(),
+            "alpha.test".to_string(),
+            22,
+            "SHA256:alpha2".to_string(),
+        )
+        .await
+        .unwrap()
+        {
+            HostKeyStatus::Mismatch {
+                old_algorithm,
+                old_fingerprint,
+            } => {
+                assert_eq!(old_algorithm, "ssh-ed25519");
+                assert_eq!(old_fingerprint, "SHA256:alpha1");
+            }
+            other => panic!("expected Mismatch, got {:?}", other),
+        }
+
+        // Trusting a second host preserves existing entries.
+        known_hosts_trust_at(
+            path.clone(),
+            "beta.test".to_string(),
+            2222,
+            "rsa-sha2-512".to_string(),
+            "SHA256:beta1".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            known_hosts_check_at(
+                path.clone(),
+                "alpha.test".to_string(),
+                22,
+                "SHA256:alpha1".to_string(),
+            )
+            .await
+            .unwrap(),
+            HostKeyStatus::Known
+        ));
+        assert!(matches!(
+            known_hosts_check_at(
+                path,
+                "beta.test".to_string(),
+                2222,
+                "SHA256:beta1".to_string(),
+            )
+            .await
+            .unwrap(),
+            HostKeyStatus::Known
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn known_hosts_corrupt_json_fails_closed_and_preserves_original_bytes() {
+        let dir = config_test_dir("known_hosts_corrupt");
+        for (name, raw) in [
+            ("syntax", b"{corrupt: [1, 2".as_slice()),
+            ("truncated", b"{\"host:22\": ".as_slice()),
+            ("empty", b"".as_slice()),
+        ] {
+            let path = dir.join(format!("known_hosts_{name}.json"));
+            std::fs::write(&path, raw).unwrap();
+
+            let check_err = known_hosts_check_at(
+                path.clone(),
+                "host".to_string(),
+                22,
+                "SHA256:new".to_string(),
+            )
+            .await
+            .unwrap_err();
+            let prefix = format!("parse known_hosts {}: ", path.display());
+            let suffix = check_err.strip_prefix(&prefix).unwrap_or_else(|| {
+                panic!("{name}: expected parse error with prefix '{prefix}', got '{check_err}'")
+            });
+            assert!(
+                !suffix.to_ascii_lowercase().contains("eof"),
+                "{name}: parse reason must avoid 'eof' regardless of checkout path: {suffix}"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                raw,
+                "{name}: check must not alter corrupt known_hosts bytes"
+            );
+
+            let trust_err = known_hosts_trust_at(
+                path.clone(),
+                "host".to_string(),
+                22,
+                "ssh-ed25519".to_string(),
+                "SHA256:new".to_string(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                trust_err.contains("parse known_hosts"),
+                "{name}: trust must fail closed on corrupt file, got {trust_err}"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                raw,
+                "{name}: trust must preserve corrupt known_hosts bytes untouched"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn known_hosts_non_object_json_fails_closed_and_preserves_original_bytes() {
+        let dir = config_test_dir("known_hosts_non_object");
+        for (name, raw) in [
+            ("array", b"[\"a\"]".as_slice()),
+            ("null", b"null".as_slice()),
+            ("string", b"\"bad\"".as_slice()),
+            ("number", b"123".as_slice()),
+            ("bool", b"true".as_slice()),
+        ] {
+            let path = dir.join(format!("known_hosts_{name}.json"));
+            std::fs::write(&path, raw).unwrap();
+
+            let check_err = known_hosts_check_at(
+                path.clone(),
+                "host".to_string(),
+                22,
+                "SHA256:new".to_string(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                check_err.contains("expected JSON object"),
+                "{name}: expected object-root error, got {check_err}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), raw);
+
+            let trust_err = known_hosts_trust_at(
+                path.clone(),
+                "host".to_string(),
+                22,
+                "ssh-ed25519".to_string(),
+                "SHA256:new".to_string(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                trust_err.contains("expected JSON object"),
+                "{name}: trust must reject non-object root, got {trust_err}"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                raw,
+                "{name}: original non-object bytes must stay untouched"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn known_hosts_unreadable_directory_path_fails_closed() {
+        let dir = config_test_dir("known_hosts_unreadable_dir");
+        let path = dir.join("known_hosts.json");
+        std::fs::create_dir(&path).unwrap();
+
+        let load_err = load_known_hosts_at(&path).unwrap_err();
+        assert!(
+            load_err.contains("read known_hosts"),
+            "directory path must fail as read error, not Unknown: {load_err}"
+        );
+        let check_err = known_hosts_check_at(
+            path.clone(),
+            "host".to_string(),
+            22,
+            "SHA256:new".to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert!(check_err.contains("read known_hosts"));
+        let trust_err = known_hosts_trust_at(
+            path.clone(),
+            "host".to_string(),
+            22,
+            "ssh-ed25519".to_string(),
+            "SHA256:new".to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert!(trust_err.contains("read known_hosts"));
+        assert!(path.is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn known_hosts_unwritable_target_propagates_save_error() {
+        let dir = config_test_dir("known_hosts_unwritable");
+
+        // Case 1: parent path is an existing regular file so create_dir_all fails.
+        let blocking_parent = dir.join("not_a_dir");
+        std::fs::write(&blocking_parent, b"keep-me").unwrap();
+        let blocked_path = blocking_parent.join("known_hosts.json");
+        let save_err = save_known_hosts_at(&blocked_path, &json!({})).unwrap_err();
+        assert!(
+            save_err.contains("create known_hosts directory"),
+            "expected directory creation error, got {save_err}"
+        );
+        let trust_err = known_hosts_trust_at(
+            blocked_path,
+            "host".to_string(),
+            22,
+            "ssh-ed25519".to_string(),
+            "SHA256:new".to_string(),
+        )
+        .await
+        .unwrap_err();
+        assert!(trust_err.contains("create known_hosts directory"));
+        assert_eq!(std::fs::read(&blocking_parent).unwrap(), b"keep-me");
+
+        // Case 2: target path is an existing directory so atomic rename fails.
+        let dir_target = dir.join("target_is_dir.json");
+        std::fs::create_dir(&dir_target).unwrap();
+        let rename_err = save_known_hosts_at(&dir_target, &json!({})).unwrap_err();
+        assert!(
+            rename_err.contains("write known_hosts"),
+            "expected atomic write error on directory target, got {rename_err}"
+        );
+        assert!(
+            !dir_target.with_extension("json.tmp").exists(),
+            "failed atomic write must not leave a .tmp file behind"
+        );
+
+        // Case 3: non-object value passed directly to save_known_hosts_at is refused.
+        let valid_path = dir.join("valid_target.json");
+        assert!(save_known_hosts_at(&valid_path, &json!([])).is_err());
+        assert!(!valid_path.exists());
+
+        // Case 4: read-only existing known_hosts.json fails write and keeps original bytes intact.
+        #[cfg(windows)]
+        {
+            let ro_path = dir.join("readonly_known_hosts.json");
+            let original = serde_json::to_string_pretty(&json!({
+                "keep.test:22": { "algorithm": "ssh-ed25519", "fingerprint": "SHA256:keep" }
+            }))
+            .unwrap();
+            std::fs::write(&ro_path, &original).unwrap();
+            let mut perms = std::fs::metadata(&ro_path).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&ro_path, perms).unwrap();
+
+            let ro_res = known_hosts_trust_at(
+                ro_path.clone(),
+                "new.test".to_string(),
+                22,
+                "ssh-ed25519".to_string(),
+                "SHA256:new".to_string(),
+            )
+            .await;
+
+            // Clear read-only before assertions so cleanup always succeeds.
+            let mut writable = std::fs::metadata(&ro_path).unwrap().permissions();
+            writable.set_readonly(false);
+            std::fs::set_permissions(&ro_path, writable).unwrap();
+
+            let ro_err = ro_res.unwrap_err();
+            assert!(
+                ro_err.contains("write known_hosts"),
+                "expected write error on read-only target, got {ro_err}"
+            );
+            assert_eq!(std::fs::read_to_string(&ro_path).unwrap(), original);
+            assert!(!ro_path.with_extension("json.tmp").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn verify_server_host_key_enforces_fail_closed_contract() {
+        let dir = config_test_dir("verify_server_host_key");
+
+        // 1. Missing account profile root fails closed and records actionable reason.
+        let err_slot = Mutex::new(None::<String>);
+        let prompted = Arc::new(AtomicBool::new(false));
+        let prompted_ref = Arc::clone(&prompted);
+        let ok = verify_server_host_key(
+            known_hosts_path_from(None, None),
+            "host.test",
+            22,
+            "ssh-ed25519",
+            "SHA256:fp1",
+            &err_slot,
+            move |_, _| async move {
+                prompted_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                Some(HostKeyDecision {
+                    accept: true,
+                    trust: true,
+                })
+            },
+        )
+        .await;
+        assert!(!ok);
+        assert!(!prompted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(err_slot
+            .lock()
+            .as_deref()
+            .is_some_and(|m| m.contains("known_hosts path unavailable")));
+
+        // 2. Corrupt file fails closed without prompting and preserves corrupt bytes.
+        let corrupt_path = dir.join("corrupt.json");
+        std::fs::write(&corrupt_path, b"{broken").unwrap();
+        let err_slot = Mutex::new(None::<String>);
+        let ok = verify_server_host_key(
+            Ok(corrupt_path.clone()),
+            "host.test",
+            22,
+            "ssh-ed25519",
+            "SHA256:fp1",
+            &err_slot,
+            |_, _| async { panic!("corrupt known_hosts must not invoke mismatch prompt") },
+        )
+        .await;
+        assert!(!ok);
+        assert!(err_slot
+            .lock()
+            .as_deref()
+            .is_some_and(|m| m.contains("parse known_hosts")));
+        assert_eq!(std::fs::read(&corrupt_path).unwrap(), b"{broken");
+
+        // 3. TOFU on unwritable path fails closed and records the save error.
+        let file_parent = dir.join("blocker_file");
+        std::fs::write(&file_parent, b"blocker").unwrap();
+        let err_slot = Mutex::new(None::<String>);
+        let ok = verify_server_host_key(
+            Ok(file_parent.join("known_hosts.json")),
+            "host.test",
+            22,
+            "ssh-ed25519",
+            "SHA256:fp1",
+            &err_slot,
+            |_, _| async { panic!("TOFU must not invoke mismatch prompt") },
+        )
+        .await;
+        assert!(!ok);
+        assert!(err_slot
+            .lock()
+            .as_deref()
+            .is_some_and(|m| m.contains("create known_hosts directory")));
+
+        // 4. Genuine first use (TOFU) persists and succeeds, clearing any stale hostkey_error;
+        // subsequent check is Known.
+        let live_path = dir.join("live").join("known_hosts.json");
+        let err_slot = Mutex::new(Some("stale error from earlier call".to_string()));
+        let ok = verify_server_host_key(
+            Ok(live_path.clone()),
+            "host.test",
+            22,
+            "ssh-ed25519",
+            "SHA256:fp1",
+            &err_slot,
+            |_, _| async { panic!("TOFU must not invoke mismatch prompt") },
+        )
+        .await;
+        assert!(ok);
+        assert!(
+            err_slot.lock().is_none(),
+            "verify_server_host_key must clear stale hostkey_error on entry"
+        );
+        let ok = verify_server_host_key(
+            Ok(live_path.clone()),
+            "host.test",
+            22,
+            "ssh-ed25519",
+            "SHA256:fp1",
+            &err_slot,
+            |_, _| async { panic!("Known host must not invoke mismatch prompt") },
+        )
+        .await;
+        assert!(ok);
+        assert!(err_slot.lock().is_none());
+
+        // 5. Mismatch rejected by user returns false with no hostkey_error and keeps old entry.
+        let err_slot = Mutex::new(None::<String>);
+        let ok = verify_server_host_key(
+            Ok(live_path.clone()),
+            "host.test",
+            22,
+            "rsa-sha2-512",
+            "SHA256:fp2",
+            &err_slot,
+            |old_alg, old_fp| async move {
+                assert_eq!(old_alg, "ssh-ed25519");
+                assert_eq!(old_fp, "SHA256:fp1");
+                Some(HostKeyDecision {
+                    accept: false,
+                    trust: false,
+                })
+            },
+        )
+        .await;
+        assert!(!ok);
+        assert!(err_slot.lock().is_none());
+        assert!(matches!(
+            known_hosts_check_at(
+                live_path.clone(),
+                "host.test".to_string(),
+                22,
+                "SHA256:fp1".to_string(),
+            )
+            .await
+            .unwrap(),
+            HostKeyStatus::Known
+        ));
+
+        // 5b. Mismatch with dropped decision channel (None) returns false without hostkey_error.
+        let err_slot = Mutex::new(None::<String>);
+        let ok = verify_server_host_key(
+            Ok(live_path.clone()),
+            "host.test",
+            22,
+            "rsa-sha2-512",
+            "SHA256:fp2",
+            &err_slot,
+            |_, _| async { None },
+        )
+        .await;
+        assert!(!ok);
+        assert!(err_slot.lock().is_none());
+
+        // 6. Mismatch accepted with trust=false connects without altering stored key.
+        let err_slot = Mutex::new(None::<String>);
+        let ok = verify_server_host_key(
+            Ok(live_path.clone()),
+            "host.test",
+            22,
+            "rsa-sha2-512",
+            "SHA256:fp2",
+            &err_slot,
+            |_, _| async {
+                Some(HostKeyDecision {
+                    accept: true,
+                    trust: false,
+                })
+            },
+        )
+        .await;
+        assert!(ok);
+        assert!(err_slot.lock().is_none());
+        assert!(matches!(
+            known_hosts_check_at(
+                live_path.clone(),
+                "host.test".to_string(),
+                22,
+                "SHA256:fp1".to_string(),
+            )
+            .await
+            .unwrap(),
+            HostKeyStatus::Known
+        ));
+
+        // 7. Mismatch accepted with trust=true updates stored key and succeeds.
+        let err_slot = Mutex::new(None::<String>);
+        let ok = verify_server_host_key(
+            Ok(live_path.clone()),
+            "host.test",
+            22,
+            "rsa-sha2-512",
+            "SHA256:fp2",
+            &err_slot,
+            |_, _| async {
+                Some(HostKeyDecision {
+                    accept: true,
+                    trust: true,
+                })
+            },
+        )
+        .await;
+        assert!(ok);
+        assert!(err_slot.lock().is_none());
+        assert!(matches!(
+            known_hosts_check_at(
+                live_path.clone(),
+                "host.test".to_string(),
+                22,
+                "SHA256:fp2".to_string(),
+            )
+            .await
+            .unwrap(),
+            HostKeyStatus::Known
+        ));
+
+        // 8. Mismatch accepted with trust=true fails closed if file becomes corrupt while dialog is open.
+        let err_slot = Mutex::new(None::<String>);
+        let path_to_corrupt = live_path.clone();
+        let ok = verify_server_host_key(
+            Ok(live_path.clone()),
+            "host.test",
+            22,
+            "ssh-ed25519",
+            "SHA256:fp3",
+            &err_slot,
+            move |_, _| async move {
+                std::fs::write(&path_to_corrupt, b"{corrupted-mid-dialog").unwrap();
+                Some(HostKeyDecision {
+                    accept: true,
+                    trust: true,
+                })
+            },
+        )
+        .await;
+        assert!(!ok);
+        assert!(err_slot
+            .lock()
+            .as_deref()
+            .is_some_and(|m| m.contains("parse known_hosts")));
+        assert_eq!(std::fs::read(&live_path).unwrap(), b"{corrupted-mid-dialog");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn known_hosts_concurrent_tofu_for_same_host_never_overwrites_winner() {
+        let dir = config_test_dir("known_hosts_concurrent_tofu");
+        let path = dir.join("known_hosts.json");
+
+        let (res_a, res_b) = tokio::join!(
+            known_hosts_check_or_tofu_at(
+                path.clone(),
+                "race.test".to_string(),
+                22,
+                "ssh-ed25519".to_string(),
+                "SHA256:first".to_string(),
+            ),
+            known_hosts_check_or_tofu_at(
+                path.clone(),
+                "race.test".to_string(),
+                22,
+                "ssh-ed25519".to_string(),
+                "SHA256:second".to_string(),
+            ),
+        );
+
+        let (winner_fp, loser_outcome) = match (res_a.unwrap(), res_b.unwrap()) {
+            (HostKeyTofuOutcome::Accepted, other @ HostKeyTofuOutcome::Mismatch { .. }) => {
+                ("SHA256:first", other)
+            }
+            (other @ HostKeyTofuOutcome::Mismatch { .. }, HostKeyTofuOutcome::Accepted) => {
+                ("SHA256:second", other)
+            }
+            other => panic!("expected exactly one TOFU winner and one Mismatch, got {other:?}"),
+        };
+        match loser_outcome {
+            HostKeyTofuOutcome::Mismatch {
+                old_algorithm,
+                old_fingerprint,
+            } => {
+                assert_eq!(old_algorithm, "ssh-ed25519");
+                assert_eq!(old_fingerprint, winner_fp);
+            }
+            HostKeyTofuOutcome::Accepted => unreachable!(),
+        }
+        assert!(matches!(
+            known_hosts_check_at(path, "race.test".to_string(), 22, winner_fp.to_string(),)
+                .await
+                .unwrap(),
+            HostKeyStatus::Known
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_ssh_connect_error_prefers_recorded_hostkey_error() {
+        let generic = format_ssh_connect_error("example.test:22", None, &russh::Error::UnknownKey);
+        assert!(generic.starts_with("SSH connect (tcp/handshake example.test:22): "));
+
+        let detailed = format_ssh_connect_error(
+            "example.test:22",
+            Some("parse known_hosts C:/roaming/ZTerm/known_hosts.json: expected value"),
+            &russh::Error::UnknownKey,
+        );
+        assert_eq!(
+            detailed,
+            "SSH host key verification (example.test:22): parse known_hosts C:/roaming/ZTerm/known_hosts.json: expected value"
+        );
+
+        assert!(!ssh_connect_error_is_retryable(
+            Some("read known_hosts ..."),
+            &russh::Error::Disconnect
+        ));
+        assert!(!ssh_connect_error_is_retryable(
+            None,
+            &russh::Error::UnknownKey
+        ));
+        assert!(ssh_connect_error_is_retryable(
+            None,
+            &russh::Error::Disconnect
+        ));
     }
 
     #[tokio::test]
