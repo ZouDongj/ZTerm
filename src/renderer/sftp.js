@@ -2345,10 +2345,14 @@ const TransferManager = {
         const btn = document.getElementById('transfer-btn');
         if (btn) {
             const active = this._activeCount();
+            const isMulti = active >= 2;
+            btn.classList.toggle('count-multi', isMulti);
             const countEl = btn.querySelector('.transfer-count');
             if (countEl) {
                 const prevCount = countEl.textContent;
                 countEl.textContent = active > 0 ? active : '';
+                if (isMulti) countEl.setAttribute('data-badge', active > 9 ? '9+' : String(active));
+                else countEl.removeAttribute('data-badge');
                 if (active > 0 && String(active) !== prevCount) {
                     countEl.classList.remove('pulse');
                     void countEl.offsetWidth;

@@ -624,3 +624,90 @@ test('_wireSmoothCursorWebgl passes ZTermReducedMotion.query into createXtermWeb
     assert.equal(capturedOpts.reducedMotionQuery, ctx.ZTermReducedMotion.query,
         '_wireSmoothCursorWebgl must inject ZTermReducedMotion.query');
 });
+
+test('main.js bindReducedMotionBodyClass mirrors ZTermReducedMotion.query onto body.reduced-motion and app.css honors D7/D8/D6 tokens', async () => {
+    const mainSrc = fs.readFileSync(new URL('../src/renderer/main.js', import.meta.url), 'utf8');
+    const appCss = fs.readFileSync(new URL('../src/renderer/app.css', import.meta.url), 'utf8');
+
+    const fnMatch = mainSrc.match(/function bindReducedMotionBodyClass\([\s\S]*?\n\}/);
+    assert.ok(fnMatch, 'main.js defines bindReducedMotionBodyClass helper');
+    const bindIdx = mainSrc.indexOf('const syncReducedMotionBody = bindReducedMotionBodyClass(');
+    const readyIdx = mainSrc.indexOf('const reducedMotionReady =');
+    assert.ok(bindIdx > 0 && readyIdx > bindIdx,
+        'bootstrap binds body.reduced-motion before reducedMotionReady starts');
+    assert.match(mainSrc, /await Promise\.all\(\[fontPreload,\s*reducedMotionReady\]\);\s*\r?\n\s*syncReducedMotionBody\(\);/,
+        'bootstrap re-syncs body.reduced-motion once native reduced-motion probe settles');
+
+    const bindReducedMotionBodyClass = vm.runInNewContext(`(${fnMatch[0]})`);
+
+    // Reuse shared controller harness with an initially reduced page query, then push live native transitions.
+    const h = makeControllerHarness({
+        pageReduced: true,
+        invokeImpl: () => Promise.resolve({ animationsEnabled: true, remoteSession: false }),
+    });
+
+    const classes = new Set();
+    const fakeDoc = {
+        body: {
+            classList: {
+                toggle(cls, force) {
+                    const on = force === undefined ? !classes.has(cls) : !!force;
+                    if (on) classes.add(cls);
+                    else classes.delete(cls);
+                    return on;
+                },
+                contains(cls) { return classes.has(cls); },
+            },
+        },
+    };
+
+    const sync = bindReducedMotionBodyClass(h.controller, fakeDoc);
+    assert.equal(fakeDoc.body.classList.contains('reduced-motion'), true,
+        'initial sync reflects page prefers-reduced-motion: reduce');
+
+    // Native probe reports animations enabled -> removes body.reduced-motion via change event.
+    await h.controller.start();
+    assert.equal(fakeDoc.body.classList.contains('reduced-motion'), false,
+        'native animationsEnabled=true clears body.reduced-motion');
+
+    // Live OS toggle disables animations -> restores body.reduced-motion immediately.
+    h.emitNativePush({ animationsEnabled: false, remoteSession: false });
+    assert.equal(fakeDoc.body.classList.contains('reduced-motion'), true,
+        'native push animationsEnabled=false sets body.reduced-motion');
+
+    // Live OS toggle re-enables animations -> clears body.reduced-motion again.
+    h.emitNativePush({ animationsEnabled: true, remoteSession: false });
+    assert.equal(fakeDoc.body.classList.contains('reduced-motion'), false,
+        'native push animationsEnabled=true clears body.reduced-motion again');
+
+    // Explicit sync call and missing body / controller inputs stay safe.
+    sync();
+    assert.equal(fakeDoc.body.classList.contains('reduced-motion'), false);
+    assert.doesNotThrow(() => bindReducedMotionBodyClass(null, {}));
+    assert.doesNotThrow(() => bindReducedMotionBodyClass(h.controller, null));
+    h.controller.stop();
+
+    // CSS contract: D7 body.reduced-motion, IME transition:none guardrail, D8 --text-3, D6 --settings-row-h, D3 settings-pane no blur.
+    assert.match(appCss, /body\.reduced-motion \*[\s\S]*?transition:none!important;animation:none!important/,
+        'app.css disables transitions and animations when body.reduced-motion is active');
+    assert.match(appCss, /body\.reduced-motion \.window\.win-in\{animation:none!important\}/,
+        'app.css suppresses startup win-in animation under body.reduced-motion');
+    assert.match(appCss, /\.xterm \.xterm-helper-textarea,\.xterm \.composition-view\{transition:none;/,
+        'IME helper textarea and composition view keep transition:none');
+    assert.match(appCss, /--text-3:rgba\(255,255,255,\.47\)/, 'D8 lifts --text-3 to .47');
+    assert.match(appCss, /--t3:var\(--text-3\)/, 'legacy --t3 bridges to --text-3');
+    assert.match(appCss, /--settings-row-h:60px/, 'D6 sets --settings-row-h to 60px');
+    assert.match(appCss, /\.settings-pane\{[^}]*backdrop-filter:none;/, 'D3 removes no-op backdrop-filter on .settings-pane');
+
+    // Cascade invariants: shortcut buttons override .btn-outline (shortcuts.js attaches both),
+    // and .color-picker-actions button must not strip .color-picker-cancel / .color-picker-ok borders.
+    const outlineHoverIdx = appCss.indexOf('.btn-outline:hover{');
+    const shortcutBtnIdx = appCss.indexOf('.shortcut-edit-btn,.shortcut-reset-btn{');
+    const shortcutHoverIdx = appCss.indexOf('.shortcut-edit-btn:hover,.shortcut-reset-btn:hover{');
+    const shortcutCapIdx = appCss.indexOf('.shortcut-edit-btn.capturing{');
+    assert.ok(outlineHoverIdx > 0 && shortcutBtnIdx > outlineHoverIdx && shortcutHoverIdx > shortcutBtnIdx && shortcutCapIdx > shortcutHoverIdx,
+        'shortcut button rules follow .btn-outline:hover with .capturing last');
+    const cpBtnRule = appCss.match(/\.color-picker-actions button\{([^}]*)\}/);
+    assert.ok(cpBtnRule && !/\bborder\s*:\s*none\b/.test(cpBtnRule[1]),
+        '.color-picker-actions button must not declare border:none above .color-picker-cancel/.color-picker-ok');
+});

@@ -71,9 +71,9 @@ test('U-05: the busy spinner hides unless hovered/focused (pointer-events stay n
         .filter(r => r.includes('.tab-reconnect-busy') && r.includes('{'));
     assert.equal(rules.length, 2, 'exactly one hide rule and one reveal rule');
     const hide = rules.find(r => /opacity:0!important/.test(r));
-    const reveal = rules.find(r => /opacity:0\.72!important/.test(r));
+    const reveal = rules.find(r => /opacity:0\.8!important/.test(r));
     assert.ok(hide, 'a hide rule pins opacity 0');
-    assert.ok(reveal, 'a reveal rule keeps the reduced hover opacity');
+    assert.ok(reveal, 'a reveal rule keeps the v2 hover opacity (0.8)');
     // Hidden + inert in the base state AND on the active tab — .tab.active
     // alone must not reveal it (the connecting dot carries the state), and
     // .tab.active .tab-reconnect would otherwise re-enable pointer-events at
@@ -98,9 +98,13 @@ test('U-05: the busy spinner hides unless hovered/focused (pointer-events stay n
     assert.ok(revealFocusIdx > 0 && busyFocusIdx > revealFocusIdx,
         'the busy :focus-visible selector must come after the reveal rule to win the equal-specificity tie');
     // The reveal rule must follow the hide rule: on a hovered ACTIVE tab both
-    // match at 0,3,0 with !important, so sheet order decides (0.72 must win).
+    // match at 0,3,0 with !important, so sheet order decides (0.8 must win).
     assert.ok(css.indexOf('.tab-reconnect-busy,') < css.indexOf('.tab:hover .tab-reconnect-busy'),
         'the hide rule precedes the reveal rule so hover wins the equal-specificity opacity tie');
+    // Shared keyboard focus ring covers reconnect, normal-reconnect, busy (via
+    // .tab-reconnect), and close without altering pointer-events.
+    assert.match(css, /\.tab-reconnect:focus-visible,\.tab-reconnect-normal:focus-visible,\.tab-close:focus-visible\{outline:none;box-shadow:0 0 0 2px var\(--accent-ring\)\}/,
+        'tab micro-icons share the accent keyboard focus ring');
 });
 
 // ── U-07 ────────────────────────────────────────────────────────────────────

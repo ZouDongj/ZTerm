@@ -535,6 +535,21 @@ function armSplashHide() {
 }
 
 // ── Settings ──
+// Mirror OS reduced-motion preference onto document.body so CSS rules can
+// suppress transitions and animations uniformly alongside .window.no-animations.
+function bindReducedMotionBodyClass(reducedMotion, doc = (typeof document !== 'undefined' ? document : null)) {
+    const query = reducedMotion && reducedMotion.query;
+    const sync = () => {
+        if (!doc || !doc.body || !doc.body.classList || !query) return;
+        doc.body.classList.toggle('reduced-motion', query.matches === true);
+    };
+    if (query && typeof query.addEventListener === 'function') {
+        query.addEventListener('change', sync);
+    }
+    sync();
+    return sync;
+}
+
 // ── Init ──
 (async () => {
     // Preload terminal fonts before any terminal opens: xterm measures cell
@@ -575,6 +590,9 @@ function armSplashHide() {
         }
     }
     const fontPreload = Promise.all(fontLoads).catch(() => { /* missing fonts fall back silently */ });
+    const syncReducedMotionBody = bindReducedMotionBodyClass(
+        typeof ZTermReducedMotion !== 'undefined' ? ZTermReducedMotion : null
+    );
     // Fetch the live Windows animation preference in parallel with font preload
     // so the very first terminal frame uses the authoritative native gate even
     // if WebView2 cached prefers-reduced-motion: reduce during a remote session.
@@ -611,6 +629,7 @@ function armSplashHide() {
     // The font preload and initial native reduced-motion query must land before
     // the first terminal opens and draws; everything above does not create terminals.
     await Promise.all([fontPreload, reducedMotionReady]);
+    syncReducedMotionBody();
     TabManager.init();
     startSplashLoader();
     armSplashHide();

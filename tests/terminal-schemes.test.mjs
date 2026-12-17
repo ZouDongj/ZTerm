@@ -99,7 +99,12 @@ test('UI text tiers keep the intended alpha ladder', () => {
     assert.ok(m, `--${token} found in app.css`);
     return parseFloat(m[1]);
   };
-  const [t1, t2, t3] = ['t1', 't2', 't3'].map(alpha);
+  const [t1, t2, t3] = ['text-1', 'text-2', 'text-3'].map(alpha);
   assert.ok(t1 > t2 && t2 > t3, `tiers out of order: ${t1}, ${t2}, ${t3}`);
-  assert.ok(t1 >= 0.85 && t3 <= 0.45, `tiers drifted: ${t1}, ${t3}`);
+  // D8 lifts tertiary text from .40 to .47 while keeping clear hierarchy below .62.
+  assert.ok(t1 >= 0.85 && t3 >= 0.45 && t3 <= 0.50, `tiers drifted: ${t1}, ${t3}`);
+  for (const n of ['1', '2', '3']) {
+    assert.match(css, new RegExp(`--t${n}:\\s*var\\(--text-${n}\\)`),
+      `legacy --t${n} bridges to --text-${n}`);
+  }
 });

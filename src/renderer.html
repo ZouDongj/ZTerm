@@ -951,8 +951,8 @@
           <div style="display:flex;align-items:center;gap:8px">
             <div class="toggle-switch" id="hl-edit-fg" onclick="this.classList.toggle('on')"></div>
             <div style="flex:1;display:flex;align-items:center">
-              <input id="hl-edit-fgcolor" type="text" placeholder="#e06c75" style="flex:1;background:rgba(var(--accent-rgb),0.06);border:1.5px solid transparent;border-radius:8px 0 0 8px;padding:6px 10px;color:#abb2bf;font-size:12px;outline:none;border-right:none" oninput="document.getElementById('hl-fg-dot').style.background=this.value||'#e06c75'">
-              <div id="hl-fg-dot" style="width:28px;height:28px;background:#e06c75;border-radius:0 8px 8px 0;border:1.5px solid rgba(var(--accent-rgb),0.2);border-left:none;flex-shrink:0;cursor:pointer;box-sizing:border-box" onclick="openColorPicker(document.getElementById('hl-edit-fgcolor').value || '#e06c75', (hex) => { document.getElementById('hl-edit-fgcolor').value = hex; document.getElementById('hl-fg-dot').style.background = hex; })"></div>
+              <input id="hl-edit-fgcolor" type="text" placeholder="#e06c75" oninput="document.getElementById('hl-fg-dot').style.background=this.value||'#e06c75'">
+              <div id="hl-fg-dot" style="background:#e06c75" onclick="openColorPicker(document.getElementById('hl-edit-fgcolor').value || '#e06c75', (hex) => { document.getElementById('hl-edit-fgcolor').value = hex; document.getElementById('hl-fg-dot').style.background = hex; })"></div>
             </div>
           </div>
         </div>
@@ -961,8 +961,8 @@
           <div style="display:flex;align-items:center;gap:8px">
             <div class="toggle-switch" id="hl-edit-bg" onclick="this.classList.toggle('on')"></div>
             <div style="flex:1;display:flex;align-items:center">
-              <input id="hl-edit-bgcolor" type="text" placeholder="#282c34" style="flex:1;background:rgba(var(--accent-rgb),0.06);border:1.5px solid transparent;border-radius:8px 0 0 8px;padding:6px 10px;color:#abb2bf;font-size:12px;outline:none;border-right:none" oninput="document.getElementById('hl-bg-dot').style.background=this.value||'#282c34'">
-              <div id="hl-bg-dot" style="width:28px;height:28px;background:#282c34;border-radius:0 8px 8px 0;border:1.5px solid rgba(var(--accent-rgb),0.2);border-left:none;flex-shrink:0;cursor:pointer;box-sizing:border-box" onclick="openColorPicker(document.getElementById('hl-edit-bgcolor').value || '#282c34', (hex) => { document.getElementById('hl-edit-bgcolor').value = hex; document.getElementById('hl-bg-dot').style.background = hex; })"></div>
+              <input id="hl-edit-bgcolor" type="text" placeholder="#282c34" oninput="document.getElementById('hl-bg-dot').style.background=this.value||'#282c34'">
+              <div id="hl-bg-dot" style="background:#282c34" onclick="openColorPicker(document.getElementById('hl-edit-bgcolor').value || '#282c34', (hex) => { document.getElementById('hl-edit-bgcolor').value = hex; document.getElementById('hl-bg-dot').style.background = hex; })"></div>
             </div>
           </div>
         </div>
