@@ -74,6 +74,10 @@ function _csiModeParam(params) {
 // yum/dnf/rpm/curl progress bars using bare CR, CHA, CUB, or CUU/CPL) do not
 // wrap prematurely and leave duplicated fragments across rows during replay.
 // Plain lines terminated by CRLF/LF do not inflate the width.
+// Retained as a standalone helper/test utility; intentionally not invoked by
+// `resolveReplayDimensions` to widen legacy saves lacking `contentCols`,
+// because wrapped shell command editing lacks a soft-wrap model and can
+// over-estimate width up to MAX_REPLAY_COLS (Issue #109).
 function inferReplayCols(text, charWidth) {
     if (typeof text !== 'string' || !text) return 0;
     const widthOf = typeof charWidth === 'function'
@@ -315,26 +319,16 @@ function inferReplayCols(text, charWidth) {
 
 // Resolve initial replay geometry before writing restored scrollback into a
 // fresh Terminal. Stored capture dimensions take precedence over the current
-// viewport and are used verbatim (never widened by inferred redraw width,
-// which would break wrapped shell command editing at the saved width).
-// Inferred in-place redraw widths apply only to legacy saves lacking stored
-// dimensions.
-function resolveReplayDimensions({ savedCols, savedRows, viewportCols, viewportRows, replay, charWidth } = {}) {
+// viewport and are used verbatim. Legacy saves lacking stored `savedCols`
+// fall back directly to `viewportCols` (or `null` when both are absent,
+// letting xterm keep its default 80-col width until post-replay fit) and are
+// never widened via `inferReplayCols`.
+function resolveReplayDimensions({ savedCols, savedRows, viewportCols, viewportRows } = {}) {
     const normSavedCols = normalizeReplayCols(savedCols);
     const normSavedRows = normalizeReplayRows(savedRows);
     const normViewportCols = normalizeReplayCols(viewportCols);
     const normViewportRows = normalizeReplayRows(viewportRows);
-    let cols = null;
-    if (normSavedCols !== null) {
-        cols = normSavedCols;
-    } else {
-        const inferredCols = replay ? inferReplayCols(replay, charWidth) : 0;
-        if (normViewportCols !== null) {
-            cols = Math.min(MAX_REPLAY_COLS, Math.max(normViewportCols, inferredCols));
-        } else if (inferredCols > DEFAULT_REPLAY_COLS) {
-            cols = Math.min(MAX_REPLAY_COLS, inferredCols);
-        }
-    }
+    const cols = normSavedCols !== null ? normSavedCols : normViewportCols;
     const rows = normSavedRows !== null ? normSavedRows : normViewportRows;
     return { cols, rows };
 }
@@ -520,7 +514,8 @@ function _appendSegmentTransition(segments, prevLen, prevCols, normCols, mutateI
             : [{ offset: 0, cols: prevCols }, { offset: prevLen, cols: normCols }];
     }
     // Legacy prefix has no recorded width; tag only the newly appended suffix
-    // so replay infers the legacy prefix width.
+    // so replay resolves the untracked prefix at viewport width rather than
+    // stamping the suffix's width onto it.
     return [{ offset: prevLen, cols: normCols }];
 }
 
@@ -845,7 +840,7 @@ function replayPayload(saved) {
 // balancing run before slicing so segment boundaries can never bypass checks or
 // split an escape sequence. Legacy saves without segments delegate directly to
 // `resolveReplayDimensions` as a single-segment plan.
-function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewportCols, viewportRows, charWidth } = {}) {
+function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewportCols, viewportRows } = {}) {
     const raw = normalizeRestoredContent(content);
     if (!raw) return { cols: null, rows: null, segments: [], needsViewportCols: false, needsViewportRows: false };
 
@@ -875,8 +870,6 @@ function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewpor
             savedRows,
             viewportCols,
             viewportRows,
-            replay: fullReplay,
-            charWidth,
         });
         return {
             cols: resolved.cols,
@@ -896,21 +889,10 @@ function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewpor
         if (prefixText) {
             hasUntrackedPrefix = true;
             // Untracked legacy prefix: do not stamp the later suffix's savedCols
-            // onto it; resolve via viewport (falling back to the first tracked
-            // segment's cols) + in-place redraw inference so a narrower suffix
-            // never squeezes a <= 80-col CR prefix.
-            const effectiveViewportCols = normalizeReplayCols(viewportCols) !== null
-                ? viewportCols
-                : tailSegments[0].cols;
-            const prefixResolved = resolveReplayDimensions({
-                savedCols: null,
-                savedRows,
-                viewportCols: effectiveViewportCols,
-                viewportRows,
-                replay: prefixText,
-                charWidth,
-            });
-            const prefixCols = prefixResolved.cols !== null ? prefixResolved.cols : tailSegments[0].cols;
+            // onto it; resolve via viewport width, falling back to the first
+            // tracked segment's cols when viewportCols is unavailable.
+            const normViewportCols = normalizeReplayCols(viewportCols);
+            const prefixCols = normViewportCols !== null ? normViewportCols : tailSegments[0].cols;
             slices.push({ text: prefixText, cols: prefixCols });
         }
     }

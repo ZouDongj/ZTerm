@@ -1724,7 +1724,7 @@ function _writeOrQueueTerm(term, data, cb) {
 // Build a single- or multi-segment replay plan for a restoring tab. Delegates
 // to `buildReplayPlan` (restore-content.js) with a safe fallback for minimal
 // VM harnesses that omit restore-content.js.
-function _buildTerminalReplayPlan(tab, viewportSize, charWidth) {
+function _buildTerminalReplayPlan(tab, viewportSize) {
     if (!_settingsConfig.restoreLocalContent || !tab || !tab._contentBuffer) return null;
     if (typeof buildReplayPlan === 'function') {
         return buildReplayPlan({
@@ -1734,7 +1734,6 @@ function _buildTerminalReplayPlan(tab, viewportSize, charWidth) {
             savedSegments: tab._contentColSegments,
             viewportCols: viewportSize?.cols,
             viewportRows: viewportSize?.rows,
-            charWidth,
         });
     }
     if (typeof replayPayload !== 'function') return null;
@@ -1752,8 +1751,6 @@ function _buildTerminalReplayPlan(tab, viewportSize, charWidth) {
             savedRows,
             viewportCols: viewportSize?.cols,
             viewportRows: viewportSize?.rows,
-            replay,
-            charWidth,
         })
         : { cols: savedCols || viewportSize?.cols || null, rows: savedRows || viewportSize?.rows || null };
     return {
@@ -1868,7 +1865,6 @@ function wireTerminal(tab, tabId) {
     document.getElementById('main-area').appendChild(wrap);
 
     const termOpts = _buildTerminalOptions();
-    const wcwidthFn = typeof window !== 'undefined' ? window.__unicodeWidth?.wcwidth : undefined;
     let replayPlan = null;
     if (_settingsConfig.restoreLocalContent && tab._contentBuffer) {
         const savedReplayCols = typeof normalizeReplayCols === 'function'
@@ -1883,7 +1879,7 @@ function wireTerminal(tab, tabId) {
         const hasUntrackedPrefix = normSavedSegs.length > 0 && normSavedSegs[0].offset > 0;
         const needRefSize = hasUntrackedPrefix || (!savedReplayCols && normSavedSegs.length === 0) || !savedReplayRows;
         const refSize = needRefSize ? _referenceViewportSize(tab) : null;
-        replayPlan = _buildTerminalReplayPlan(tab, refSize, wcwidthFn);
+        replayPlan = _buildTerminalReplayPlan(tab, refSize);
         if (replayPlan && replayPlan.segments.length > 0) {
             if (replayPlan.cols) termOpts.cols = replayPlan.cols;
             if (replayPlan.rows) termOpts.rows = replayPlan.rows;
@@ -1904,8 +1900,8 @@ function wireTerminal(tab, tabId) {
     term.open(inner);
     // For a visible tab restoring scrollback missing saved width/height (legacy
     // saves or untracked legacy prefix), adopt the live viewport grid
-    // synchronously before writing replay bytes without narrowing below stored
-    // or inferred in-place redraw columns.
+    // synchronously before writing replay bytes while preserving any stored
+    // capture dimensions.
     if (replayPlan && replayPlan.segments.length > 0
         && (replayPlan.needsViewportCols || replayPlan.needsViewportRows)
         && inner.clientWidth > 0 && inner.clientHeight > 0
@@ -1913,7 +1909,7 @@ function wireTerminal(tab, tabId) {
         try {
             const proposed = fitAddon.proposeDimensions();
             if (proposed && proposed.cols >= 2 && proposed.rows >= 1) {
-                const livePlan = _buildTerminalReplayPlan(tab, proposed, wcwidthFn);
+                const livePlan = _buildTerminalReplayPlan(tab, proposed);
                 if (livePlan && livePlan.segments.length > 0) {
                     replayPlan = livePlan;
                     const targetCols = replayPlan.cols || term.cols;
