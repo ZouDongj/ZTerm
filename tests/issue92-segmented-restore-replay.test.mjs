@@ -879,7 +879,8 @@ test('backwards compatibility: legacy 60-col wrapped shell editing (no contentCo
     assert.deepEqual(nonEmptyBufferLines(tab60.term).map(l => l.text), expected60);
 
     // 8b: Legacy save WITHOUT contentCols receives new 80-col output -> persists offset > 0 segment
-    // so next restart infers legacy prefix width (120) while replaying suffix at 80 cols!
+    // so next restart replays the untracked legacy prefix at viewport width (never stamped down to
+    // the suffix's cols and never widened via inferReplayCols) while replaying the suffix at 80 cols.
     const legacy120 = buildDnfInstallStream(120);
     const hLegacy = createRestoreHarness({ viewportCols: 80, viewportRows: 28 });
     t.after(() => hLegacy.disposeAll());
@@ -909,17 +910,31 @@ test('backwards compatibility: legacy 60-col wrapped shell editing (no contentCo
         'legacy prefix stays untagged while tracked suffix records offset > 0',
     );
 
-    // Restart from that saved state: prefix infers 120 cols, suffix replays at 80 cols!
+    // Restart at 80 cols: untracked legacy prefix replays directly at viewport width (80), not inferred 120
     const hLegacy2 = createRestoreHarness({ viewportCols: 80, viewportRows: 28 });
     t.after(() => hLegacy2.disposeAll());
     await hLegacy2.restoreLastTabs([savedLeg]);
     const tLeg2 = hLegacy2.ctx.TabManager.tabs[0];
     hLegacy2.ctx.wireTerminal(tLeg2, 'local_leg2');
-    assert.equal(tLeg2.term.cols, 120, 'untracked legacy prefix infers 120 cols instead of being stamped with 80');
+    assert.equal(tLeg2.term.cols, 80, 'untracked legacy prefix uses 80-col viewport directly without inferReplayCols');
     await settleReplay(tLeg2.term);
     hLegacy2.ctx.__tq.advance(50);
     assert.equal(tLeg2.term.cols, 80);
     assert.deepEqual(nonEmptyBufferLines(tLeg2.term).map(l => l.text), liveLegacyLines);
+
+    // Restart at 120 cols: untracked legacy prefix adopts 120-col viewport (not stamped down to 80), suffix replays at 80
+    const hLegacyWide = createRestoreHarness({ viewportCols: 120, viewportRows: 28 });
+    t.after(() => hLegacyWide.disposeAll());
+    await hLegacyWide.restoreLastTabs([savedLeg]);
+    const tLegWide = hLegacyWide.ctx.TabManager.tabs[0];
+    hLegacyWide.ctx.wireTerminal(tLegWide, 'local_leg_wide');
+    assert.equal(tLegWide.term.cols, 120, 'untracked legacy prefix adopts 120-col viewport instead of being stamped with 80');
+    await settleReplay(tLegWide.term);
+    hLegacyWide.ctx.__tq.advance(50);
+    assert.equal(tLegWide.term.cols, 120);
+    const wideLines = nonEmptyBufferLines(tLegWide.term).map(l => l.text);
+    assert.ok(wideLines.every(l => !l.includes('###')), '120-col dnf prefix replays cleanly at 120-col viewport');
+    assert.equal(wideLines[wideLines.length - 1], 'new-80-line');
 });
 
 // ── 9. Lifecycle symmetry, settings toggle & corrupt-config resilience ───────
@@ -1062,7 +1077,7 @@ test('corrupt contentColSegments inputs degrade safely without throwing and resp
     assert.deepEqual(bounded[0], { offset: 0, cols: 80 }, 'keeps active prefix at offset 0');
     assert.deepEqual(bounded[bounded.length - 1], huge[huge.length - 1], 'keeps latest segment');
 
-    // End-to-end buildReplayPlan with corrupt segments degrades cleanly to savedCols / inference
+    // End-to-end buildReplayPlan with corrupt segments degrades cleanly to savedCols / viewport
     const plan = buildReplayPlan({
         content: 'hello\r\n',
         savedCols: 110,
@@ -1096,30 +1111,47 @@ test('corrupt contentColSegments inputs degrade safely without throwing and resp
 
 // ── 10. Review regression checks: legacy prefix, overflow, hot path, polish ──
 
-test('untracked <=80-col CR legacy prefix + narrower tracked suffix preserves inferred prefix cols when viewportCols is omitted', async t => {
+test('untracked legacy prefix + narrower tracked suffix resolves prefix via viewportCols and falls back to first tracked segment when viewportCols is omitted', async t => {
     const prefix70 = 'P'.repeat(69) + '1\r' + 'D'.repeat(69) + '2\r\n'; // 70-col CR redraw
     const suffix60 = 'narrow-60\r\n';
-    const plan = buildReplayPlan({
+
+    // With viewportCols=80: prefix uses viewport width (80), not stamped down to 60 and not inferred
+    const planWithViewport = buildReplayPlan({
+        content: prefix70 + suffix60,
+        savedCols: 60,
+        savedRows: 24,
+        savedSegments: [{ offset: prefix70.length, cols: 60 }],
+        viewportCols: 80,
+        viewportRows: 24,
+        charWidth: wcwidth,
+    });
+    assert.equal(planWithViewport.segments.length, 2, 'prefix is not stamped down to narrower 60-col suffix when viewportCols is 80');
+    assert.equal(planWithViewport.segments[0].cols, 80, 'untracked legacy prefix resolves to viewport width 80');
+    assert.equal(planWithViewport.segments[1].cols, 60);
+    assert.equal(planWithViewport.needsViewportCols, true);
+
+    // Replay in real xterm and verify the 70-col CR redraw overwrites cleanly on 1 line before 60-col reflow
+    const term = new BundledTerminal({ cols: planWithViewport.cols, rows: 24, scrollback: 100, allowProposedApi: true });
+    installOn(term);
+    t.after(() => term.dispose());
+    await writeAsync(term, planWithViewport.segments[0].text);
+    term.resize(planWithViewport.segments[1].cols, term.rows);
+    await writeAsync(term, planWithViewport.segments[1].text);
+    const lines = nonEmptyBufferLines(term).map(l => l.text);
+    assert.ok(lines.every(l => !l.includes('PPPP')), 'no leaked first CR progress frame');
+    assert.equal(lines[lines.length - 1], 'narrow-60');
+
+    // Without viewportCols: falls back cleanly to first tracked segment cols (60) without running inferReplayCols
+    const planWithoutViewport = buildReplayPlan({
         content: prefix70 + suffix60,
         savedCols: 60,
         savedRows: 24,
         savedSegments: [{ offset: prefix70.length, cols: 60 }],
         charWidth: wcwidth,
     });
-    assert.equal(plan.segments.length, 2, '70-col prefix is not stamped down to 60 cols');
-    assert.equal(plan.segments[0].cols, 70, 'inferred 70-col prefix width beats narrower 60-col suffix');
-    assert.equal(plan.segments[1].cols, 60);
-
-    // Replay in real xterm and verify the 70-col CR redraw overwrites cleanly on 1 line before 60-col reflow
-    const term = new BundledTerminal({ cols: plan.cols, rows: 24, scrollback: 100, allowProposedApi: true });
-    installOn(term);
-    t.after(() => term.dispose());
-    await writeAsync(term, plan.segments[0].text);
-    term.resize(plan.segments[1].cols, term.rows);
-    await writeAsync(term, plan.segments[1].text);
-    const lines = nonEmptyBufferLines(term).map(l => l.text);
-    assert.ok(lines.every(l => !l.includes('PPPP')), 'no leaked first CR progress frame');
-    assert.equal(lines[lines.length - 1], 'narrow-60');
+    assert.equal(planWithoutViewport.segments.length, 1, 'prefix falls back to first tracked segment cols (60) and coalesces');
+    assert.equal(planWithoutViewport.cols, 60);
+    assert.equal(planWithoutViewport.needsViewportCols, true, 'still requests live viewport width once visible');
 });
 
 test('pending live-write queue overflow preserves evicted callbacks post-replay and keeps ANSI/UTF-16 boundaries intact', async t => {

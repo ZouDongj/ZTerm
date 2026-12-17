@@ -404,7 +404,7 @@ test('background restored tab replays at saved 130 cols while hidden, and fits c
 
 // ── 6. Legacy saved configs WITHOUT stored contentCols / contentRows ─────────
 
-test('legacy config without contentCols (active tab, Chinese yum CJK width): replays cleanly at same width and when narrowed', async t => {
+test('legacy config without contentCols (active tab, Chinese yum CJK width): replays at live viewport width and saved contentCols handles narrowing', async t => {
     const zhRaw = buildYumInstallStream(125, { chinese: true });
 
     // 6a: Active tab at matching 125-col viewport (no saved contentCols)
@@ -417,12 +417,16 @@ test('legacy config without contentCols (active tab, Chinese yum CJK width): rep
     const tSame = hSame.ctx.TabManager.tabs[0];
     assert.equal(tSame._contentCols, undefined);
     hSame.ctx.wireTerminal(tSame, 'local_same');
+    assert.equal(tSame.term.cols, 125, 'legacy active restore adopts matching 125-col viewport');
     await settleWrites(tSame.term);
     const sameLines = nonEmptyBufferLines(tSame.term);
     assert.equal(sameLines.length, 3, 'legacy active Chinese yum restores cleanly to 3 lines');
     assert.ok(sameLines.every(l => !l.isWrapped && l.text.includes('正在安装')));
 
-    // 6b: Active tab narrowed to 90 cols on restart (still no saved contentCols)
+    // 6b: Active tab narrowed to 90 cols on restart (no saved contentCols):
+    // standalone inferReplayCols still accounts for CJK width (125), but legacy
+    // restore replays directly at live viewport width (90) without widening.
+    assert.equal(inferReplayCols(zhRaw, wcwidth), 125, 'standalone inferReplayCols accounts for CJK width');
     const hNarrow = createRestoreHarness({ viewportCols: 90, viewportRows: 24 });
     t.after(() => hNarrow.disposeAll());
     await hNarrow.restoreLastTabs([{
@@ -431,18 +435,32 @@ test('legacy config without contentCols (active tab, Chinese yum CJK width): rep
     }]);
     const tNarrow = hNarrow.ctx.TabManager.tabs[0];
     hNarrow.ctx.wireTerminal(tNarrow, 'local_narrow');
-    assert.equal(tNarrow.term.cols, 125, 'legacy narrowed restore infers 125 display cols (accounting for CJK width)');
+    assert.equal(tNarrow.term.cols, 90, 'legacy narrowed restore uses live 90-col viewport directly without inferReplayCols widening');
     await settleWrites(tNarrow.term);
-    assert.equal(tNarrow.term.cols, 90, 'fits to narrowed 90 cols after replay finishes');
-    const narrowLines = nonEmptyBufferLines(tNarrow.term);
+    assert.equal(tNarrow.term.cols, 90);
+    assert.equal(tNarrow.term._ztermNeedsPostReplayFit, false);
+
+    // 6c: New-format save with stored contentCols=125 narrowed to 90 cols replays at 125 then fits cleanly
+    const hSavedNarrow = createRestoreHarness({ viewportCols: 90, viewportRows: 24 });
+    t.after(() => hSavedNarrow.disposeAll());
+    await hSavedNarrow.restoreLastTabs([{
+        name: 'SavedNarrow', type: 'local', command: 'bash.exe', args: [],
+        content: zhRaw, contentCols: 125, contentRows: 32,
+    }]);
+    const tSavedNarrow = hSavedNarrow.ctx.TabManager.tabs[0];
+    hSavedNarrow.ctx.wireTerminal(tSavedNarrow, 'local_saved_narrow');
+    assert.equal(tSavedNarrow.term.cols, 125, 'stored contentCols=125 replays at exact saved width');
+    await settleWrites(tSavedNarrow.term);
+    assert.equal(tSavedNarrow.term.cols, 90, 'fits to narrowed 90 cols after replay finishes');
+    const narrowLines = nonEmptyBufferLines(tSavedNarrow.term);
     assert.equal(
         narrowLines.filter(l => l.text.includes('正在安装')).length,
         3,
-        'zero duplicated CJK progress frames when narrowed from 125 to 90 without stored cols',
+        'zero duplicated CJK progress frames when narrowed from 125 to 90 with stored cols',
     );
 });
 
-test('legacy config without contentCols (background tab): works both before and after active tab wires', async t => {
+test('legacy config without contentCols (background tab): uses default 80 cols before active sibling wires and borrows sibling viewport after', async t => {
     const raw = buildYumInstallStream(135);
     const h = createRestoreHarness({ viewportCols: 135, viewportRows: 35 });
     t.after(() => h.disposeAll());
@@ -451,18 +469,19 @@ test('legacy config without contentCols (background tab): works both before and 
         { name: 'SlowActive', type: 'ssh', host: '10.0.0.1', port: 22, user: 'root', content: '' },
         { name: 'FastBgYum', type: 'local', command: 'bash.exe', args: [], content: raw },
         { name: 'BgCupAfterActive', type: 'local', command: 'bash.exe', args: [], content: '\x1b[1;110HRIGHT_COL\r\n' },
+        { name: 'BgYumAfterActive', type: 'local', command: 'bash.exe', args: [], content: raw },
     ]);
-    const [activeTab, bgYum, bgCup] = h.ctx.TabManager.tabs;
+    const [activeTab, bgYum, bgCup, bgYumAfter] = h.ctx.TabManager.tabs;
 
-    // FastBgYum wires BEFORE activeTab even has a terminal!
+    // FastBgYum wires BEFORE activeTab has a terminal: no saved dims or sibling
+    // viewport exist yet, so it keeps xterm's default 80 cols (never widens via
+    // inferReplayCols) and fits to 135x35 on first visit.
     h.ctx.wireTerminal(bgYum, 'local_bg_yum');
-    assert.equal(bgYum.term.cols, 135, 'hidden legacy tab infers 135 cols from CR progress bars even with no wired sibling');
+    assert.equal(bgYum.term.cols, 80, 'hidden legacy tab keeps default 80 cols when no sibling viewport exists');
     await settleWrites(bgYum.term);
-    const yumLines = nonEmptyBufferLines(bgYum.term);
-    assert.equal(yumLines.length, 3);
-    assert.ok(yumLines.every(l => !l.isWrapped));
+    assert.equal(bgYum.term._ztermNeedsPostReplayFit, true);
 
-    // Now activeTab wires and fits to 135x35; BgCupAfterActive borrows sibling viewport
+    // Now activeTab wires and fits to 135x35; hidden legacy tabs borrow sibling viewport
     h.ctx.wireTerminal(activeTab, 'ssh_active');
     h.ctx.__tq.advance(50);
     h.ctx.wireTerminal(bgCup, 'local_bg_cup');
@@ -470,6 +489,19 @@ test('legacy config without contentCols (background tab): works both before and 
     await settleWrites(bgCup.term);
     const cupLine = bgCup.term.buffer.active.getLine(0).translateToString(true);
     assert.equal(cupLine.indexOf('RIGHT_COL'), 109, 'CUP col 110 lands at 0-based index 109');
+
+    h.ctx.wireTerminal(bgYumAfter, 'local_bg_yum_after');
+    assert.equal(bgYumAfter.term.cols, 135, 'hidden legacy yum tab borrows fitted active sibling viewport (135 cols)');
+    await settleWrites(bgYumAfter.term);
+    const yumAfterLines = nonEmptyBufferLines(bgYumAfter.term);
+    assert.equal(yumAfterLines.length, 3);
+    assert.ok(yumAfterLines.every(l => !l.isWrapped));
+
+    // Visiting FastBgYum fits it cleanly to the 135x35 viewport
+    h.ctx.TabManager.switchTo(bgYum.id);
+    h.ctx.__tq.advance(20);
+    assert.equal(bgYum.term.cols, 135);
+    assert.equal(bgYum.term.rows, 35);
 });
 
 test('legacy config inference handles CHA (CSI G), multi-line CUU (CSI A), and legacy array content', async t => {
@@ -664,45 +696,59 @@ test('B1: hidden restored tabs never leak temporary 512/stale 180 replay cols to
 
     await h.restoreLastTabs([
         { name: 'Active', type: 'local', command: 'powershell.exe', args: [], content: '' },
-        { name: 'BgPathological', type: 'ssh', host: '10.0.0.10', port: 22, user: 'root', content: 'x'.repeat(2000) + '\rshort\r\n' },
+        { name: 'BgPathological', type: 'ssh', host: '10.0.0.10', port: 22, user: 'root', content: 'x'.repeat(2000) + '\rshort\r\n', contentCols: 512, contentRows: 30 },
         { name: 'BgStaleWide', type: 'ssh', host: '10.0.0.11', port: 22, user: 'root', content: buildYumInstallStream(180), contentCols: 180, contentRows: 45 },
+        { name: 'BgLegacyUnfitted', type: 'ssh', host: '10.0.0.12', port: 22, user: 'root', content: 'legacy-line\r\n' },
     ]);
-    const [activeTab, bg512, bg180] = h.ctx.TabManager.tabs;
+    const [activeTab, bg512, bg180, bgLegacy] = h.ctx.TabManager.tabs;
     h.ctx.wireTerminal(activeTab, 'local_act');
     h.ctx.__tq.advance(50);
 
     h.ctx.__sends.length = 0;
     h.ctx.wireTerminal(bg512, 'ssh_512');
     h.ctx.wireTerminal(bg180, 'ssh_180');
+    h.ctx.wireTerminal(bgLegacy, 'ssh_legacy');
     assert.equal(bg512.term.cols, MAX_REPLAY_COLS);
     assert.equal(bg180.term.cols, 180);
+    assert.equal(bgLegacy.term.cols, 100);
     assert.equal(bg512.term._ztermNeedsPostReplayFit, true);
     assert.equal(bg180.term._ztermNeedsPostReplayFit, true);
+    assert.equal(bgLegacy.term._ztermNeedsPostReplayFit, true);
 
-    // Exercise all 4 resize leak sites while both background tabs stay hidden:
+    // Exercise all 4 resize leak sites while all background tabs stay hidden:
     // 1) replay callback, 2) _syncFitAndReportSize, 3) _scheduleSettleResize (320ms), 4) 1s fallback
     h.ctx._syncFitAndReportSize(bg512, null);
     h.ctx._syncFitAndReportSize(bg180, null);
+    h.ctx._syncFitAndReportSize(bgLegacy, null);
     h.ctx._scheduleSettleResize(bg512);
     h.ctx._scheduleSettleResize(bg180);
+    h.ctx._scheduleSettleResize(bgLegacy);
     await settleWrites(bg512.term);
     await settleWrites(bg180.term);
+    await settleWrites(bgLegacy.term);
     // Run _syncFitAndReportSize again post-replay while still hidden
     h.ctx._syncFitAndReportSize(bg512, null);
     h.ctx._syncFitAndReportSize(bg180, null);
+    h.ctx._syncFitAndReportSize(bgLegacy, null);
     h.ctx.__tq.advance(1200);
 
     const leakedResizes = h.ctx.__sends.filter(
-        s => s.cmd === 'pty-resize' && (s.payload.tabId === 'ssh_512' || s.payload.tabId === 'ssh_180'),
+        s => s.cmd === 'pty-resize' && (s.payload.tabId === 'ssh_512' || s.payload.tabId === 'ssh_180' || s.payload.tabId === 'ssh_legacy'),
     );
-    assert.deepEqual(leakedResizes, [], 'hidden unfitted replay tabs must never emit temporary 512 or stale 180 cols to pty-resize');
+    assert.deepEqual(leakedResizes, [], 'hidden unfitted replay tabs must never emit temporary 512, stale 180, or unfitted legacy cols to pty-resize');
 
-    // Background output arriving while unfitted must not persist inferred 512 into _contentCols or saveConfig
-    h.ctx.__emit('pty-output', { tabId: 'ssh_512', data: 'motd line\r\n' });
-    assert.equal(bg512._contentCols, undefined, 'unfitted hidden tab must not record inferred 512 as _contentCols');
+    // Background output arriving while unfitted must not persist unfitted term.cols into _contentCols or saveConfig
+    h.ctx.__emit('pty-output', { tabId: 'ssh_legacy', data: 'motd line\r\n' });
+    assert.equal(bgLegacy._contentCols, undefined, 'unfitted hidden tab must not record unfitted term.cols as _contentCols');
+    h.ctx.__emit('pty-output', { tabId: 'ssh_512', data: 'motd 512\r\n' });
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(bg512._contentColSegments)),
+        [{ offset: 0, cols: 512 }],
+        'unfitted 512-col hidden tab must not append a live segment while unfitted',
+    );
     await h.ctx.saveConfig();
-    const persisted512 = h.savedPayloads[0].find(e => e.name === 'BgPathological');
-    assert.equal('contentCols' in persisted512, false, 'saveConfig must not persist unfitted inferred 512 cols');
+    const persistedLegacy = h.savedPayloads[0].find(e => e.name === 'BgLegacyUnfitted');
+    assert.equal('contentCols' in persistedLegacy, false, 'saveConfig must not persist unfitted term.cols for hidden legacy tab');
 
     // _referenceViewportSize must never borrow unfitted replay term.cols (e.g. 512)
     const unfittedActive = {
@@ -943,7 +989,7 @@ test('saved contentCols is used verbatim without widening by inferReplayCols (60
 
 // ── 12. Issue #104: symmetric ICH (@) and DCH (P) width inference ───────────
 
-test('Issue #104: legacy save with ICH right-shift infers widened cols (88) and replays verbatim without truncation', async t => {
+test('Issue #104: ICH right-shift replays verbatim with saved contentCols and inferReplayCols computes exact widened width (88) without widening legacy saves', async t => {
     const raw = 'prompt$ echo ' + 'a'.repeat(65) + '\x1b[20D' + '\x1b[1@X'.repeat(10) + '\r\n';
     const replay = replayPayload(raw);
 
@@ -951,13 +997,18 @@ test('Issue #104: legacy save with ICH right-shift infers widened cols (88) and 
     assert.equal(inferReplayCols(replay, wcwidth), 88);
     assert.deepEqual(
         resolveReplayDimensions({ replay, charWidth: wcwidth }),
-        { cols: 88, rows: null },
-        'legacy save without savedCols or viewportCols resolves to inferred 88 cols',
+        { cols: null, rows: null },
+        'legacy save without savedCols or viewportCols does not widen via inferReplayCols',
     );
     assert.deepEqual(
         resolveReplayDimensions({ viewportCols: 80, viewportRows: 24, replay, charWidth: wcwidth }),
-        { cols: 88, rows: 24 },
-        'legacy save on 80-col viewport widens temporary replay geometry to 88 cols',
+        { cols: 80, rows: 24 },
+        'legacy save on 80-col viewport uses viewport width directly without inferReplayCols widening',
+    );
+    assert.deepEqual(
+        resolveReplayDimensions({ savedCols: 120, savedRows: 24, viewportCols: 80, viewportRows: 24, replay, charWidth: wcwidth }),
+        { cols: 120, rows: 24 },
+        'stored contentCols takes precedence over narrower viewport',
     );
 
     // Live 120-col reference
@@ -980,34 +1031,47 @@ test('Issue #104: legacy save with ICH right-shift infers widened cols (88) and 
         'replaying at 80 cols truncates right-shifted trailing characters',
     );
 
-    // Fixed replay at inferred 88 cols matches live verbatim
-    const resolved = resolveReplayDimensions({ replay, charWidth: wcwidth });
-    const fixedTerm = new BundledTerminal({ cols: resolved.cols, rows: 24, scrollback: 100, allowProposedApi: true });
+    // Direct replay at inferReplayCols(replay, wcwidth) = 88 cols matches live verbatim
+    const inferredCols = inferReplayCols(replay, wcwidth);
+    const fixedTerm = new BundledTerminal({ cols: inferredCols, rows: 24, scrollback: 100, allowProposedApi: true });
     installOn(fixedTerm);
     t.after(() => fixedTerm.dispose());
     await writeAsync(fixedTerm, replay);
     assert.deepEqual(
         nonEmptyBufferLines(fixedTerm).map(l => l.text),
         liveLines,
-        'replaying at inferred 88 cols reproduces the live ICH-shifted line verbatim',
+        'replaying at inferReplayCols (88 cols) reproduces the live ICH-shifted line verbatim',
     );
 
-    // End-to-end restore harness (legacy save without contentCols on an 80-col viewport)
-    const h = createRestoreHarness({ viewportCols: 80, viewportRows: 24 });
-    t.after(() => h.disposeAll());
-    await h.restoreLastTabs([{
+    // End-to-end restore harness: saved contentCols=120 on an 80-col viewport replays ICH verbatim then wraps cleanly
+    const hSaved = createRestoreHarness({ viewportCols: 80, viewportRows: 24 });
+    t.after(() => hSaved.disposeAll());
+    await hSaved.restoreLastTabs([{
+        name: 'SavedIch', type: 'local', command: 'bash.exe', args: [],
+        content: raw, contentCols: 120, contentRows: 24,
+    }]);
+    const savedTab = hSaved.ctx.TabManager.tabs[0];
+    hSaved.ctx.wireTerminal(savedTab, 'local_ich_saved');
+    assert.equal(savedTab.term.cols, 120, 'wireTerminal starts ICH replay at stored 120 cols');
+    await settleWrites(savedTab.term);
+    assert.equal(savedTab.term.cols, 80, 'post-replay fit returns terminal to 80-col viewport');
+    const wrapped = nonEmptyBufferLines(savedTab.term);
+    assert.equal(wrapped.length, 2, '120-col restored line wraps cleanly onto 2 rows at 80 cols');
+    assert.equal(wrapped[1].isWrapped, true);
+    assert.equal(wrapped.map(l => l.text).join(''), expectedLine, 'zero trailing characters lost after 120 -> 80 fit');
+
+    // End-to-end restore harness: legacy save lacking contentCols stays at live 80-col viewport
+    const hLegacy = createRestoreHarness({ viewportCols: 80, viewportRows: 24 });
+    t.after(() => hLegacy.disposeAll());
+    await hLegacy.restoreLastTabs([{
         name: 'LegacyIch', type: 'local', command: 'bash.exe', args: [],
         content: raw,
     }]);
-    const tab = h.ctx.TabManager.tabs[0];
-    h.ctx.wireTerminal(tab, 'local_ich');
-    assert.equal(tab.term.cols, 88, 'wireTerminal starts legacy ICH replay at inferred 88 cols');
-    await settleWrites(tab.term);
-    assert.equal(tab.term.cols, 80, 'post-replay fit returns terminal to 80-col viewport');
-    const wrapped = nonEmptyBufferLines(tab.term);
-    assert.equal(wrapped.length, 2, '88-col restored line wraps cleanly onto 2 rows at 80 cols');
-    assert.equal(wrapped[1].isWrapped, true);
-    assert.equal(wrapped.map(l => l.text).join(''), expectedLine, 'zero trailing characters lost after 88 -> 80 fit');
+    const legacyTab = hLegacy.ctx.TabManager.tabs[0];
+    hLegacy.ctx.wireTerminal(legacyTab, 'local_ich_legacy');
+    assert.equal(legacyTab.term.cols, 80, 'legacy save without contentCols stays at viewport 80 cols (no inference widening)');
+    await settleWrites(legacyTab.term);
+    assert.equal(legacyTab.term.cols, 80);
 });
 
 test('Issue #104: inferReplayCols handles symmetric DCH+ICH, trailing/empty ICH, huge ICH clamp, and CJK ICH width', async t => {
