@@ -16,7 +16,10 @@ function countUpdateBlockers(tabs, transfers, getPanes) {
             ssh++;
         }
     }
-    const sftp = (transfers || []).filter(t => !t.done && !t.cancelled).length;
+    const isActive = (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard && typeof SftpTransferGuard.isActiveTransfer === 'function')
+        ? SftpTransferGuard.isActiveTransfer
+        : (t => Boolean(t && typeof t === 'object' && !t.done && !t.cancelled && !t.failed && !t.error));
+    const sftp = (transfers || []).filter(isActive).length;
     return { ssh, sftp };
 }
 

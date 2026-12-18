@@ -10,8 +10,14 @@
     }
 
     function isActiveTransfer(transfer) {
+        const guard = (root && root.SftpTransferGuard)
+            || (typeof SftpTransferGuard !== 'undefined' ? SftpTransferGuard : null);
+        if (guard && typeof guard.isActiveTransfer === 'function') {
+            return guard.isActiveTransfer(transfer);
+        }
         return Boolean(
             transfer
+            && typeof transfer === 'object'
             && !transfer.done
             && !transfer.cancelled
             && !transfer.failed

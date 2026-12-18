@@ -368,6 +368,12 @@ async function _handleBeforeQuit() {
     const finalizeQuit = async () => {
         _handleBeforeQuit._finalizing = true;
         try {
+            // Drain any in-flight settings writes before persisting tabs and exiting.
+            let awaitedPending = null;
+            while (typeof persistSettings === 'function' && persistSettings._pending && persistSettings._pending !== awaitedPending) {
+                awaitedPending = persistSettings._pending;
+                await awaitedPending;
+            }
             await saveConfig({ force: true });
         } catch (e) {
             const raw = e && e.message ? e.message : String(e);
