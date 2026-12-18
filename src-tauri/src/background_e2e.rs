@@ -15,8 +15,13 @@ const STARTUP_LIMIT: Duration = Duration::from_secs(25);
 const LEASE_LIMIT: Duration = Duration::from_secs(5);
 const RUN_LIMIT: Duration = Duration::from_secs(3600);
 const FAILURE_EXIT_LIMIT: Duration = Duration::from_secs(2);
+const STATUS_RENAME_RETRY_LIMIT: Duration = Duration::from_millis(100);
+#[cfg(windows)]
+const HIDDEN_DESKTOP_MONITOR_CADENCE: Duration = Duration::from_millis(200);
 const CLOCK_DOMAIN: &str = "windows-boot-ms";
 const PROTOCOL_MARKER: &str = "ZTERM_E2E_BACKGROUND_PROTOCOL_V1_WINDOWS_BOOT_MS";
+const HIDDEN_DESKTOP_PROTOCOL_MARKER: &str = "ZTERM_E2E_HIDDEN_DESKTOP_PROTOCOL_V1_WIN32";
+const HIDDEN_DESKTOP_PREFIX: &str = "ZTermE2E_";
 
 fn background_now() -> u64 {
     #[cfg(windows)]
@@ -31,9 +36,23 @@ fn background_now() -> u64 {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawPolicy {
+    token: String,
+    mode: Option<String>,
+    target_desktop_id: Option<String>,
+    desktop_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PolicyMode {
+    HiddenDesktop { desktop_name: String },
+    VirtualDesktop { target_desktop_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Policy {
     token: String,
-    target_desktop_id: String,
+    mode: PolicyMode,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,8 +85,29 @@ pub fn enabled() -> bool {
     runtime().is_some()
 }
 
+fn allows_window_focus_for(rt: Option<&Runtime>) -> bool {
+    match rt {
+        None => true,
+        Some(rt) => matches!(rt.policy.mode, PolicyMode::HiddenDesktop { .. }),
+    }
+}
+
+pub fn allows_window_focus() -> bool {
+    allows_window_focus_for(runtime())
+}
+
 pub fn execution_grant_store() -> Result<Option<PathBuf>, String> {
     execution_grant_store_from(RUNTIME.get(), lease_valid)
+}
+
+fn valid_policy(policy: &Policy) -> bool {
+    if !valid_guid(&policy.token) {
+        return false;
+    }
+    match &policy.mode {
+        PolicyMode::HiddenDesktop { desktop_name } => valid_hidden_desktop_name(desktop_name),
+        PolicyMode::VirtualDesktop { target_desktop_id } => valid_guid(target_desktop_id),
+    }
 }
 
 fn execution_grant_store_from(
@@ -85,8 +125,7 @@ fn execution_grant_store_from(
         || elapsed > RUN_LIMIT
         || (phase != Phase::Shown && elapsed > STARTUP_LIMIT)
         || !rt.root.is_absolute()
-        || !valid_guid(&rt.policy.token)
-        || !valid_guid(&rt.policy.target_desktop_id)
+        || !valid_policy(&rt.policy)
         || (matches!(phase, Phase::Showing | Phase::Shown) && !valid_lease(rt))
     {
         return Err("background execution storage requires a valid owned runtime".into());
@@ -106,6 +145,83 @@ fn valid_guid(text: &str) -> bool {
                 byte.is_ascii_hexdigit()
             }
         })
+}
+
+fn is_reserved_system_desktop(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Default")
+        || name.eq_ignore_ascii_case("Winlogon")
+        || name.eq_ignore_ascii_case("Disconnect")
+}
+
+fn valid_hidden_desktop_name(name: &str) -> bool {
+    if is_reserved_system_desktop(name) {
+        return false;
+    }
+    let Some(suffix) = name.strip_prefix(HIDDEN_DESKTOP_PREFIX) else {
+        return false;
+    };
+    (12..=48).contains(&suffix.len())
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+#[cfg(any(windows, test))]
+fn verify_hidden_desktop_match(expected: &str, actual: &str) -> Result<(), String> {
+    if !valid_hidden_desktop_name(expected) {
+        return Err("invalid expected hidden desktop name".into());
+    }
+    if actual.is_empty() {
+        return Err("current thread desktop name is empty".into());
+    }
+    if is_reserved_system_desktop(actual) {
+        return Err(format!(
+            "refusing to run hidden-desktop E2E on system desktop '{actual}'"
+        ));
+    }
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "current thread desktop '{actual}' does not match expected hidden desktop '{expected}'"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_policy(raw: RawPolicy) -> Result<Policy, String> {
+    if !valid_guid(&raw.token) {
+        return Err("invalid background policy identity".into());
+    }
+    let mode = match raw.mode.as_deref() {
+        Some("hidden-desktop") => {
+            if raw.target_desktop_id.is_some() {
+                return Err("hidden-desktop policy must not specify targetDesktopId".into());
+            }
+            let desktop_name = raw
+                .desktop_name
+                .ok_or_else(|| "hidden-desktop policy requires desktopName".to_string())?;
+            if !valid_hidden_desktop_name(&desktop_name) {
+                return Err("invalid hidden desktop name".into());
+            }
+            PolicyMode::HiddenDesktop { desktop_name }
+        }
+        None | Some("virtual-desktop") => {
+            if raw.desktop_name.is_some() {
+                return Err("virtual-desktop policy must not specify desktopName".into());
+            }
+            let target_desktop_id = raw
+                .target_desktop_id
+                .ok_or_else(|| "virtual-desktop policy requires targetDesktopId".to_string())?;
+            if !valid_guid(&target_desktop_id) {
+                return Err("invalid background policy identity".into());
+            }
+            PolicyMode::VirtualDesktop { target_desktop_id }
+        }
+        Some(_) => return Err("unsupported background policy mode".into()),
+    };
+    Ok(Policy {
+        token: raw.token,
+        mode,
+    })
 }
 
 pub fn configure() -> Result<(), String> {
@@ -129,15 +245,25 @@ pub fn configure() -> Result<(), String> {
     if path.parent() != Some(root) {
         return Err("background policy must belong to the executable sandbox".into());
     }
-    let policy: Policy =
+    let raw_policy: RawPolicy =
         serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?)
             .map_err(|e| format!("invalid background policy: {e}"))?;
-    if !valid_guid(&policy.token)
-        || !valid_guid(&policy.target_desktop_id)
-        || path.file_name().and_then(|n| n.to_str())
-            != Some(format!("background-{}.json", policy.token).as_str())
+    let policy = parse_policy(raw_policy)?;
+    if path.file_name().and_then(|n| n.to_str())
+        != Some(format!("background-{}.json", policy.token).as_str())
     {
         return Err("invalid background policy identity".into());
+    }
+    if let PolicyMode::HiddenDesktop { ref desktop_name } = policy.mode {
+        #[cfg(windows)]
+        {
+            let actual = native::current_thread_desktop_name()?;
+            verify_hidden_desktop_match(desktop_name, &actual)?;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = desktop_name;
+        }
     }
     RUNTIME
         .set(Some(Runtime {
@@ -161,6 +287,29 @@ fn marker(rt: &Runtime, kind: &str) -> PathBuf {
 
 fn read_marker(rt: &Runtime, kind: &str) -> Option<Value> {
     serde_json::from_str(&std::fs::read_to_string(marker(rt, kind)).ok()?).ok()
+}
+
+#[cfg(windows)]
+fn release_requested(rt: &Runtime) -> bool {
+    rt.ready.load(Ordering::SeqCst)
+        && read_marker(rt, "release").is_some_and(|value| {
+            identity_matches(
+                &value,
+                &rt.policy.token,
+                std::process::id(),
+                rt.hwnd.load(Ordering::SeqCst),
+            )
+        })
+}
+
+#[cfg(windows)]
+fn hidden_desktop_status(phase: &str, visible: bool, minimized: bool) -> Value {
+    json!({
+        "phase": phase,
+        "visible": visible,
+        "minimized": minimized,
+        "checkedAt": background_now(),
+    })
 }
 
 fn identity_matches(value: &Value, token: &str, pid: u32, hwnd: usize) -> bool {
@@ -194,23 +343,53 @@ fn lease_proven(value: &Value, token: &str, pid: u32, hwnd: usize, now: u64) -> 
 
 fn write_status(rt: &Runtime, mut status: Value) -> Result<(), String> {
     let _writer = rt.status_write.lock();
-    if rt.terminating.load(Ordering::SeqCst) && status["phase"] != "failed" {
+    let is_failed = status["phase"] == "failed";
+    if rt.terminating.load(Ordering::SeqCst) && !is_failed {
         return Err("background host is terminating".into());
     }
     status["token"] = json!(rt.policy.token);
     status["pid"] = json!(std::process::id());
     status["hwnd"] = json!(format!("0x{:x}", rt.hwnd.load(Ordering::SeqCst)));
-    status["targetDesktopId"] = json!(rt.policy.target_desktop_id.to_ascii_lowercase());
     status["clockDomain"] = json!(CLOCK_DOMAIN);
-    status["backgroundProtocol"] = json!(PROTOCOL_MARKER);
+    match &rt.policy.mode {
+        PolicyMode::HiddenDesktop { desktop_name } => {
+            status["mode"] = json!("hidden-desktop");
+            status["desktopName"] = json!(desktop_name);
+            status["backgroundProtocol"] = json!(HIDDEN_DESKTOP_PROTOCOL_MARKER);
+        }
+        PolicyMode::VirtualDesktop { target_desktop_id } => {
+            status["targetDesktopId"] = json!(target_desktop_id.to_ascii_lowercase());
+            status["backgroundProtocol"] = json!(PROTOCOL_MARKER);
+        }
+    }
     let path = marker(rt, "status");
     let tmp = path.with_extension("tmp");
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec(&status).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    std::fs::rename(tmp, path).map_err(|e| e.to_string())
+    let payload = serde_json::to_vec(&status).map_err(|e| e.to_string())?;
+    if let Err(error) = std::fs::write(&tmp, payload) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.to_string());
+    }
+    let deadline = Instant::now() + STATUS_RENAME_RETRY_LIMIT;
+    loop {
+        if rt.terminating.load(Ordering::SeqCst) && !is_failed {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("background host is terminating".into());
+        }
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == std::io::ErrorKind::PermissionDenied
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error.to_string());
+            }
+        }
+    }
 }
 
 pub fn renderer_ready() -> bool {
@@ -233,35 +412,193 @@ pub fn require_released() -> Result<(), String> {
 
 pub fn install(window: &tauri::WebviewWindow, app: &tauri::AppHandle) -> Result<(), String> {
     let Some(rt) = runtime() else { return Ok(()) };
-    #[cfg(windows)]
-    native::install(window, rt)?;
-    *rt.phase.lock() = Phase::Registered;
-    let app = app.clone();
-    std::thread::spawn(move || loop {
-        if *rt.phase.lock() == Phase::Failed {
+    match &rt.policy.mode {
+        PolicyMode::HiddenDesktop { desktop_name } => {
+            #[cfg(windows)]
+            {
+                native::install_hidden_desktop(window, rt, desktop_name)?;
+                let _ = window.set_skip_taskbar(true);
+                *rt.phase.lock() = Phase::Placed;
+                let (visible, minimized) = native::window_visibility_state(rt);
+                write_status(rt, hidden_desktop_status("placed", visible, minimized))?;
+                let monitor_app = app.clone();
+                let expected_desktop = desktop_name.clone();
+                std::thread::spawn(move || {
+                    hidden_desktop_monitor_loop(monitor_app, rt, expected_desktop);
+                });
+                Ok(())
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (window, app, desktop_name);
+                Err("background E2E is supported only on Windows".into())
+            }
+        }
+        PolicyMode::VirtualDesktop { .. } => {
+            #[cfg(windows)]
+            native::install(window, rt)?;
+            *rt.phase.lock() = Phase::Registered;
+            let app = app.clone();
+            std::thread::spawn(move || loop {
+                if *rt.phase.lock() == Phase::Failed {
+                    break;
+                }
+                let dispatch_app = app.clone();
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                if app
+                    .run_on_main_thread(move || {
+                        let _ = tx.send(tick(&dispatch_app));
+                    })
+                    .is_err()
+                {
+                    fail(&app, "background GUI dispatcher stopped");
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(true) => {}
+                    _ => {
+                        fail(&app, "background isolation watchdog stopped or timed out");
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            });
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn hidden_desktop_monitor_loop(app: tauri::AppHandle, rt: &'static Runtime, desktop_name: String) {
+    loop {
+        if rt.terminating.load(Ordering::SeqCst) || *rt.phase.lock() == Phase::Failed {
             break;
         }
-        let dispatch_app = app.clone();
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if app
-            .run_on_main_thread(move || {
-                let _ = tx.send(tick(&dispatch_app));
-            })
-            .is_err()
-        {
-            fail(&app, "background GUI dispatcher stopped");
+        let phase = *rt.phase.lock();
+        if rt.started.elapsed() > RUN_LIMIT {
+            fail(&app, "background E2E lifetime exceeded");
             break;
         }
-        match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(true) => {}
-            _ => {
-                fail(&app, "background isolation watchdog stopped or timed out");
+        if phase != Phase::Shown && rt.started.elapsed() > STARTUP_LIMIT {
+            fail(
+                &app,
+                "background placement/renderer/release barrier timed out",
+            );
+            break;
+        }
+        if app.get_webview_window("main").is_none() {
+            fail(&app, "background main window closed unexpectedly");
+            break;
+        }
+        if let Err(error) = native::verify_hwnd_owned(rt) {
+            fail(&app, &error);
+            break;
+        }
+        match phase {
+            Phase::Placed => {
+                if release_requested(rt) {
+                    if !lease_valid(rt) {
+                        fail(&app, "background observer lease missing or expired");
+                        break;
+                    }
+                    {
+                        let mut guard = rt.phase.lock();
+                        if rt.terminating.load(Ordering::SeqCst) || *guard == Phase::Failed {
+                            break;
+                        }
+                        *guard = Phase::Showing;
+                    }
+                    let dispatch_app = app.clone();
+                    let expected_desktop = desktop_name.clone();
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(bool, bool), String>>(1);
+                    if app
+                        .run_on_main_thread(move || {
+                            let outcome = (|| -> Result<(bool, bool), String> {
+                                if rt.terminating.load(Ordering::SeqCst)
+                                    || *rt.phase.lock() == Phase::Failed
+                                {
+                                    return Err("background host is terminating".into());
+                                }
+                                let actual = native::current_thread_desktop_name()?;
+                                verify_hidden_desktop_match(&expected_desktop, &actual)?;
+                                let window = dispatch_app
+                                    .get_webview_window("main")
+                                    .ok_or_else(|| "background main window missing".to_string())?;
+                                crate::zterm::restore_window_state(&window);
+                                let _ = window.show();
+                                Ok(native::window_visibility_state(rt))
+                            })();
+                            let _ = tx.send(outcome);
+                        })
+                        .is_err()
+                    {
+                        fail(&app, "background GUI dispatcher stopped");
+                        break;
+                    }
+                    let (visible, minimized) = match rx.recv_timeout(Duration::from_secs(3)) {
+                        Ok(Ok(state)) => state,
+                        Ok(Err(error)) => {
+                            fail(&app, &error);
+                            break;
+                        }
+                        Err(_) => {
+                            fail(&app, "hidden-desktop show dispatch timed out");
+                            break;
+                        }
+                    };
+                    if !visible || minimized {
+                        fail(
+                            &app,
+                            "hidden-desktop window did not become visible and restored",
+                        );
+                        break;
+                    }
+                    if !lease_valid(rt) {
+                        fail(&app, "background observer lease expired");
+                        break;
+                    }
+                    if write_status(rt, hidden_desktop_status("shown", visible, minimized)).is_err()
+                    {
+                        fail(&app, "could not publish background release");
+                        break;
+                    }
+                    {
+                        let mut guard = rt.phase.lock();
+                        if rt.terminating.load(Ordering::SeqCst) || *guard != Phase::Showing {
+                            break;
+                        }
+                        *guard = Phase::Shown;
+                    }
+                    let _ = app.emit("window-shown", json!({}));
+                } else {
+                    let (visible, minimized) = native::window_visibility_state(rt);
+                    if write_status(rt, hidden_desktop_status("placed", visible, minimized))
+                        .is_err()
+                    {
+                        fail(&app, "could not refresh background placement proof");
+                        break;
+                    }
+                }
+            }
+            Phase::Shown => {
+                if !lease_valid(rt) {
+                    fail(&app, "background observer lease expired");
+                    break;
+                }
+                let (visible, minimized) = native::window_visibility_state(rt);
+                if write_status(rt, hidden_desktop_status("shown", visible, minimized)).is_err() {
+                    fail(&app, "could not refresh background native guard proof");
+                    break;
+                }
+            }
+            Phase::Failed => break,
+            Phase::Hidden | Phase::Registered | Phase::Showing => {
+                fail(&app, "unexpected hidden-desktop phase state");
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(100));
-    });
-    Ok(())
+        std::thread::sleep(HIDDEN_DESKTOP_MONITOR_CADENCE);
+    }
 }
 
 fn fail(app: &tauri::AppHandle, reason: &str) {
@@ -330,17 +667,7 @@ fn tick(app: &tauri::AppHandle) -> bool {
                 return false;
             }
         }
-        if phase == Phase::Placed
-            && rt.ready.load(Ordering::SeqCst)
-            && read_marker(rt, "release").is_some_and(|value| {
-                identity_matches(
-                    &value,
-                    &rt.policy.token,
-                    std::process::id(),
-                    rt.hwnd.load(Ordering::SeqCst),
-                )
-            })
-        {
+        if phase == Phase::Placed && release_requested(rt) {
             if !lease_valid(rt) {
                 fail(app, "background observer lease missing or expired");
                 return false;
@@ -418,10 +745,15 @@ fn dispatch_guard<T>(
 #[cfg(windows)]
 mod native {
     use super::*;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{
+        ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::System::StationsAndDesktops::{
+        GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
     };
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
@@ -440,6 +772,92 @@ mod native {
 
     fn hwnd(rt: &Runtime) -> HWND {
         HWND(rt.hwnd.load(Ordering::SeqCst) as *mut std::ffi::c_void)
+    }
+
+    pub(super) fn current_thread_desktop_name() -> Result<String, String> {
+        unsafe {
+            let hdesk = GetThreadDesktop(GetCurrentThreadId())
+                .map_err(|e| format!("GetThreadDesktop failed: {e}"))?;
+            let mut needed: u32 = 0;
+            match GetUserObjectInformationW(HANDLE(hdesk.0), UOI_NAME, None, 0, Some(&mut needed)) {
+                Ok(()) => {}
+                Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+                Err(e) => {
+                    return Err(format!(
+                        "GetUserObjectInformationW(UOI_NAME) size query failed: {e}"
+                    ));
+                }
+            }
+            if needed == 0 || needed > 4096 || needed % 2 != 0 {
+                return Err(format!("invalid desktop name buffer size: {needed}"));
+            }
+            let mut buf: Vec<u16> = vec![0; (needed as usize) / 2];
+            let mut actual_bytes: u32 = 0;
+            GetUserObjectInformationW(
+                HANDLE(hdesk.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                needed,
+                Some(&mut actual_bytes),
+            )
+            .map_err(|e| format!("GetUserObjectInformationW(UOI_NAME) failed: {e}"))?;
+            if actual_bytes == 0 || actual_bytes > needed || actual_bytes % 2 != 0 {
+                return Err(format!(
+                    "invalid desktop name byte length: {actual_bytes} (buffer {needed})"
+                ));
+            }
+            let slice = &buf[..(actual_bytes as usize) / 2];
+            let trimmed = match slice.iter().position(|&c| c == 0) {
+                Some(nul) => &slice[..nul],
+                None => slice,
+            };
+            String::from_utf16(trimmed)
+                .map_err(|e| format!("desktop name is not valid UTF-16: {e}"))
+        }
+    }
+
+    pub(super) fn install_hidden_desktop(
+        window: &tauri::WebviewWindow,
+        rt: &Runtime,
+        expected_desktop: &str,
+    ) -> Result<(), String> {
+        let raw = window.hwnd().map_err(|e| e.to_string())?;
+        let hwnd = HWND(raw.0 as *mut std::ffi::c_void);
+        let mut pid = 0;
+        unsafe {
+            let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if hwnd.0.is_null()
+                || !IsWindow(Some(hwnd)).as_bool()
+                || pid != std::process::id()
+                || thread != GetCurrentThreadId()
+            {
+                return Err("background guard must be installed on its owning GUI thread".into());
+            }
+            let actual_desktop = current_thread_desktop_name()?;
+            verify_hidden_desktop_match(expected_desktop, &actual_desktop)?;
+            if IsWindowVisible(hwnd).as_bool() {
+                return Err("background host became visible before guard installation".into());
+            }
+            rt.hwnd.store(hwnd.0 as usize, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_hwnd_owned(rt: &Runtime) -> Result<(), String> {
+        let own = hwnd(rt);
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(own, Some(&mut pid));
+            if own.0.is_null() || !IsWindow(Some(own)).as_bool() || pid != std::process::id() {
+                return Err("background HWND ownership lost".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn window_visibility_state(rt: &Runtime) -> (bool, bool) {
+        let own = hwnd(rt);
+        unsafe { (IsWindowVisible(own).as_bool(), IsIconic(own).as_bool()) }
     }
 
     unsafe extern "system" fn guard(
@@ -552,17 +970,19 @@ mod native {
         }
     }
 
-    fn target(rt: &Runtime) -> windows_core::GUID {
-        windows_core::GUID::from_u128(
-            u128::from_str_radix(&rt.policy.target_desktop_id.replace('-', ""), 16)
-                .expect("validated GUID"),
-        )
+    fn target(rt: &Runtime) -> Result<windows_core::GUID, String> {
+        let PolicyMode::VirtualDesktop { target_desktop_id } = &rt.policy.mode else {
+            return Err("virtual desktop target requested outside virtual-desktop mode".into());
+        };
+        let raw = u128::from_str_radix(&target_desktop_id.replace('-', ""), 16)
+            .map_err(|e| format!("invalid target desktop GUID: {e}"))?;
+        Ok(windows_core::GUID::from_u128(raw))
     }
 
     pub(super) fn place(rt: &Runtime) -> Result<(), String> {
+        let target = target(rt)?;
         manager(|manager| unsafe {
             let own = hwnd(rt);
-            let target = target(rt);
             if manager.GetWindowDesktopId(own).map_err(|e| e.to_string())? != target {
                 manager
                     .MoveWindowToDesktop(own, &target)
@@ -583,11 +1003,12 @@ mod native {
     }
 
     pub(super) fn verify_desktop(rt: &Runtime) -> Result<(), String> {
+        let target = target(rt)?;
         manager(|manager| unsafe {
             if manager
                 .GetWindowDesktopId(hwnd(rt))
                 .map_err(|e| e.to_string())?
-                != target(rt)
+                != target
                 || manager
                     .IsWindowOnCurrentVirtualDesktop(hwnd(rt))
                     .map_err(|e| e.to_string())?
@@ -605,6 +1026,7 @@ mod native {
 
     fn current_status(rt: &Runtime, phase: &str) -> Result<Value, String> {
         verify_guard(rt)?;
+        let target = target(rt)?;
         manager(|manager| unsafe {
             let own = hwnd(rt);
             let status = json!({
@@ -613,7 +1035,7 @@ mod native {
                 "noActivate": GetWindowLongPtrW(own, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0,
                 "visible": IsWindowVisible(own).as_bool(),
                 "minimized": IsIconic(own).as_bool(),
-                "onTargetDesktop": manager.GetWindowDesktopId(own).map_err(|e| e.to_string())? == target(rt),
+                "onTargetDesktop": manager.GetWindowDesktopId(own).map_err(|e| e.to_string())? == target,
                 "onCurrentDesktop": manager.IsWindowOnCurrentVirtualDesktop(own).map_err(|e| e.to_string())?.as_bool(),
                 "checkedAt": background_now()
             });
@@ -782,7 +1204,9 @@ mod tests {
         let configured = Some(Runtime {
             policy: Policy {
                 token: "11111111-1111-1111-1111-111111111111".into(),
-                target_desktop_id: "22222222-2222-2222-2222-222222222222".into(),
+                mode: PolicyMode::VirtualDesktop {
+                    target_desktop_id: "22222222-2222-2222-2222-222222222222".into(),
+                },
             },
             root: PathBuf::from(r"D:\inert-owned-sandbox"),
             phase: parking_lot::Mutex::new(Phase::Hidden),
@@ -814,7 +1238,9 @@ mod tests {
             Some(Runtime {
                 policy: Policy {
                     token: "11111111-1111-1111-1111-111111111111".into(),
-                    target_desktop_id: "22222222-2222-2222-2222-222222222222".into(),
+                    mode: PolicyMode::VirtualDesktop {
+                        target_desktop_id: "22222222-2222-2222-2222-222222222222".into(),
+                    },
                 },
                 root: PathBuf::from(r"D:\inert-owned-sandbox"),
                 phase: parking_lot::Mutex::new(phase),
@@ -894,5 +1320,212 @@ mod tests {
         status["disabled"] = json!(true);
         status["minimized"] = Value::Null;
         assert!(!guard_proven(&status));
+    }
+
+    #[test]
+    fn hidden_desktop_name_validation_rejects_default_and_unsafe_names() {
+        assert!(valid_hidden_desktop_name(
+            "ZTermE2E_11112222333344445555666677778888"
+        ));
+        assert!(valid_hidden_desktop_name("ZTermE2E_abcdef012345"));
+        assert!(valid_hidden_desktop_name(
+            "ZTermE2E_0123456789abcdef_0123456789-ABCDEF0123456789"
+        ));
+        for invalid in [
+            "",
+            "Default",
+            "default",
+            "DEFAULT",
+            "Winlogon",
+            "winlogon",
+            "Disconnect",
+            "disconnect",
+            "ZTermE2E_",
+            "ZTermE2E_short12345",
+            "ztermE2E_1111222233334444",
+            "WinSta0\\ZTermE2E_1111222233334444",
+            "ZTermE2E_111122223333\\evil",
+            "ZTermE2E_11112222 3333",
+            "ZTermE2E_11112222\"3333",
+            "ZTermE2E_../111122223333",
+            "ZTermE2E_11112222\n3333",
+            "ZTermE2E_11112222\03333",
+            "ZTermE2E_0123456789012345678901234567890123456789012345678",
+        ] {
+            assert!(
+                !valid_hidden_desktop_name(invalid),
+                "must reject unsafe desktop name: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_desktop_match_fails_closed_on_default_or_mismatch() {
+        let expected = "ZTermE2E_11112222333344445555666677778888";
+        assert!(verify_hidden_desktop_match(expected, expected).is_ok());
+        assert!(verify_hidden_desktop_match(expected, &expected.to_ascii_lowercase()).is_ok());
+        assert!(verify_hidden_desktop_match(expected, &expected.to_ascii_uppercase()).is_ok());
+
+        for actual in [
+            "",
+            "Default",
+            "default",
+            "Winlogon",
+            "Disconnect",
+            "ZTermE2E_99999999999999999999999999999999",
+            "WinSta0\\ZTermE2E_11112222333344445555666677778888",
+        ] {
+            assert!(
+                verify_hidden_desktop_match(expected, actual).is_err(),
+                "must fail closed for actual desktop: {actual:?}"
+            );
+        }
+        assert!(verify_hidden_desktop_match("Default", "Default").is_err());
+        assert!(verify_hidden_desktop_match("ZTermE2E_short", "ZTermE2E_short").is_err());
+    }
+
+    #[test]
+    fn hidden_desktop_policy_allows_focus_while_virtual_desktop_forbids_it() {
+        assert!(allows_window_focus_for(None));
+
+        let hidden_raw: RawPolicy = serde_json::from_value(json!({
+            "token": "11111111-1111-1111-1111-111111111111",
+            "mode": "hidden-desktop",
+            "desktopName": "ZTermE2E_11111111111111111111111111111111",
+        }))
+        .unwrap();
+        let hidden_policy = parse_policy(hidden_raw).unwrap();
+        let hidden_rt = Runtime {
+            policy: hidden_policy,
+            root: PathBuf::from(r"D:\inert-owned-sandbox"),
+            phase: parking_lot::Mutex::new(Phase::Placed),
+            status_write: parking_lot::Mutex::new(()),
+            ready: AtomicBool::new(false),
+            terminating: AtomicBool::new(false),
+            hwnd: AtomicUsize::new(0),
+            started: Instant::now(),
+        };
+        assert!(allows_window_focus_for(Some(&hidden_rt)));
+
+        for legacy_json in [
+            json!({
+                "token": "11111111-1111-1111-1111-111111111111",
+                "targetDesktopId": "22222222-2222-2222-2222-222222222222",
+            }),
+            json!({
+                "token": "11111111-1111-1111-1111-111111111111",
+                "mode": "virtual-desktop",
+                "targetDesktopId": "22222222-2222-2222-2222-222222222222",
+            }),
+        ] {
+            let vd_raw: RawPolicy = serde_json::from_value(legacy_json).unwrap();
+            let vd_policy = parse_policy(vd_raw).unwrap();
+            let vd_rt = Runtime {
+                policy: vd_policy,
+                root: PathBuf::from(r"D:\inert-owned-sandbox"),
+                phase: parking_lot::Mutex::new(Phase::Registered),
+                status_write: parking_lot::Mutex::new(()),
+                ready: AtomicBool::new(false),
+                terminating: AtomicBool::new(false),
+                hwnd: AtomicUsize::new(0),
+                started: Instant::now(),
+            };
+            assert!(!allows_window_focus_for(Some(&vd_rt)));
+        }
+
+        for invalid_json in [
+            json!({
+                "token": "11111111-1111-1111-1111-111111111111",
+                "mode": "hidden-desktop",
+                "desktopName": "Default",
+            }),
+            json!({
+                "token": "11111111-1111-1111-1111-111111111111",
+                "mode": "hidden-desktop",
+                "desktopName": "ZTermE2E_11111111111111111111111111111111",
+                "targetDesktopId": "22222222-2222-2222-2222-222222222222",
+            }),
+            json!({
+                "token": "11111111-1111-1111-1111-111111111111",
+                "mode": "unknown-mode",
+            }),
+        ] {
+            let raw: RawPolicy = serde_json::from_value(invalid_json).unwrap();
+            assert!(parse_policy(raw).is_err());
+        }
+    }
+
+    #[test]
+    fn hidden_desktop_execution_store_enforces_lease_and_deadlines() {
+        let make_rt = |phase, age, desktop_name: &str| {
+            Some(Runtime {
+                policy: Policy {
+                    token: "11111111-1111-1111-1111-111111111111".into(),
+                    mode: PolicyMode::HiddenDesktop {
+                        desktop_name: desktop_name.into(),
+                    },
+                },
+                root: PathBuf::from(r"D:\inert-owned-sandbox"),
+                phase: parking_lot::Mutex::new(phase),
+                status_write: parking_lot::Mutex::new(()),
+                ready: AtomicBool::new(false),
+                terminating: AtomicBool::new(false),
+                hwnd: AtomicUsize::new(0x1234),
+                started: Instant::now() - age,
+            })
+        };
+        let valid_name = "ZTermE2E_11111111111111111111111111111111";
+
+        let placed = make_rt(
+            Phase::Placed,
+            STARTUP_LIMIT - Duration::from_secs(1),
+            valid_name,
+        );
+        assert_eq!(
+            execution_grant_store_from(Some(&placed), |_| panic!(
+                "pre-show hidden-desktop bootstrap must not query a lease"
+            ))
+            .unwrap(),
+            Some(PathBuf::from(
+                r"D:\inert-owned-sandbox\execution-trust.v1.bin"
+            ))
+        );
+
+        let expired_placed = make_rt(
+            Phase::Placed,
+            STARTUP_LIMIT + Duration::from_secs(1),
+            valid_name,
+        );
+        assert!(execution_grant_store_from(Some(&expired_placed), |_| true).is_err());
+
+        let showing = make_rt(Phase::Showing, Duration::from_secs(1), valid_name);
+        assert!(execution_grant_store_from(Some(&showing), |_| false).is_err());
+        assert!(execution_grant_store_from(Some(&showing), |_| true)
+            .unwrap()
+            .is_some());
+
+        let shown = make_rt(
+            Phase::Shown,
+            STARTUP_LIMIT + Duration::from_secs(1),
+            valid_name,
+        );
+        assert!(execution_grant_store_from(Some(&shown), |_| false).is_err());
+        assert!(execution_grant_store_from(Some(&shown), |_| true)
+            .unwrap()
+            .is_some());
+
+        let expired_shown = make_rt(Phase::Shown, RUN_LIMIT + Duration::from_secs(1), valid_name);
+        assert!(execution_grant_store_from(Some(&expired_shown), |_| true).is_err());
+
+        let bad_desktop = make_rt(Phase::Shown, Duration::from_secs(1), "Default");
+        assert!(execution_grant_store_from(Some(&bad_desktop), |_| true).is_err());
+
+        let terminating = make_rt(Phase::Shown, Duration::from_secs(1), valid_name);
+        terminating
+            .as_ref()
+            .unwrap()
+            .terminating
+            .store(true, Ordering::SeqCst);
+        assert!(execution_grant_store_from(Some(&terminating), |_| true).is_err());
     }
 }

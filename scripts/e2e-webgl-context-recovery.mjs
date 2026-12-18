@@ -3,7 +3,7 @@
 // cursor (work package fix/caret-context-recovery).
 //
 // Drives the REAL app in the standard e2e sandbox (own exe copy, own profile,
-// background desktop placement via scripts/e2e-background-policy.mjs, CDP
+// Win32 hidden-desktop isolation via scripts/e2e-hidden-desktop.mjs, CDP
 // endpoint ownership via scripts/e2e-ownership.mjs) and kills REAL WebGL
 // contexts through the WEBGL_lose_context extension — no mocks, no pixel
 // claims; all assertions are numeric/boolean state read back from the page.
@@ -57,22 +57,13 @@
 // polling is safe per the recorded CDP/SSH boundary. All temp artifacts stay
 // in artifacts/e2e-tmp/ via createE2eSandbox. Exit code 0 = all checks pass.
 
-import { spawn, execFileSync, execFile } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { existsSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs';
+import { existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve, dirname, join } from 'node:path';
-import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
-import { createE2eSandbox, killOwnedRuntime, probeDebugPortRange, seedIsolatedConfig, resolveE2eTmpSubdir } from './e2e-isolation.mjs';
-import { backgroundDesktopIndex, validateFreshDesktopSnapshot, observeDesktopStream, completeBackgroundHandshake,
-  validateNativeHostHealth, renewNativeLease, createBackgroundLease, backgroundNow,
-  stopBackgroundRun, readHostProcessDiagnostic, captureProcessExit,
-  DesktopObserverTransientError, readDesktopSnapshotWithRetry } from './e2e-background-policy.mjs';
-import { connectVerifiedEndpoint } from './e2e-ownership.mjs';
-import { requireBackgroundCapability } from './e2e-background-capability.mjs';
-import { writeBackgroundJson } from './e2e-background-json.mjs';
-import { Cdp } from './e2e-cdp.mjs';
+import { createE2eSandbox, probeDebugPortRange, seedIsolatedConfig, resolveE2eTmpSubdir } from './e2e-isolation.mjs';
+import { requireHiddenDesktopCapability } from './e2e-background-capability.mjs';
+import { assertUnusedPort, createHiddenDesktopSession, isolatedShellArgs } from './e2e-hidden-desktop.mjs';
 import { respawnDesktopProcess, runWithDesktopRetry } from './e2e-desktop-retry.mjs';
 import { runSupervisedScript } from './e2e-process-supervisor.mjs';
 import { createOwnedCleanupCoordinator } from './e2e-owned-cleanup.mjs';
@@ -81,7 +72,6 @@ import { classifyAnimationPhaseSkip, formatSkipLine, formatSummaryLine } from '.
 const SOURCE_EXE = resolve(process.argv[2] ?? 'src-tauri/target/release/zterm.exe');
 const PORT = Number(process.argv[3] ?? 9222);
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-const DESKTOP_INDEX = backgroundDesktopIndex(process.env.ZTERM_E2E_DESKTOP ?? '2');
 
 const results = [];
 let skippedGroups = 0;
@@ -97,77 +87,15 @@ function skip(name, reason) {
 }
 
 let sandbox = null;
-let ownedChild = null;
-let vdHelperExe = null;
-let backgroundRun = null;
+let hiddenDesktopSession = null;
 let backgroundFailure = null;
-let backgroundObserverCleanup = null;
 let launchPort = PORT;
 
-// Same isolated shell startup policy as e2e-check.mjs (local tabs only).
-function isolatedShellArgs(command, args = []) {
-  const name = String(command || 'powershell.exe').replaceAll('\\', '/').split('/').pop().toLowerCase();
-  if (/^(powershell|pwsh)(\.exe)?$/.test(name)) {
-    return ['-NoProfile', ...args.filter(arg => !/^-noprofile$/i.test(arg))];
-  }
-  if (/^cmd(\.exe)?$/.test(name)) return ['/d', ...args.filter(arg => !/^\/d$/i.test(arg))];
-  if (/^bash(\.exe)?$/.test(name)) {
-    return ['--noprofile', '--norc', ...args.filter(arg => !['--noprofile', '--norc', '--login', '-l'].includes(arg))];
-  }
-  throw new Error(`E2E shell has no isolated startup policy: ${name}`);
-}
-
-function resolveVdHelper() {
-  if (vdHelperExe) return vdHelperExe;
-  const src = join(SCRIPT_DIR, 'e2e-vdesktop-move.cs');
-  if (!existsSync(src)) throw new Error('Background observer source missing');
-  const windir = process.env.WINDIR || 'C:\\Windows';
-  const csc = [join(windir, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
-    join(windir, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe')].find(existsSync);
-  if (!csc) throw new Error('Background observer compiler unavailable');
-  const out = join(sandbox.directory, 'e2e-desktop-observer.exe');
-  execFileSync(csc, ['/nologo', '/target:exe', '/platform:x64', '/out:' + out, src],
-    { stdio: 'pipe', timeout: 60000, windowsHide: true });
-  if (!existsSync(out)) throw new Error('Background observer compilation produced no executable');
-  vdHelperExe = out;
-  return out;
-}
-
-function readDesktopSnapshotOnce() {
-  return new Promise((resolveOnce, rejectOnce) => {
-    execFile(resolveVdHelper(), ['inspect', String(DESKTOP_INDEX)],
-      { encoding: 'utf8', windowsHide: true, timeout: 3000 },
-      (error, stdout) => {
-        let parsed = null;
-        try { parsed = stdout ? JSON.parse(stdout.trim()) : null; } catch {}
-        if (error) {
-          if (parsed?.ok === false && parsed.transient === true) {
-            rejectOnce(new DesktopObserverTransientError(String(parsed.error || error.message)));
-            return;
-          }
-          rejectOnce(error);
-          return;
-        }
-        if (!parsed) { rejectOnce(new Error('Desktop inspection produced no snapshot')); return; }
-        resolveOnce(parsed);
-      });
-  });
-}
-
-async function inspectDesktop() {
-  // Baseline and handshake inspections race the operator's window activity the
-  // same way the watch stream does; retry only the bounded sampling races.
-  return validateFreshDesktopSnapshot(await readDesktopSnapshotWithRetry(readDesktopSnapshotOnce));
-}
-
-function stopBackgroundObserver(reason = new Error('Owned background runtime stopped')) {
-  if (backgroundObserverCleanup) return backgroundObserverCleanup;
-  const run = backgroundRun;
-  if (!run) return Promise.resolve(true);
-  backgroundObserverCleanup = stopBackgroundRun(run, reason, error => console.error('[e2e] observer cleanup failed: ' + error.message));
-  backgroundRun = null;
-  return backgroundObserverCleanup;
-}
+const ownedCleanupCoordinator = createOwnedCleanupCoordinator({
+  stopBackgroundObserver: reason => hiddenDesktopSession ? hiddenDesktopSession.stopLauncher(reason) : Promise.resolve(true),
+  cleanOwnedRuntime: () => hiddenDesktopSession ? hiddenDesktopSession.cleanOwnedRuntime() : true,
+});
+function killExisting() { return ownedCleanupCoordinator.killExisting(); }
 
 function failBackground(error) {
   if (backgroundFailure) return;
@@ -179,209 +107,23 @@ function failBackground(error) {
   }).catch(cleanupError => console.error('[e2e] owned cleanup failed: ' + cleanupError.message));
 }
 
-function nativeExpected(run) {
-  return { ...run.binding, targetDesktopId: run.baseline.targetDesktopId, released: run.released };
-}
-
-function readNativeStatus(run) {
-  return JSON.parse(readFileSync(run.statusPath, 'utf8'));
-}
-
-function assertBackgroundHealthy() {
-  if (backgroundFailure) throw backgroundFailure;
-  const run = backgroundRun;
-  if (!run || run.stopping || !run.observation) {
-    throw new Error('Fresh background observer proof is unavailable');
-  }
-  const desktop = run.observation.assertHealthy();
-  if (run.binding) {
-    if (!ownedChild || ownedChild.pid !== run.binding.pid || ownedChild.exitCode !== null || ownedChild.signalCode != null) {
-      throw new Error('Owned background host exited');
-    }
-    validateNativeHostHealth(readNativeStatus(run), nativeExpected(run));
-  }
-  return desktop;
-}
-
-function renewBackgroundLease() {
-  assertBackgroundHealthy();
-  const run = backgroundRun;
-  if (run.binding) renewNativeLease({
-    readStatus: () => readNativeStatus(run), expected: nativeExpected(run),
-    renew: () => writeBackgroundJson(run.leasePath, createBackgroundLease(run.binding), assertBackgroundHealthy),
-  });
-}
-
-async function beginBackgroundObserver(baseline, token) {
-  if (backgroundFailure) throw backgroundFailure;
-  backgroundObserverCleanup = null;
-  const helper = resolveVdHelper();
-  const startedAt = backgroundNow();
-  const observer = spawn(helper, ['watch', String(DESKTOP_INDEX), String(process.pid)],
-    { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-  const run = { baseline, token, observer, observerExit: captureProcessExit(observer), observation: null, stopping: false, released: false,
-    leasePath: join(sandbox.directory, 'background-' + token + '.lease.json'),
-    statusPath: join(sandbox.directory, 'background-' + token + '.status.json'),
-    binding: null, timer: null, abortController: new AbortController() };
-  backgroundRun = run;
-  run.observation = observeDesktopStream({
-    observer, baseline, startedAt, getOwnedPid: () => ownedChild?.pid,
-    // Never require the operator's foreground to stay put: background E2E must
-    // not fail just because the user kept working on their own desktop. The
-    // native host guard (disabled/NOACTIVATE/minimized on the target desktop),
-    // the desktop-id continuity check and the owned-pid foreground/owner-chain
-    // checks below still prove the E2E instance never took the user's desktop.
-    onTransient: error => console.error('[e2e] transient desktop observation before host launch: ' + error.message),
-    onNoForeground: info => console.log('[e2e] no-foreground sample accepted (lock screen / secure desktop / activation gap): ' + JSON.stringify(info)),
-    onForegroundRestored: info => console.log('[e2e] foreground samples resumed after no-foreground window: ' + JSON.stringify(info)),
-    onFailure: failBackground,
-  });
-  await run.observation.ready;
-  assertBackgroundHealthy();
-  run.timer = setInterval(() => {
-    if (run.stopping) return;
-    try { renewBackgroundLease(); } catch (error) { failBackground(error); }
-  }, 250);
-}
-
-async function waitForBackgroundPhase(path, phase) {
-  const deadline = Date.now() + 25000;
-  while (Date.now() < deadline) {
-    assertBackgroundHealthy();
-    if (!ownedChild || ownedChild.exitCode !== null || ownedChild.signalCode != null) throw new Error('Background host exited before release');
-    if (existsSync(path)) {
-      const status = JSON.parse(readFileSync(path, 'utf8'));
-      if (status.phase === 'failed') throw new Error(status.error || 'Background host refused isolation');
-      if (status.phase === phase) return status;
-    }
-    await sleep(100);
-  }
-  throw new Error('Background host timed out waiting for ' + phase);
-}
-
-const ownedCleanupCoordinator = createOwnedCleanupCoordinator({ stopBackgroundObserver, cleanOwnedRuntime });
-function killExisting() { return ownedCleanupCoordinator.killExisting(); }
-function cleanOwnedRuntime() {
-  let result = true;
-  if (sandbox || ownedChild) {
-    const child = ownedChild;
-    result = killOwnedRuntime({
-      child,
-      executable: sandbox?.exe,
-      sandboxDirectory: sandbox?.directory,
-      launchPort,
-      launched: !!ownedChild,
-    });
-  }
-  if (result === true || result.hostDisposition === 'dead' || result.hostDisposition === 'killed') ownedChild = null;
-  return result;
-}
-
 // Best-effort synchronous teardown only; the OS process supervisor covers abrupt exits.
 process.on('exit', () => { void killExisting(); });
-
-async function assertUnusedPort(port) {
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid CDP port');
-  await new Promise((resolvePromise, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => server.close(resolvePromise));
-  });
-}
 
 async function startApp(dataConfig) {
   const previousCleanup = await ownedCleanupCoordinator.beginNextRun();
   if (previousCleanup !== true) throw new Error('Previous owned cleanup was not established: ' + previousCleanup.reasons.join('; '));
-  await requireBackgroundCapability(sandbox.exe);
   // Seed an isolated local-only tab set before launch; restoreLocalContent
   // stays off and no SSH profile exists, so nothing here ever touches a real
   // session and CDP evaluate polling is safe for every tab in this run.
   const config = { lastTabs: [{ name: 'GL A', type: 'local', command: 'powershell.exe', args: ['-NoProfile'] }] };
   writeFileSync(dataConfig, JSON.stringify(config), 'utf8');
   const udf = join(sandbox.directory, 'webview-1');
-  const occupied = probeDebugPortRange(launchPort, 1);
-  if (occupied.length > 0) {
-    const o = occupied[0];
-    const detail = o.unknown
-      ? `${o.port}（监听查询失败）`
-      : `${o.port}（${o.holders.map((h) => `${h.pid}:${h.name ?? '未知进程'}`).join('/')}，不会被终止）`;
-    throw new Error(`调试端口 ${detail} 在启动前被占用；拒绝在非自有端口上启动`);
-  }
-  const baseline = await inspectDesktop();
-  const token = randomUUID();
-  const policyPath = join(sandbox.directory, 'background-' + token + '.json');
-  const statusPath = join(sandbox.directory, 'background-' + token + '.status.json');
-  const releasePath = join(sandbox.directory, 'background-' + token + '.release.json');
-  writeBackgroundJson(policyPath, { token, targetDesktopId: baseline.targetDesktopId });
-  await beginBackgroundObserver(baseline, token);
-  assertBackgroundHealthy();
-  const child = spawn(sandbox.exe, [], {
-    detached: true,
-    windowsHide: true,
-    stdio: 'ignore',
-    env: {
-      ...process.env,
-      APPDATA: sandbox.appData,
-      LOCALAPPDATA: sandbox.localAppData,
-      ZTERM_E2E_BACKGROUND_POLICY: policyPath,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${launchPort} --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling`,
-      WEBVIEW2_USER_DATA_FOLDER: udf,
-    },
-  });
-  ownedChild = child;
-  child.on('error', error => { if (!child.pid) ownedChild = null; failBackground(error); });
-  child.unref();
-  try {
-    await completeBackgroundHandshake({
-      baseline, expected: { token, pid: child.pid, targetDesktopId: baseline.targetDesktopId },
-      readPlacement: () => waitForBackgroundPhase(statusPath, 'placed'),
-      inspect: inspectDesktop,
-      release: async binding => {
-        backgroundRun.binding = binding;
-        renewBackgroundLease();
-        writeBackgroundJson(releasePath, binding);
-      },
-      readShown: () => waitForBackgroundPhase(statusPath, 'shown'),
-    });
-    assertBackgroundHealthy();
-    backgroundRun.released = true;
-    console.log('[e2e] background placement/release verified: ' + JSON.stringify({ pid: child.pid }));
-  } catch (error) {
-    failBackground(error);
-    throw error;
-  }
-}
-
-async function waitForPage(timeoutMs = 30000) {
-  assertBackgroundHealthy();
-  const signal = backgroundRun.abortController.signal;
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    assertBackgroundHealthy();
-    try {
-      const res = await fetch(`http://127.0.0.1:${launchPort}/json`, { signal: AbortSignal.any([signal, AbortSignal.timeout(1000)]) });
-      if (res.ok) {
-        const pages = await res.json();
-        const page = pages.find((p) => p.type === 'page' && p.url.includes('renderer.html'));
-        if (page) return page.webSocketDebuggerUrl;
-      }
-    } catch {}
-    await sleep(500);
-  }
-  throw new Error(`页面在 ${timeoutMs}ms 内未就绪`);
+  await hiddenDesktopSession.start({ exe: sandbox.exe, launchPort, udf });
 }
 
 async function connectOwnedPage() {
-  const run = backgroundRun;
-  const child = ownedChild;
-  const port = launchPort;
-  return connectVerifiedEndpoint({
-    discover: () => waitForPage(), port, executable: sandbox.exe, sandboxDirectory: sandbox.directory,
-    child, signal: run?.abortController.signal,
-    isCurrent: () => backgroundRun === run && ownedChild === child && launchPort === port && !run?.stopping,
-    assertHealthy: assertBackgroundHealthy,
-    onDuration: result => console.log('[e2e] endpoint ownership verification: ' + JSON.stringify(result)),
-  });
+  return hiddenDesktopSession.connectPage({ includeDiagnostics: false });
 }
 
 async function waitForValue(cdp, expression, expected, timeoutMs = 8000) {
@@ -656,7 +398,7 @@ async function readNativeReducedMotion(cdp) {
 
 async function main() {
   if (!existsSync(SOURCE_EXE)) throw new Error(`exe 不存在: ${SOURCE_EXE}`);
-  await requireBackgroundCapability(SOURCE_EXE);
+  await requireHiddenDesktopCapability(SOURCE_EXE);
   for (let shift = 0; ; shift += 10) {
     const occupied = probeDebugPortRange(PORT + shift, 1);
     if (occupied.length === 0) { launchPort = PORT + shift; break; }
@@ -670,6 +412,11 @@ async function main() {
   await assertUnusedPort(launchPort);
   sandbox = createE2eSandbox(SOURCE_EXE);
   const dataConfig = seedIsolatedConfig(sandbox);
+  hiddenDesktopSession = createHiddenDesktopSession({
+    sandbox,
+    scriptDir: SCRIPT_DIR,
+    onFailure: failBackground,
+  });
   console.log(`E2E source: ${SOURCE_EXE}\nIsolated runtime: ${sandbox.directory}\n`);
   await startApp(dataConfig);
   const cdp = await connectOwnedPage();
@@ -1251,7 +998,7 @@ runSupervisedScript({
   script: fileURLToPath(import.meta.url), args: process.argv.slice(2),
   preflight: async () => {
     if (!existsSync(SOURCE_EXE)) throw new Error(`exe 不存在: ${SOURCE_EXE}`);
-    await requireBackgroundCapability(SOURCE_EXE);
+    await requireHiddenDesktopCapability(SOURCE_EXE);
   },
   main: () => runWithDesktopRetry({
     main: () => main().catch(error => { throw backgroundFailure ?? error; }),
