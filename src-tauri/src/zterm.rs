@@ -3357,7 +3357,7 @@ enum SftpOpOutcome<T> {
     NoChannel(String),
 }
 
-/// Run an idempotent read op on the cached channel; when its failure proves the
+/// Run a panel op on the cached channel; when its failure proves the
 /// channel died mid-session (a server restarting its SFTP subsystem kills an
 /// ESTABLISHED channel — issue #29's lazy rebuild covered only a channel that
 /// never established), evict it, rebuild once via `reopen`, and retry once
@@ -3392,40 +3392,6 @@ where
     }
 }
 
-/// Run a non-idempotent panel mutation (`mkdir`, `rename`, `remove`) at most
-/// once (`FnOnce` enforces non-replay at compile time). When a dead transport
-/// channel causes the request to fail, evict and rebuild the channel for
-/// subsequent commands, but report an explicit error instead of blindly
-/// replaying the mutation.
-async fn run_sftp_mutation_with_rebuild<T, F, Fut, R, RFut>(
-    cached: Arc<russh_sftp::client::SftpSession>,
-    evict: impl FnOnce(),
-    reopen: R,
-    op: F,
-) -> SftpOpOutcome<T>
-where
-    F: FnOnce(Arc<russh_sftp::client::SftpSession>) -> Fut,
-    Fut: std::future::Future<Output = Result<T, SftpOpFailure>>,
-    R: FnOnce() -> RFut,
-    RFut: std::future::Future<Output = Result<Arc<russh_sftp::client::SftpSession>, String>>,
-{
-    let first = match op(cached).await {
-        Ok(v) => return SftpOpOutcome::Done(v, false),
-        Err(e) => e,
-    };
-    if !first.channel_dead {
-        return SftpOpOutcome::Failed(first.message);
-    }
-    evict();
-    match reopen().await {
-        Ok(_fresh) => SftpOpOutcome::Failed(format!(
-            "{} (SFTP channel dropped and was rebuilt; please refresh to verify whether the operation completed)",
-            first.message
-        )),
-        Err(m) => SftpOpOutcome::NoChannel(m),
-    }
-}
-
 /// Evict the dead channel from the session's caches, guarded by identity
 /// (a reconnect may already have replaced the session — only the channel
 /// that proved dead may be evicted). The next ensure_* reopens on demand.
@@ -3447,9 +3413,11 @@ fn forget_dead_sftp_channel(
     }
 }
 
-/// Idempotent panel-channel read ops (`sftp_open` / `sftp_readdir`) with
-/// mid-session rebuild and one-time retry on the fresh channel.
-async fn panel_sftp_read<T, F, Fut>(state: &SessionMap, tab_id: &str, op: F) -> SftpOpOutcome<T>
+/// Panel-channel ops (`sftp_open` / `sftp_readdir` / `sftp_mkdir` /
+/// `sftp_rename` / `sftp_remove`) with mid-session rebuild and one-time
+/// retry on the fresh channel: the ensure failure keeps its invoke-error
+/// surface and the op failure keeps its json `error` surface.
+async fn panel_sftp_op<T, F, Fut>(state: &SessionMap, tab_id: &str, op: F) -> SftpOpOutcome<T>
 where
     F: Fn(Arc<russh_sftp::client::SftpSession>) -> Fut,
     Fut: std::future::Future<Output = Result<T, SftpOpFailure>>,
@@ -3460,28 +3428,6 @@ where
     };
     let dead = cached.clone();
     run_sftp_op_with_rebuild(
-        cached,
-        || forget_dead_sftp_channel(state, tab_id, &dead),
-        || ensure_sftp(state, tab_id),
-        op,
-    )
-    .await
-}
-
-/// Non-replaying panel-channel mutation ops (`sftp_mkdir` / `sftp_rename` /
-/// `sftp_remove`): evict and rebuild a dead channel for future calls without
-/// re-executing the mutation.
-async fn panel_sftp_mutate<T, F, Fut>(state: &SessionMap, tab_id: &str, op: F) -> SftpOpOutcome<T>
-where
-    F: FnOnce(Arc<russh_sftp::client::SftpSession>) -> Fut,
-    Fut: std::future::Future<Output = Result<T, SftpOpFailure>>,
-{
-    let cached = match ensure_sftp(state, tab_id).await {
-        Ok(s) => s,
-        Err(m) => return SftpOpOutcome::NoChannel(m),
-    };
-    let dead = cached.clone();
-    run_sftp_mutation_with_rebuild(
         cached,
         || forget_dead_sftp_channel(state, tab_id, &dead),
         || ensure_sftp(state, tab_id),
@@ -8859,7 +8805,7 @@ pub async fn sftp_open(
             _ => None,
         }
     };
-    match panel_sftp_read(&state, tab_id, move |sftp| {
+    match panel_sftp_op(&state, tab_id, move |sftp| {
         let tracked_cwd = tracked_cwd.clone();
         async move {
             let path = match tracked_cwd {
@@ -8896,7 +8842,7 @@ pub async fn sftp_readdir(
         .and_then(|v| v.as_str())
         .unwrap_or(".")
         .to_string();
-    match panel_sftp_read(&state, tab_id, move |sftp| {
+    match panel_sftp_op(&state, tab_id, move |sftp| {
         let path = path.clone();
         async move { sftp.read_dir(path).await.map_err(SftpOpFailure::sftp) }
     })
@@ -8912,7 +8858,11 @@ pub async fn sftp_readdir(
 }
 
 #[tauri::command]
-pub async fn sftp_mkdir(state: State<'_, SessionMap>, args: Vec<Value>) -> Result<Value, String> {
+pub async fn sftp_mkdir(
+    app: AppHandle,
+    state: State<'_, SessionMap>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
     // base + name contract: the renderer sends the listed directory and the
@@ -8927,8 +8877,16 @@ pub async fn sftp_mkdir(state: State<'_, SessionMap>, args: Vec<Value>) -> Resul
         Err(m) => return Ok(json!({ "error": m })),
     };
     let path = sftp_child_path(base, &name);
-    match panel_sftp_mutate(&state, tab_id, move |sftp| panel_mkdir_op(sftp, path)).await {
-        SftpOpOutcome::Done(_, _) => Ok(json!({ "ok": true })),
+    match panel_sftp_op(&state, tab_id, move |sftp| {
+        let path = path.clone();
+        async move { panel_mkdir_op(sftp, path).await }
+    })
+    .await
+    {
+        SftpOpOutcome::Done(_, rebuilt) => {
+            emit_sftp_channel_rebuilt(&app, tab_id, rebuilt);
+            Ok(json!({ "ok": true }))
+        }
         SftpOpOutcome::Failed(m) => Ok(json!({ "error": m })),
         SftpOpOutcome::NoChannel(m) => Err(m),
     }
@@ -9081,7 +9039,11 @@ async fn panel_remove_op(
 }
 
 #[tauri::command]
-pub async fn sftp_rename(state: State<'_, SessionMap>, args: Vec<Value>) -> Result<Value, String> {
+pub async fn sftp_rename(
+    app: AppHandle,
+    state: State<'_, SessionMap>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
     let old_raw = params.get("oldPath").and_then(|v| v.as_str()).unwrap_or("");
@@ -9090,19 +9052,27 @@ pub async fn sftp_rename(state: State<'_, SessionMap>, args: Vec<Value>) -> Resu
         Ok(v) => v,
         Err(m) => return Ok(json!({ "error": m })),
     };
-    match panel_sftp_mutate(&state, tab_id, move |sftp| {
-        panel_rename_op(sftp, old_path, new_path)
+    match panel_sftp_op(&state, tab_id, move |sftp| {
+        let (old_path, new_path) = (old_path.clone(), new_path.clone());
+        async move { panel_rename_op(sftp, old_path, new_path).await }
     })
     .await
     {
-        SftpOpOutcome::Done(_, _) => Ok(json!({ "ok": true })),
+        SftpOpOutcome::Done(_, rebuilt) => {
+            emit_sftp_channel_rebuilt(&app, tab_id, rebuilt);
+            Ok(json!({ "ok": true }))
+        }
         SftpOpOutcome::Failed(m) => Ok(json!({ "error": m })),
         SftpOpOutcome::NoChannel(m) => Err(m),
     }
 }
 
 #[tauri::command]
-pub async fn sftp_remove(state: State<'_, SessionMap>, args: Vec<Value>) -> Result<Value, String> {
+pub async fn sftp_remove(
+    app: AppHandle,
+    state: State<'_, SessionMap>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
     let is_dir = params
@@ -9114,12 +9084,16 @@ pub async fn sftp_remove(state: State<'_, SessionMap>, args: Vec<Value>) -> Resu
             Ok(v) => v,
             Err(m) => return Ok(json!({ "error": m })),
         };
-    match panel_sftp_mutate(&state, tab_id, move |sftp| {
-        panel_remove_op(sftp, path, is_dir)
+    match panel_sftp_op(&state, tab_id, move |sftp| {
+        let path = path.clone();
+        async move { panel_remove_op(sftp, path, is_dir).await }
     })
     .await
     {
-        SftpOpOutcome::Done(_, _) => Ok(json!({ "ok": true })),
+        SftpOpOutcome::Done(_, rebuilt) => {
+            emit_sftp_channel_rebuilt(&app, tab_id, rebuilt);
+            Ok(json!({ "ok": true }))
+        }
         SftpOpOutcome::Failed(m) => Ok(json!({ "error": m })),
         SftpOpOutcome::NoChannel(m) => Err(m),
     }
@@ -22666,16 +22640,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sftp_mutation_evicts_and_rebuilds_dead_channel_without_replaying() {
-        let dir = config_test_dir("sftp-mutation-no-replay");
+    async fn sftp_panel_op_retries_mutations_once_on_rebuilt_channel() {
+        let dir = config_test_dir("sftp-panel-op-retry");
         std::fs::write(dir.join("probe.txt"), b"ok").unwrap();
         let dead = Arc::new(dead_sftp_session(dir.clone()).await);
         let cached_slot: Arc<Mutex<Option<Arc<russh_sftp::client::SftpSession>>>> =
             Arc::new(Mutex::new(Some(Arc::clone(&dead))));
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reopens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let outcome = run_sftp_mutation_with_rebuild(
+        let outcome = run_sftp_op_with_rebuild(
             Arc::clone(&dead),
             || {
                 evicted.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -22693,54 +22666,54 @@ mod tests {
                     Ok::<_, String>(s)
                 }
             },
-            |sftp| {
-                let calls = calls.clone();
-                async move {
-                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    sftp.create_dir("should_not_replay")
-                        .await
-                        .map_err(SftpOpFailure::sftp)
-                }
-            },
+            |sftp| async move { panel_mkdir_op(sftp, "created_after_rebuild".to_string()).await },
         )
         .await;
-        match outcome {
-            SftpOpOutcome::Failed(msg) => assert!(
-                msg.contains("rebuilt") && msg.contains("refresh"),
-                "expected clear rebuilt/verify message, got: {msg}"
-            ),
-            _ => panic!("dead-channel mutation must report Failed rather than replaying"),
-        }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(matches!(outcome, SftpOpOutcome::Done((), true)));
         assert!(evicted.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(reopens.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert!(!dir.join("should_not_replay").exists());
+        assert!(dir.join("created_after_rebuild").is_dir());
 
-        // Subsequent op reuses the rebuilt cached channel cleanly without another rebuild.
+        // Subsequent rename/remove reuse the rebuilt cached channel cleanly without another rebuild.
         let rebuilt = cached_slot.lock().clone().expect("rebuilt session cached");
         assert!(!Arc::ptr_eq(&rebuilt, &dead));
-        let follow_up = run_sftp_op_with_rebuild(
-            rebuilt,
+        let renamed = run_sftp_op_with_rebuild(
+            Arc::clone(&rebuilt),
             || panic!("rebuilt channel must not be evicted"),
             || async { panic!("rebuilt channel must not reopen again") },
             |sftp| async move {
-                sftp.symlink_metadata("probe.txt")
-                    .await
-                    .map_err(SftpOpFailure::sftp)
+                panel_rename_op(
+                    sftp,
+                    "created_after_rebuild".to_string(),
+                    "renamed_dir".to_string(),
+                )
+                .await
             },
         )
         .await;
-        assert!(matches!(follow_up, SftpOpOutcome::Done(_, false)));
+        assert!(matches!(renamed, SftpOpOutcome::Done((), false)));
+        assert!(dir.join("renamed_dir").is_dir());
+
+        let removed = run_sftp_op_with_rebuild(
+            rebuilt,
+            || panic!("rebuilt channel must not be evicted"),
+            || async { panic!("rebuilt channel must not reopen again") },
+            |sftp| async move { panel_remove_op(sftp, "renamed_dir".to_string(), true).await },
+        )
+        .await;
+        assert!(matches!(removed, SftpOpOutcome::Done((), false)));
+        assert!(!dir.join("renamed_dir").exists());
+        assert!(dir.join("probe.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn sftp_mutation_status_failure_never_evicts_or_rebuilds() {
-        let dir = config_test_dir("sftp-mutation-status-fail");
+    async fn sftp_panel_op_status_failure_never_evicts_or_rebuilds() {
+        let dir = config_test_dir("sftp-panel-op-status-fail");
         let (sftp, _failures) = test_sftp_session(dir.clone()).await;
         let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reopens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let outcome = run_sftp_mutation_with_rebuild(
+        let outcome = run_sftp_op_with_rebuild(
             Arc::new(sftp),
             || evicted.store(true, std::sync::atomic::Ordering::Relaxed),
             || {
@@ -22750,11 +22723,7 @@ mod tests {
                     Err("must not be called".to_string())
                 }
             },
-            |s| async move {
-                s.remove_file("missing.txt")
-                    .await
-                    .map_err(SftpOpFailure::sftp)
-            },
+            |s| async move { panel_remove_op(s, "missing.txt".to_string(), false).await },
         )
         .await;
         match outcome {
@@ -22767,15 +22736,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sftp_mutation_reports_no_channel_when_rebuild_fails() {
-        let dir = config_test_dir("sftp-mutation-rebuild-fail");
+    async fn sftp_panel_op_reports_no_channel_when_rebuild_fails() {
+        let dir = config_test_dir("sftp-panel-op-rebuild-fail");
         let dead = Arc::new(dead_sftp_session(dir.clone()).await);
         let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let outcome = run_sftp_mutation_with_rebuild(
+        let outcome = run_sftp_op_with_rebuild(
             dead,
             || evicted.store(true, std::sync::atomic::Ordering::Relaxed),
             || async { Err("SFTP subsystem not enabled on the server".to_string()) },
-            |sftp| async move { sftp.remove_dir("any").await.map_err(SftpOpFailure::sftp) },
+            |sftp| async move { panel_remove_op(sftp, "any".to_string(), true).await },
         )
         .await;
         match outcome {
