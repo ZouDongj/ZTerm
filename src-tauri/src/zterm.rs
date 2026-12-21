@@ -5171,7 +5171,15 @@ pub async fn ssh_connect(
     let (pty_cols, pty_rows) =
         pending_size_for(&pending_state.lock(), &attempt_id).unwrap_or((80, 24));
     if let Err(e) = established!(
-        channel.request_pty(false, "xterm-256color", pty_cols as u32, pty_rows as u32, 0, 0, &[]),
+        channel.request_pty(
+            false,
+            "xterm-256color",
+            pty_cols as u32,
+            pty_rows as u32,
+            0,
+            0,
+            &[]
+        ),
         "PTY"
     ) {
         return finish_post_handshake_failure(
@@ -5216,7 +5224,10 @@ pub async fn ssh_connect(
                     return Ok(ssh_cancelled_payload(&tab_id, &renderer_id, &attempt_id));
                 }
                 EstablishOutcome::TimedOut => {
-                    eprintln!("[zterm] SSH {}: SFTP step timed out; continuing without it", $stage);
+                    eprintln!(
+                        "[zterm] SSH {}: SFTP step timed out; continuing without it",
+                        $stage
+                    );
                     None
                 }
             }
@@ -8648,11 +8659,10 @@ pub async fn register_credential(
         .unwrap_or("")
         .to_string();
 
-    let cred_res = tokio::task::spawn_blocking(move || {
-        credential_from_encrypted(&encrypted_pwd, &key_path)
-    })
-    .await
-    .map_err(|e| format!("credential task failed: {e}"))?;
+    let cred_res =
+        tokio::task::spawn_blocking(move || credential_from_encrypted(&encrypted_pwd, &key_path))
+            .await
+            .map_err(|e| format!("credential task failed: {e}"))?;
 
     let credential = match cred_res {
         Ok(c) => c,
@@ -8902,10 +8912,7 @@ pub async fn sftp_readdir(
 }
 
 #[tauri::command]
-pub async fn sftp_mkdir(
-    state: State<'_, SessionMap>,
-    args: Vec<Value>,
-) -> Result<Value, String> {
+pub async fn sftp_mkdir(state: State<'_, SessionMap>, args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
     // base + name contract: the renderer sends the listed directory and the
@@ -9074,10 +9081,7 @@ async fn panel_remove_op(
 }
 
 #[tauri::command]
-pub async fn sftp_rename(
-    state: State<'_, SessionMap>,
-    args: Vec<Value>,
-) -> Result<Value, String> {
+pub async fn sftp_rename(state: State<'_, SessionMap>, args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
     let old_raw = params.get("oldPath").and_then(|v| v.as_str()).unwrap_or("");
@@ -9086,8 +9090,10 @@ pub async fn sftp_rename(
         Ok(v) => v,
         Err(m) => return Ok(json!({ "error": m })),
     };
-    match panel_sftp_mutate(&state, tab_id, move |sftp| panel_rename_op(sftp, old_path, new_path))
-        .await
+    match panel_sftp_mutate(&state, tab_id, move |sftp| {
+        panel_rename_op(sftp, old_path, new_path)
+    })
+    .await
     {
         SftpOpOutcome::Done(_, _) => Ok(json!({ "ok": true })),
         SftpOpOutcome::Failed(m) => Ok(json!({ "error": m })),
@@ -9096,10 +9102,7 @@ pub async fn sftp_rename(
 }
 
 #[tauri::command]
-pub async fn sftp_remove(
-    state: State<'_, SessionMap>,
-    args: Vec<Value>,
-) -> Result<Value, String> {
+pub async fn sftp_remove(state: State<'_, SessionMap>, args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let tab_id = params.get("tabId").and_then(|v| v.as_str()).unwrap_or("");
     let is_dir = params
@@ -9111,7 +9114,11 @@ pub async fn sftp_remove(
             Ok(v) => v,
             Err(m) => return Ok(json!({ "error": m })),
         };
-    match panel_sftp_mutate(&state, tab_id, move |sftp| panel_remove_op(sftp, path, is_dir)).await {
+    match panel_sftp_mutate(&state, tab_id, move |sftp| {
+        panel_remove_op(sftp, path, is_dir)
+    })
+    .await
+    {
         SftpOpOutcome::Done(_, _) => Ok(json!({ "ok": true })),
         SftpOpOutcome::Failed(m) => Ok(json!({ "error": m })),
         SftpOpOutcome::NoChannel(m) => Err(m),
@@ -22587,7 +22594,10 @@ mod tests {
             decisions.lock().insert("ssh_dup".to_string(), tx_newer);
             drop(guard3);
             assert!(
-                decisions.lock().get("ssh_dup").is_some_and(|tx| !tx.is_closed()),
+                decisions
+                    .lock()
+                    .get("ssh_dup")
+                    .is_some_and(|tx| !tx.is_closed()),
                 "stale guard drop must not evict a newer live sender"
             );
         });
@@ -22765,11 +22775,7 @@ mod tests {
             dead,
             || evicted.store(true, std::sync::atomic::Ordering::Relaxed),
             || async { Err("SFTP subsystem not enabled on the server".to_string()) },
-            |sftp| async move {
-                sftp.remove_dir("any")
-                    .await
-                    .map_err(SftpOpFailure::sftp)
-            },
+            |sftp| async move { sftp.remove_dir("any").await.map_err(SftpOpFailure::sftp) },
         )
         .await;
         match outcome {
