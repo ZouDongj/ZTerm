@@ -244,7 +244,7 @@ test('Issue #92 repro (red vs green): dnf at 120 cols -> narrow to 80 cols + 80-
     assert.equal(persisted[0].contentRows, 28);
     assert.deepEqual(
         persisted[0].contentColSegments,
-        [{ offset: 0, cols: 120 }, { offset: dnf120.length, cols: 80 }],
+        [{ offset: 0, cols: 120, rows: 30 }, { offset: dnf120.length, cols: 80, rows: 28 }],
         'persisted contentColSegments records the 120 -> 80 transition offset',
     );
 
@@ -354,9 +354,9 @@ test('multi-transition 140 -> 80 -> 110 cols with CJK wide glyphs matches live s
     await s1.ctx.saveConfig();
     const persisted = clone(s1.savedPayloads[0]);
     assert.deepEqual(persisted[0].contentColSegments, [
-        { offset: 0, cols: 140 },
-        { offset: part140.length, cols: 80 },
-        { offset: part140.length + part80.length, cols: 110 },
+        { offset: 0, cols: 140, rows: 35 },
+        { offset: part140.length, cols: 80, rows: 26 },
+        { offset: part140.length + part80.length, cols: 110, rows: 32 },
     ]);
 
     const s2 = createRestoreHarness({ viewportCols: 110, viewportRows: 32 });
@@ -389,17 +389,17 @@ test('head-trimming shifts segment offsets accurately, collapses dropped prefix 
     let state = { buffer: '', segments: [], cols: null, rows: null };
     state = appendContentWithCols(state, s140, 140, 30, 50);
     state = appendContentWithCols(state, s120, 120, 30, 50);
-    assert.deepEqual(state.segments, [{ offset: 0, cols: 140 }, { offset: 21, cols: 120 }]);
+    assert.deepEqual(state.segments, [{ offset: 0, cols: 140, rows: 30 }, { offset: 21, cols: 120, rows: 30 }]);
 
     // Total 63 > 50 -> raw cut drops 13 -> advances to newline at offset 21 (s140 dropped completely!)
     state = appendContentWithCols(state, s90, 90, 30, 50);
     assert.equal(state.buffer, s120 + s90);
-    assert.deepEqual(state.segments, [{ offset: 0, cols: 120 }, { offset: 21, cols: 90 }]);
+    assert.deepEqual(state.segments, [{ offset: 0, cols: 120, rows: 30 }, { offset: 21, cols: 90, rows: 30 }]);
 
     // Total 63 > 50 again -> s120 dropped, s90 becomes offset 0, s80 becomes offset 21
     state = appendContentWithCols(state, s80, 80, 30, 50);
     assert.equal(state.buffer, s90 + s80);
-    assert.deepEqual(state.segments, [{ offset: 0, cols: 90 }, { offset: 21, cols: 80 }]);
+    assert.deepEqual(state.segments, [{ offset: 0, cols: 90, rows: 30 }, { offset: 21, cols: 80, rows: 30 }]);
 
     // 3b: Raw cut landing on a low surrogate advances by 1 extra code unit and shifts offsets identically
     const emojiHead = 'x'.repeat(10) + '\uD83D\uDE00' + 'y'.repeat(10); // len 22, low surrogate at index 11
@@ -408,7 +408,7 @@ test('head-trimming shifts segment offsets accurately, collapses dropped prefix 
     // Combined len 30, maxTail 19 -> raw drop = 11 (lands on \uDE00!) -> extra +1 -> dropped = 12, no newline
     surState = appendContentWithCols(surState, tailPart, 80, 30, 19);
     assert.equal(surState.buffer, 'y'.repeat(10) + tailPart);
-    assert.deepEqual(surState.segments, [{ offset: 0, cols: 120 }, { offset: 10, cols: 80 }]);
+    assert.deepEqual(surState.segments, [{ offset: 0, cols: 120, rows: 30 }, { offset: 10, cols: 80, rows: 30 }]);
 
     // 3c: Full MAX_CONTENT_TAIL overflow with real dnf streams replays identically to live surviving lines
     const filler140 = ('LOG140 ' + 'x'.repeat(92) + '\r\n').repeat(1100); // ~111KB at 140
@@ -906,7 +906,7 @@ test('backwards compatibility: legacy 60-col wrapped shell editing (no contentCo
     const savedLeg = clone(hLegacy.savedPayloads[0][0]);
     assert.deepEqual(
         savedLeg.contentColSegments,
-        [{ offset: legacy120.length, cols: 80 }],
+        [{ offset: legacy120.length, cols: 80, rows: 28 }],
         'legacy prefix stays untagged while tracked suffix records offset > 0',
     );
 
@@ -974,7 +974,7 @@ test('lifecycle symmetry: unwired preservation, split/extract/collapse/drag clea
     h.ctx.TabManager.reconnectTab(tabA.id);
     assert.equal(tabA._contentCols, 120);
     assert.equal(tabA._contentRows, 30);
-    assert.deepEqual(clone(tabA._contentColSegments), [{ offset: 0, cols: 120 }], 'clearOnConnect seeds consistent _contentColSegments with fallback dims');
+    assert.deepEqual(clone(tabA._contentColSegments), [{ offset: 0, cols: 120, rows: 30 }], 'clearOnConnect seeds consistent _contentColSegments with fallback dims');
     h.ctx.__tq.advance(500);
     h.ctx.wireTerminal(tabA, 'ssh_a3');
     await settleReplay(tabA.term);
@@ -1098,7 +1098,7 @@ test('corrupt contentColSegments inputs degrade safely without throwing and resp
         contentColSegments: [{ offset: -1, cols: 50 }, { offset: 999, cols: 40 }],
     });
     assert.equal(tab._contentCols, 80);
-    assert.deepEqual(tab._contentColSegments, [{ offset: 0, cols: 80 }]);
+    assert.deepEqual(tab._contentColSegments, [{ offset: 0, cols: 80, rows: 24 }]);
     const ser = serializeTabCapture(tab, { restoreEnabled: true });
     assert.equal(ser.contentCols, 80);
     assert.equal('contentColSegments' in ser, false);

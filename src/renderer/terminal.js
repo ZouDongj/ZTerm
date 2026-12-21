@@ -1756,17 +1756,17 @@ function _buildTerminalReplayPlan(tab, viewportSize) {
     return {
         cols: resolved.cols,
         rows: resolved.rows,
-        segments: [{ text: replay, cols: resolved.cols }],
+        segments: [{ text: replay, cols: resolved.cols, rows: resolved.rows }],
         needsViewportCols: savedCols === null,
         needsViewportRows: savedRows === null,
     };
 }
 
 // Run a single- or multi-segment restore replay plan. Single-segment plans
-// write directly in one pass; multi-segment plans chain `term.resize(seg.cols)`
-// through xterm's WriteBuffer callbacks so each segment parses at its exact
-// captured column width while live writes queue in FIFO order until the final
-// segment is enqueued.
+// write directly in one pass; multi-segment plans chain
+// `term.resize(cols, rows)` through xterm's WriteBuffer callbacks so each
+// segment parses at its exact captured column and row dimensions while live
+// writes queue in FIFO order until the final segment is enqueued.
 function _runReplayPlan(term, plan, onReplayDone) {
     const segments = plan && Array.isArray(plan.segments) ? plan.segments : [];
     if (!term || segments.length === 0) return false;
@@ -1825,8 +1825,12 @@ function _runReplayPlan(term, plan, onReplayDone) {
         }
         const seg = segments[idx];
         try {
-            if (idx > 0 && seg.cols && seg.cols !== term.cols) {
-                term.resize(seg.cols, term.rows);
+            if (idx > 0) {
+                const targetCols = seg.cols || term.cols;
+                const targetRows = seg.rows || term.rows;
+                if (targetCols !== term.cols || targetRows !== term.rows) {
+                    term.resize(targetCols, targetRows);
+                }
             }
             if (idx === segments.length - 1) {
                 restoreDispose();
@@ -1877,7 +1881,10 @@ function wireTerminal(tab, tabId) {
             ? normalizeColSegments(tab._contentColSegments, tab._contentBuffer.length)
             : [];
         const hasUntrackedPrefix = normSavedSegs.length > 0 && normSavedSegs[0].offset > 0;
-        const needRefSize = hasUntrackedPrefix || (!savedReplayCols && normSavedSegs.length === 0) || !savedReplayRows;
+        const anySegMissingRows = normSavedSegs.length === 0 || normSavedSegs.some(s => s.rows === undefined);
+        const needRefSize = hasUntrackedPrefix
+            || (!savedReplayCols && normSavedSegs.length === 0)
+            || (!savedReplayRows && anySegMissingRows);
         const refSize = needRefSize ? _referenceViewportSize(tab) : null;
         replayPlan = _buildTerminalReplayPlan(tab, refSize);
         if (replayPlan && replayPlan.segments.length > 0) {

@@ -363,14 +363,28 @@ function _trimContentTail(text, maxTail = MAX_CONTENT_TAIL) {
     return { text: next, dropped };
 }
 
+// Shared helpers for normalizing, comparing, and constructing `{ offset, cols, rows? }`
+// capture geometry segments while preserving optional `rows` omission on legacy entries.
+function _makeSegment(offset, cols, rows) {
+    return rows !== null && rows !== undefined ? { offset, cols, rows } : { offset, cols };
+}
+
+function _segRows(seg) {
+    return seg && seg.rows !== undefined ? seg.rows : null;
+}
+
+function _sameSegmentGeometry(seg, cols, rows) {
+    return !!seg && seg.cols === cols && _segRows(seg) === rows;
+}
+
 // Enforce the `MAX_CONTENT_COL_SEGMENTS` cap on an already-coalesced array,
 // keeping the active prefix plus the latest segments and coalescing if the new
-// boundary matches `first.cols`.
+// boundary matches `first`'s geometry.
 function _boundColSegments(merged) {
     if (merged.length <= MAX_CONTENT_COL_SEGMENTS) return merged;
     const first = merged[0];
     const tail = merged.slice(-(MAX_CONTENT_COL_SEGMENTS - 1));
-    if (tail[0] && tail[0].cols === first.cols) {
+    if (tail[0] && _sameSegmentGeometry(tail[0], first.cols, _segRows(first))) {
         return [first, ...tail.slice(1)];
     }
     return [first, ...tail];
@@ -386,29 +400,44 @@ function _isNormalizedColSegments(segments, contentLength) {
     if (len > MAX_CONTENT_COL_SEGMENTS || !(contentLength > 0)) return false;
     let prevOffset = -1;
     let prevCols = -1;
+    let prevRows = -1;
     for (let i = 0; i < len; i++) {
         const seg = segments[i];
         if (!seg || typeof seg !== 'object') return false;
         const offset = seg.offset;
         const cols = seg.cols;
+        const rawRows = seg.rows;
         if (typeof offset !== 'number' || !Number.isInteger(offset) || offset <= prevOffset || offset >= contentLength) {
             return false;
         }
-        if (typeof cols !== 'number' || !Number.isInteger(cols) || cols < MIN_REPLAY_COLS || cols > MAX_REPLAY_COLS || cols === prevCols) {
+        if (typeof cols !== 'number' || !Number.isInteger(cols) || cols < MIN_REPLAY_COLS || cols > MAX_REPLAY_COLS) {
+            return false;
+        }
+        let rows = null;
+        if (rawRows !== undefined) {
+            if (typeof rawRows !== 'number' || !Number.isInteger(rawRows) || rawRows < MIN_REPLAY_ROWS || rawRows > MAX_REPLAY_ROWS) {
+                return false;
+            }
+            rows = rawRows;
+        }
+        if (cols === prevCols && rows === prevRows) {
             return false;
         }
         prevOffset = offset;
         prevCols = cols;
+        prevRows = rows;
     }
     return true;
 }
 
-// Validate, sort, coalesce, and bound an array of `{ offset, cols }` capture
-// width segments. Each surviving entry has an integer `offset` in
-// `[0, contentLength)` (or `[0, Infinity)` when `contentLength` is omitted)
-// and a clamped `cols` via `normalizeReplayCols`. Duplicate offsets keep the
-// later entry, consecutive identical `cols` coalesce, and oversized arrays keep
-// the active prefix plus the latest segments up to `MAX_CONTENT_COL_SEGMENTS`.
+// Validate, sort, coalesce, and bound an array of `{ offset, cols, rows? }`
+// capture geometry segments. Each surviving entry has an integer `offset` in
+// `[0, contentLength)` (or `[0, Infinity)` when `contentLength` is omitted),
+// a clamped `cols` via `normalizeReplayCols`, and an optional clamped `rows` via
+// `normalizeReplayRows` (omitted when absent/invalid to match legacy saves).
+// Duplicate offsets keep the later entry, consecutive identical `(cols, rows)`
+// coalesce, and oversized arrays keep the active prefix plus the latest
+// segments up to `MAX_CONTENT_COL_SEGMENTS`.
 function normalizeColSegments(segments, contentLength) {
     if (!Array.isArray(segments) || segments.length === 0) return [];
     const hasLimit = typeof contentLength === 'number' && Number.isFinite(contentLength);
@@ -424,7 +453,8 @@ function normalizeColSegments(segments, contentLength) {
         if (hasLimit && offset >= limit) continue;
         const cols = normalizeReplayCols(seg.cols);
         if (cols === null) continue;
-        valid.push({ offset, cols, idx: i });
+        const rows = normalizeReplayRows(seg.rows);
+        valid.push({ offset, cols, rows, idx: i });
     }
     if (valid.length === 0) return [];
 
@@ -436,8 +466,9 @@ function normalizeColSegments(segments, contentLength) {
         const last = deduped[deduped.length - 1];
         if (last && last.offset === entry.offset) {
             last.cols = entry.cols;
+            last.rows = entry.rows;
         } else {
-            deduped.push({ offset: entry.offset, cols: entry.cols });
+            deduped.push({ offset: entry.offset, cols: entry.cols, rows: entry.rows });
         }
     }
 
@@ -445,78 +476,86 @@ function normalizeColSegments(segments, contentLength) {
     for (let i = 0; i < deduped.length; i++) {
         const entry = deduped[i];
         const last = merged[merged.length - 1];
-        if (last && last.cols === entry.cols) continue;
-        merged.push(entry);
+        if (last && _sameSegmentGeometry(last, entry.cols, entry.rows)) continue;
+        merged.push(_makeSegment(entry.offset, entry.cols, entry.rows));
     }
 
     return _boundColSegments(merged);
 }
 
-// Shift already-normalized monotonic width segments in one linear pass (zero
+// Shift already-normalized monotonic geometry segments in one linear pass (zero
 // sort) after trimming `dropped` leading UTF-16 code units. Among segments at
 // or before `dropped`, only the last one survives at offset 0 (coalesced with
-// the first surviving shifted segment when cols match).
+// the first surviving shifted segment when `(cols, rows)` match).
 function _shiftColSegments(segments, dropped, newLength) {
     if (!Array.isArray(segments) || segments.length === 0 || !(newLength > 0)) return [];
     if (!(dropped > 0)) return segments;
+    let hasActive = false;
     let activeCols = null;
+    let activeRows = null;
     const out = [];
     for (let i = 0; i < segments.length; i++) {
         const seg = segments[i];
+        const segRows = _segRows(seg);
         if (seg.offset <= dropped) {
+            hasActive = true;
             activeCols = seg.cols;
+            activeRows = segRows;
         } else {
             const nextOffset = seg.offset - dropped;
             if (nextOffset >= newLength) break;
-            if (out.length === 0 && activeCols !== null) {
-                out.push({ offset: 0, cols: activeCols });
-                activeCols = null;
+            if (out.length === 0 && hasActive) {
+                out.push(_makeSegment(0, activeCols, activeRows));
+                hasActive = false;
             }
             const last = out[out.length - 1];
-            if (!last || last.cols !== seg.cols) {
-                out.push({ offset: nextOffset, cols: seg.cols });
+            if (!last || !_sameSegmentGeometry(last, seg.cols, segRows)) {
+                out.push(_makeSegment(nextOffset, seg.cols, segRows));
             }
         }
     }
-    if (out.length === 0 && activeCols !== null) {
-        out.push({ offset: 0, cols: activeCols });
+    if (out.length === 0 && hasActive) {
+        out.push(_makeSegment(0, activeCols, activeRows));
     }
     return out;
 }
 
-// Append a width transition onto an already-normalized segments array without
-// sorting. Returns the original array reference unchanged when no transition
-// occurred; when `mutateInPlace` is true and a transition occurs, mutates in
-// place so steady-state and live capture paths minimize allocations.
-function _appendSegmentTransition(segments, prevLen, prevCols, normCols, mutateInPlace) {
+// Append a `(cols, rows)` geometry transition onto an already-normalized
+// segments array without sorting. Returns the original array reference
+// unchanged when no transition occurred; coalesces consecutive zero-output
+// resizes at `prevLen`; when `mutateInPlace` is true and a transition occurs,
+// mutates in place so steady-state and live capture paths minimize allocations.
+function _appendSegmentTransition(segments, prevLen, prevCols, prevRows, normCols, normRows, mutateInPlace) {
     if (normCols === null) return segments;
     const len = segments.length;
     if (len > 0) {
         const last = segments[len - 1];
-        if (last.cols === normCols) return segments;
-        const target = mutateInPlace ? segments : segments.map(s => ({ offset: s.offset, cols: s.cols }));
+        if (_sameSegmentGeometry(last, normCols, normRows)) return segments;
+        const target = mutateInPlace
+            ? segments
+            : segments.map(s => _makeSegment(s.offset, s.cols, _segRows(s)));
         const targetLast = target[target.length - 1];
         if (targetLast.offset === prevLen) {
-            if (target.length >= 2 && target[target.length - 2].cols === normCols) {
+            if (target.length >= 2 && _sameSegmentGeometry(target[target.length - 2], normCols, normRows)) {
                 target.pop();
             } else {
-                targetLast.cols = normCols;
+                target[target.length - 1] = _makeSegment(prevLen, normCols, normRows);
             }
         } else {
-            target.push({ offset: prevLen, cols: normCols });
+            target.push(_makeSegment(prevLen, normCols, normRows));
         }
         return _boundColSegments(target);
     }
-    if (prevLen === 0) return [{ offset: 0, cols: normCols }];
+    if (prevLen === 0) return [_makeSegment(0, normCols, normRows)];
     if (prevCols !== null) {
-        return prevCols === normCols
-            ? [{ offset: 0, cols: prevCols }]
-            : [{ offset: 0, cols: prevCols }, { offset: prevLen, cols: normCols }];
+        return prevCols === normCols && prevRows === normRows
+            ? [_makeSegment(0, prevCols, prevRows)]
+            : [_makeSegment(0, prevCols, prevRows), _makeSegment(prevLen, normCols, normRows)];
     }
-    // Legacy prefix has no recorded width; tag only the newly appended suffix
-    // so replay resolves the untracked prefix at viewport width rather than
-    // stamping the suffix's width onto it.
-    return [{ offset: prevLen, cols: normCols }];
+    // Legacy prefix has no recorded geometry; tag only the newly appended suffix
+    // so replay resolves the untracked prefix at viewport dimensions rather than
+    // stamping the suffix's dimensions onto it.
+    return [_makeSegment(prevLen, normCols, normRows)];
 }
 
 // Append a raw output chunk to the captured tail. Chunk boundaries are NOT
@@ -548,16 +587,22 @@ function _appendContentCore(base, rawSegments, prevCols, prevRows, chunk, liveCo
     const prevLen = cleanBase.length;
     const normCols = normalizeReplayCols(liveCols);
     const normRows = normalizeReplayRows(liveRows);
+    const lastSeg = segments.length > 0 ? segments[segments.length - 1] : null;
     const nextCols = normCols !== null
         ? normCols
-        : (normPrevCols !== null ? normPrevCols : (segments.length > 0 ? segments[segments.length - 1].cols : null));
-    const nextRows = normRows !== null ? normRows : normPrevRows;
+        : (normPrevCols !== null ? normPrevCols : (lastSeg ? lastSeg.cols : null));
+    const lastSegRows = _segRows(lastSeg);
+    const nextRows = normRows !== null
+        ? normRows
+        : (normPrevRows !== null ? normPrevRows : lastSegRows);
 
     const updatedSegments = _appendSegmentTransition(
         segments,
         prevLen,
         normPrevCols,
+        normPrevRows,
         normCols,
+        normRows,
         mutateInPlace && segments === rawSegments,
     );
 
@@ -860,7 +905,7 @@ function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewpor
 
     const normSavedRows = normalizeReplayRows(savedRows);
     const normViewportRows = normalizeReplayRows(viewportRows);
-    const rows = normSavedRows !== null ? normSavedRows : normViewportRows;
+    const fallbackRows = normSavedRows !== null ? normSavedRows : normViewportRows;
     const needsViewportRows = normSavedRows === null;
 
     if (tailSegments.length === 0) {
@@ -874,7 +919,7 @@ function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewpor
         return {
             cols: resolved.cols,
             rows: resolved.rows,
-            segments: [{ text: fullReplay, cols: resolved.cols }],
+            segments: [{ text: fullReplay, cols: resolved.cols, rows: resolved.rows }],
             needsViewportCols: normalizeReplayCols(savedCols) === null,
             needsViewportRows,
         };
@@ -884,6 +929,7 @@ function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewpor
     const slices = [];
     const firstOffset = mappedOffsets[0];
     let hasUntrackedPrefix = false;
+    let anySegmentMissingRows = false;
     if (firstOffset > 0) {
         const prefixText = text.slice(0, firstOffset);
         if (prefixText) {
@@ -893,7 +939,11 @@ function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewpor
             // tracked segment's cols when viewportCols is unavailable.
             const normViewportCols = normalizeReplayCols(viewportCols);
             const prefixCols = normViewportCols !== null ? normViewportCols : tailSegments[0].cols;
-            slices.push({ text: prefixText, cols: prefixCols });
+            const firstSegRows = _segRows(tailSegments[0]);
+            const prefixRows = normViewportRows !== null
+                ? normViewportRows
+                : (normSavedRows !== null ? normSavedRows : firstSegRows);
+            slices.push({ text: prefixText, cols: prefixCols, rows: prefixRows });
         }
     }
     for (let i = 0; i < tailSegments.length; i++) {
@@ -902,17 +952,20 @@ function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewpor
         if (end <= start) continue;
         const sliceText = text.slice(start, end);
         if (!sliceText) continue;
-        slices.push({ text: sliceText, cols: tailSegments[i].cols });
+        const rawSegRows = _segRows(tailSegments[i]);
+        if (rawSegRows === null) anySegmentMissingRows = true;
+        const segRows = rawSegRows !== null ? rawSegRows : fallbackRows;
+        slices.push({ text: sliceText, cols: tailSegments[i].cols, rows: segRows });
     }
 
     const merged = [];
     for (let i = 0; i < slices.length; i++) {
         const s = slices[i];
         const prev = merged[merged.length - 1];
-        if (prev && prev.cols === s.cols) {
+        if (prev && prev.cols === s.cols && prev.rows === s.rows) {
             prev.text += s.text;
         } else {
-            merged.push({ text: s.text, cols: s.cols });
+            merged.push({ text: s.text, cols: s.cols, rows: s.rows });
         }
     }
     if (merged.length === 0) {
@@ -922,10 +975,10 @@ function buildReplayPlan({ content, savedCols, savedRows, savedSegments, viewpor
     merged[merged.length - 1].text += REPLAY_EPILOGUE;
     return {
         cols: merged[0].cols,
-        rows,
+        rows: merged[0].rows,
         segments: merged,
         needsViewportCols: hasUntrackedPrefix,
-        needsViewportRows,
+        needsViewportRows: hasUntrackedPrefix || (anySegmentMissingRows && normSavedRows === null),
     };
 }
 
@@ -952,22 +1005,25 @@ function restoreTabCapture(tab, savedEntry) {
     const cols = normalizeReplayCols(savedEntry.contentCols);
     const rows = normalizeReplayRows(savedEntry.contentRows);
     const segments = normalizeColSegments(savedEntry.contentColSegments, content.length);
+    let effectiveRows = rows;
     if (segments.length > 0) {
         tab._contentColSegments = segments;
-        tab._contentCols = cols !== null ? cols : segments[segments.length - 1].cols;
+        const lastSeg = segments[segments.length - 1];
+        tab._contentCols = cols !== null ? cols : lastSeg.cols;
+        if (effectiveRows === null && lastSeg.rows !== undefined) effectiveRows = lastSeg.rows;
     } else if (cols !== null) {
         tab._contentCols = cols;
-        tab._contentColSegments = [{ offset: 0, cols }];
+        tab._contentColSegments = [_makeSegment(0, cols, rows)];
     } else {
         delete tab._contentCols;
         delete tab._contentColSegments;
     }
-    if (rows !== null) tab._contentRows = rows;
+    if (effectiveRows !== null) tab._contentRows = effectiveRows;
     else delete tab._contentRows;
 }
 
 // Snapshot fallback capture geometry from a live fitted terminal before
-// clear-on-connect teardown while preserving any existing width segments.
+// clear-on-connect teardown while preserving any existing geometry segments.
 function captureTabFallbackDims(tab) {
     if (!tab || typeof tab !== 'object' || !tab._contentBuffer || !tab.term) return;
     if (tab.term._ztermReplayPending || tab.term._ztermNeedsPostReplayFit) return;
@@ -976,19 +1032,20 @@ function captureTabFallbackDims(tab) {
     const existingCols = normalizeReplayCols(tab._contentCols);
     const existingRows = normalizeReplayRows(tab._contentRows);
     const segments = normalizeColSegments(tab._contentColSegments, tab._contentBuffer.length);
+    const effectiveCols = existingCols !== null ? existingCols : liveCols;
+    const effectiveRows = existingRows !== null ? existingRows : liveRows;
     if (existingCols === null && liveCols !== null) tab._contentCols = liveCols;
     if (existingRows === null && liveRows !== null) tab._contentRows = liveRows;
     if (segments.length > 0) {
         tab._contentColSegments = segments;
-    } else {
-        const effectiveCols = existingCols !== null ? existingCols : liveCols;
-        if (effectiveCols !== null) tab._contentColSegments = [{ offset: 0, cols: effectiveCols }];
+    } else if (effectiveCols !== null) {
+        tab._contentColSegments = [_makeSegment(0, effectiveCols, effectiveRows)];
     }
 }
 
 // Serialize a tab's capture state for `save-last-tabs`. Never reads unfitted
-// replay dimensions; omits `contentColSegments` on single-width tabs to avoid
-// bloating config.json while keeping backwards compatibility via `contentCols`.
+// replay dimensions; omits `contentColSegments` on single-geometry tabs to avoid
+// bloating config.json while keeping backwards compatibility via `contentCols`/`contentRows`.
 function serializeTabCapture(tab, { restoreEnabled } = {}) {
     const content = (!tab || tab.splitRoot || !restoreEnabled)
         ? ''
@@ -998,18 +1055,26 @@ function serializeTabCapture(tab, { restoreEnabled } = {}) {
         ? tab.term
         : null;
     const segments = normalizeColSegments(tab._contentColSegments, content.length);
+    const lastSeg = segments.length > 0 ? segments[segments.length - 1] : null;
     const storedCols = normalizeReplayCols(tab._contentCols);
     const liveCols = liveTerm ? normalizeReplayCols(liveTerm.cols) : null;
     const cols = storedCols !== null
         ? storedCols
-        : (segments.length > 0 ? segments[segments.length - 1].cols : liveCols);
+        : (lastSeg ? lastSeg.cols : liveCols);
     const storedRows = normalizeReplayRows(tab._contentRows);
     const liveRows = liveTerm ? normalizeReplayRows(liveTerm.rows) : null;
-    const rows = storedRows !== null ? storedRows : liveRows;
+    const lastSegRows = _segRows(lastSeg);
+    const rows = storedRows !== null
+        ? storedRows
+        : (lastSegRows !== null ? lastSegRows : liveRows);
     const out = { content };
     if (cols !== null) out.contentCols = cols;
     if (rows !== null) out.contentRows = rows;
-    if (segments.length > 1 || (segments.length === 1 && segments[0].offset > 0)) {
+    const isSingleGeometry = segments.length === 1
+        && segments[0].offset === 0
+        && segments[0].cols === cols
+        && (segments[0].rows === undefined || segments[0].rows === rows);
+    if (segments.length > 1 || (segments.length === 1 && !isSingleGeometry)) {
         out.contentColSegments = segments;
     }
     return out;

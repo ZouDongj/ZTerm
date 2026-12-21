@@ -743,7 +743,7 @@ test('B1: hidden restored tabs never leak temporary 512/stale 180 replay cols to
     h.ctx.__emit('pty-output', { tabId: 'ssh_512', data: 'motd 512\r\n' });
     assert.deepEqual(
         JSON.parse(JSON.stringify(bg512._contentColSegments)),
-        [{ offset: 0, cols: 512 }],
+        [{ offset: 0, cols: 512, rows: 30 }],
         'unfitted 512-col hidden tab must not append a live segment while unfitted',
     );
     await h.ctx.saveConfig();
