@@ -1197,6 +1197,93 @@
       },
     };
 
+    const MAX_ATLAS_RECONCILE_PASSES = 4;
+
+    function isContextLost() {
+      return renderer._gl?.isContextLost?.() === true;
+    }
+
+    function hasRenderableSubRenderers() {
+      return !isContextLost()
+        && Boolean(renderer._glyphRenderer?.value && renderer._rectangleRenderer?.value);
+    }
+
+    function hasPendingAtlasDelta() {
+      if (isContextLost()) return false;
+      const activeGlyph = renderer._glyphRenderer?.value;
+      return Boolean(activeGlyph
+        && typeof activeGlyph.atlasLayoutVersionDelta === 'function'
+        && activeGlyph.atlasLayoutVersionDelta() > 0);
+    }
+
+    function syncCleanBaseState(cleanEligible, bufSnapshot) {
+      if (cleanEligible && hasRenderableSubRenderers()) {
+        cleanBaseReady = true;
+        lastCleanBaseGlyph = renderer._glyphRenderer.value;
+        lastCleanBaseRect = renderer._rectangleRenderer.value;
+        lastCleanBufferState = bufSnapshot;
+      } else {
+        cleanBaseReady = false;
+      }
+    }
+
+    function renderBaseSuppressed(coreService, suppress, from, to) {
+      const hiddenBefore = coreService.isCursorHidden;
+      if (suppress) coreService.isCursorHidden = true;
+      try {
+        originalRenderRows.call(renderer, from, to);
+      } finally {
+        coreService.isCursorHidden = hiddenBefore;
+      }
+    }
+
+    // Clearing a stale caret row must never let the native cursor paint:
+    // the custom caret still owns it, and stock renderRows would draw the
+    // protocol cursor on the row just vacated (a one-frame native flash).
+    function renderStaleRowSafe(coreService, suppress, stale) {
+      try {
+        renderBaseSuppressed(coreService, suppress, stale, stale);
+      } catch (error) {
+        /* mid-dispose: nothing to clear */
+      }
+    }
+
+    function reconcilePostCursorAtlasMerge(coreService, cursor, visual, echoSlide, isSoftwareRestore, cleanEligible, bufSnapshot) {
+      for (let attempt = 0; attempt < MAX_ATLAS_RECONCILE_PASSES && hasPendingAtlasDelta(); attempt += 1) {
+        // drawRestoreCell or drawBlockGlyph can trigger TextureAtlas._mergePages
+        // after originalRenderRows/renderCachedFrame finished, advancing
+        // pageLayoutVersion while leaving _baseVertices pointing at retired
+        // pages. Rebuild the full base frame first, ensure the active renderer
+        // settled cleanly, and only then re-overlay the caret. Bounded to
+        // MAX_ATLAS_RECONCILE_PASSES against repeated renderer replacement.
+        const glyphBefore = renderer._glyphRenderer?.value;
+        renderBaseSuppressed(coreService, true, 0, Math.max(0, finite(terminal.rows, 1) - 1));
+        instrumentation.baseDrawPasses += 1;
+        instrumentation.stockSuppressedPasses += 1;
+        if (disposed || !hasRenderableSubRenderers()) {
+          cleanBaseReady = false;
+          break;
+        }
+        const stillPending = hasPendingAtlasDelta();
+        if (stillPending && renderer._glyphRenderer.value === glyphBefore) {
+          cleanBaseReady = false;
+          break;
+        }
+        if (stillPending) {
+          cleanBaseReady = false;
+          continue;
+        }
+        if (isSoftwareRestore) {
+          drawRestoreCell(cursor);
+        }
+        syncCleanBaseState(cleanEligible, bufSnapshot);
+        drawCursor(cursor, visual, echoSlide);
+      }
+      if (hasPendingAtlasDelta() || !hasRenderableSubRenderers()) {
+        cleanBaseReady = false;
+      }
+    }
+
     renderer.renderRows = function smoothCursorRenderRows(start, end) {
       if (disposed) return originalRenderRows.call(renderer, start, end);
       const isPureContinuation = pendingPureContinuation;
@@ -1240,20 +1327,6 @@
       const previousHidden = coreService.isCursorHidden;
       if (ownsCursor) coreService.isCursorHidden = true;
 
-      // Clearing a stale caret row must never let the native cursor paint:
-      // the custom caret still owns it, and stock renderRows would draw the
-      // protocol cursor on the row just vacated (a one-frame native flash).
-      const renderStaleRow = stale => {
-        const hiddenBefore = coreService.isCursorHidden;
-        if (ownsCursor) coreService.isCursorHidden = true;
-        try {
-          originalRenderRows.call(renderer, stale, stale);
-        } catch (error) {
-          /* mid-dispose: nothing to clear */
-        } finally {
-          if (ownsCursor) coreService.isCursorHidden = hiddenBefore;
-        }
-      };
       const targetSame = lastTarget !== null
         && cursorBeforeBase.x === lastTarget.x
         && cursorBeforeBase.y === lastTarget.y;
@@ -1279,7 +1352,7 @@
         && sw.active !== true
         && sw.lastRestoreRow === null
         && typeof renderer.renderCachedFrame === 'function'
-        && renderer._gl?.isContextLost?.() !== true
+        && !isContextLost()
         && renderer._glyphRenderer.value === lastCleanBaseGlyph
         && renderer._rectangleRenderer.value === lastCleanBaseRect;
       instrumentation.drawPassStatus = 'base';
@@ -1385,32 +1458,36 @@
         const currentRow = Math.floor(finite(visual?.y, lastDrawnRow));
         for (const stale of [Math.floor(lastDrawnRow), Math.floor(lastDrawnRow) + 1]) {
           if (stale !== currentRow && stale !== currentRow + 1) {
-            renderStaleRow(stale);
+            renderStaleRowSafe(coreService, ownsCursor, stale);
           }
         }
       }
-      if (sw.active && cursorBeforeBase.software) {
+      const isSoftwareRestore = Boolean(sw.active && cursorBeforeBase.software);
+      const hadStaleRestoreClear = !isSoftwareRestore && sw.lastRestoreRow !== null;
+      const cleanEligible = !isSoftwareRestore && !hadStaleRestoreClear;
+      if (isSoftwareRestore) {
         const restoreRow = cursorBeforeBase.y;
         if (sw.lastRestoreRow !== null && Math.floor(sw.lastRestoreRow) !== Math.floor(restoreRow)) {
-          renderStaleRow(Math.floor(sw.lastRestoreRow));
+          renderStaleRowSafe(coreService, ownsCursor, Math.floor(sw.lastRestoreRow));
         }
         drawRestoreCell(cursorBeforeBase);
         sw.lastRestoreRow = restoreRow;
-        cleanBaseReady = false;
-      } else if (sw.lastRestoreRow !== null) {
+      } else if (hadStaleRestoreClear) {
         const stale = Math.floor(sw.lastRestoreRow);
         sw.lastRestoreRow = null;
-        renderStaleRow(stale);
-        cleanBaseReady = false;
-      } else if (renderer._gl?.isContextLost?.() !== true) {
-        cleanBaseReady = true;
-        lastCleanBaseGlyph = renderer._glyphRenderer.value;
-        lastCleanBaseRect = renderer._rectangleRenderer.value;
-        lastCleanBufferState = currentBuf;
-      } else {
-        cleanBaseReady = false;
+        renderStaleRowSafe(coreService, ownsCursor, stale);
       }
-      drawCursor(cursorBeforeBase, visual);
+      syncCleanBaseState(cleanEligible, currentBuf);
+      const echoSlide = drawCursor(cursorBeforeBase, visual);
+      reconcilePostCursorAtlasMerge(
+        coreService,
+        cursorBeforeBase,
+        visual,
+        echoSlide,
+        isSoftwareRestore,
+        cleanEligible,
+        currentBuf,
+      );
       lastDrawnRow = Math.floor(finite(visual?.y, 0));
       instrumentation.target = { ...lastTarget };
       instrumentation.visual = { ...visual };
@@ -1678,7 +1755,57 @@
       };
     }
 
-    function drawCursor(cursor, visual) {
+    function resolveEchoSlide(cursor) {
+      // Typing-echo slides draw as a plain block: the trailing caret may
+      // cover just-typed characters, but it must not flash them inverted.
+      // Navigation slides (arrows, clicks, TUI redraws) keep the scissored
+      // in-place inversion. Settled frames always invert as usual.
+      // The classification is a text-input affordance with three evidences:
+      //  1. Time window — the normal-buffer shell echo (prompt is prompt).
+      //  2. Pending-echo credits — the software-caret path, where a trusted
+      //     app-painted caret means an agent TUI input box (kimi, claude);
+      //     its frames may land hundreds of ms late through a multiplexer,
+      //     past any window. Printable keystrokes bank credits, navigation
+      //     input clears them.
+      //  3. Write evidence — the protocol cursor on the alternate buffer
+      //     (a multiplexer's shell pane, or an editor like vim: no software
+      //     caret owns it there, and the same relay latency defeats the
+      //     window). Same-row echo requires a write at the vacated cell;
+      //     cross-row merged input instead requires a changed target row and
+      //     an exact written-input run. Two layers feed the decision:
+      //     completed-unit batches (multiplexer shells, verified herdr
+      //     grammar) and the richer chunk-level tri-state (see
+      //     classifyRichEcho: editor frames with no completed unit classify
+      //     by observer agreement plus row text deltas, and a rich NAV
+      //     verdict vetoes the unit batches). Navigation fails these row and
+      //     input guards, so it keeps the inversion.
+      // The window pays first: during a fast burst the latest keystroke
+      // keeps it warm, so mid-burst frames classify echo without touching
+      // the balance, and credits are spent only on frames that arrive after
+      // the window has gone cold (a burst's tail).
+      const onAlternateBuffer = terminal.buffer.active.type === 'alternate';
+      const withinEchoWindow = clock() - lastPrintableInputAt < ECHO_PLAIN_WINDOW_MS;
+      const echoCreditUsable = cursor.software === true && echoInputCredits > 0 && !withinEchoWindow;
+      const protocolWriteEcho = onAlternateBuffer && cursor.software !== true
+        && (pendingWriteEcho || pendingChunkEcho);
+      const echoNow = cursorStyle === 'block'
+        && motion.animating
+        && (!onAlternateBuffer || cursor.software === true || protocolWriteEcho)
+        && (withinEchoWindow || echoCreditUsable || protocolWriteEcho);
+      if (echoNow && !echoSlideLatched) {
+        echoSlideLatched = true;
+        instrumentation.echoSlides += 1;
+        // Consume only when a credit actually paid for this run, and only at
+        // the latch transition — not on every animating draw — so earlier
+        // frames of the same burst cannot drain the tail's credits.
+        // Retargets inside the run stay echo via the latch itself.
+        if (echoCreditUsable) echoInputCredits -= 1;
+      }
+      if (!motion.animating) echoSlideLatched = false;
+      return cursorStyle === 'block' && echoSlideLatched;
+    }
+
+    function drawCursor(cursor, visual, echoSlideOverride) {
       const rectangle = renderer._rectangleRenderer.value;
       const glyph = renderer._glyphRenderer.value;
       if (!rectangle || !glyph || rectangle._gl !== renderer._gl || glyph._gl !== renderer._gl) {
@@ -1734,58 +1861,13 @@
       } finally {
         rectangle._verticesCursor = previousVertices;
       }
-      // Typing-echo slides draw as a plain block: the trailing caret may
-      // cover just-typed characters, but it must not flash them inverted.
-      // Navigation slides (arrows, clicks, TUI redraws) keep the scissored
-      // in-place inversion. Settled frames always invert as usual.
-      // The classification is a text-input affordance with three evidences:
-      //  1. Time window — the normal-buffer shell echo (prompt is prompt).
-      //  2. Pending-echo credits — the software-caret path, where a trusted
-      //     app-painted caret means an agent TUI input box (kimi, claude);
-      //     its frames may land hundreds of ms late through a multiplexer,
-      //     past any window. Printable keystrokes bank credits, navigation
-      //     input clears them.
-      //  3. Write evidence — the protocol cursor on the alternate buffer
-      //     (a multiplexer's shell pane, or an editor like vim: no software
-      //     caret owns it there, and the same relay latency defeats the
-      //     window). Same-row echo requires a write at the vacated cell;
-      //     cross-row merged input instead requires a changed target row and
-      //     an exact written-input run. Two layers feed the decision:
-      //     completed-unit batches (multiplexer shells, verified herdr
-      //     grammar) and the richer chunk-level tri-state (see
-      //     classifyRichEcho: editor frames with no completed unit classify
-      //     by observer agreement plus row text deltas, and a rich NAV
-      //     verdict vetoes the unit batches). Navigation fails these row and
-      //     input guards, so it keeps the inversion.
-      // The window pays first: during a fast burst the latest keystroke
-      // keeps it warm, so mid-burst frames classify echo without touching
-      // the balance, and credits are spent only on frames that arrive after
-      // the window has gone cold (a burst's tail).
-      const onAlternateBuffer = terminal.buffer.active.type === 'alternate';
-      const withinEchoWindow = clock() - lastPrintableInputAt < ECHO_PLAIN_WINDOW_MS;
-      const echoCreditUsable = cursor.software === true && echoInputCredits > 0 && !withinEchoWindow;
-      const protocolWriteEcho = onAlternateBuffer && cursor.software !== true
-        && (pendingWriteEcho || pendingChunkEcho);
-      const echoNow = cursorStyle === 'block'
-        && motion.animating
-        && (!onAlternateBuffer || cursor.software === true || protocolWriteEcho)
-        && (withinEchoWindow || echoCreditUsable || protocolWriteEcho);
-      if (echoNow && !echoSlideLatched) {
-        echoSlideLatched = true;
-        instrumentation.echoSlides += 1;
-        // Consume only when a credit actually paid for this run, and only at
-        // the latch transition — not on every animating draw — so earlier
-        // frames of the same burst cannot drain the tail's credits.
-        // Retargets inside the run stay echo via the latch itself.
-        if (echoCreditUsable) echoInputCredits -= 1;
-      }
-      if (!motion.animating) echoSlideLatched = false;
-      const echoSlide = cursorStyle === 'block' && echoSlideLatched;
+      const echoSlide = typeof echoSlideOverride === 'boolean' ? echoSlideOverride : resolveEchoSlide(cursor);
       if (cursorStyle === 'block' && !echoSlide) {
         drawBlockGlyph(cursor, visual, glyph);
       }
       instrumentation.drawPassStatus = cursorStyle === 'block' && !echoSlide
         ? 'base+rectangle+glyph' : 'base+rectangle';
+      return echoSlide;
     }
 
     // Block caret glyph pass. The sliding rectangle is the only moving part:

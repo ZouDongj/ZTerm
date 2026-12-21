@@ -1059,3 +1059,492 @@ test('cursorDrawable() respects movement-aware blink hold during clearSoftwareVi
     h.adapter.dispose();
   }
 });
+
+// Shared helpers for post-cursor-pass atlas reconciliation tests.
+const TEST_RGB_COLOR_MODE = 0x03000000;
+
+function cloneTestGlyph(glyph, texturePage) {
+  return {
+    texturePage: texturePage ?? glyph.texturePage,
+    texturePosition: { ...glyph.texturePosition },
+    texturePositionClipSpace: { ...glyph.texturePositionClipSpace },
+    size: { ...glyph.size },
+    sizeClipSpace: { ...glyph.sizeClipSpace },
+    offset: { ...glyph.offset },
+  };
+}
+
+function makeAtlasGlyphTrigger({ harness, triggerBg, onTrigger, maxTriggers = 1 }) {
+  const preGlyph = {
+    texturePage: 0,
+    texturePosition: { x: 1, y: 1 },
+    texturePositionClipSpace: { x: 0.01, y: 0.01 },
+    size: { x: 10, y: 20 },
+    sizeClipSpace: { x: 0.02, y: 0.04 },
+    offset: { x: 0, y: 0 },
+  };
+  const postGlyph = {
+    texturePage: 1,
+    texturePosition: { x: 9, y: 9 },
+    texturePositionClipSpace: { x: 0.25, y: 0.35 },
+    size: { x: 10, y: 20 },
+    sizeClipSpace: { x: 0.03, y: 0.05 },
+    offset: { x: 0, y: 0 },
+  };
+  let armed = false;
+  let bumped = false;
+  let triggerCount = 0;
+
+  const triggerRealMergeBump = () => {
+    if (harness.atlas.pages.length >= 4) {
+      harness.atlas.pages[0].currentRow.y = 1;
+      harness.atlas.clearTexture();
+      return;
+    }
+    const prevMaxPages = TextureAtlas.maxAtlasPages;
+    const prevMaxSize = TextureAtlas.maxTextureSize;
+    try {
+      TextureAtlas.maxAtlasPages = 4;
+      TextureAtlas.maxTextureSize = 4096;
+      while (harness.atlas.pages.length < 4) harness.atlas._createNewPage();
+      for (const [pageIndex, page] of harness.atlas.pages.entries()) {
+        page.addGlyph(cloneTestGlyph(preGlyph, pageIndex));
+      }
+      harness.atlas._createNewPage();
+    } finally {
+      TextureAtlas.maxAtlasPages = prevMaxPages;
+      TextureAtlas.maxTextureSize = prevMaxSize;
+    }
+  };
+
+  harness.atlas.getRasterizedGlyph = (_code, bg) => {
+    if (armed && triggerCount < maxTriggers && bg === triggerBg) {
+      bumped = true;
+      triggerCount += 1;
+      triggerRealMergeBump();
+      if (typeof onTrigger === 'function') onTrigger(triggerCount);
+      return postGlyph;
+    }
+    return bumped ? postGlyph : preGlyph;
+  };
+  harness.atlas.getRasterizedGlyphCombinedChar = harness.atlas.getRasterizedGlyph;
+
+  return {
+    preGlyph,
+    postGlyph,
+    arm: () => { armed = true; },
+    getTriggerCount: () => triggerCount,
+  };
+}
+
+function readBaseGlyphCoords(glyphRenderer, col) {
+  const offset = col * 11;
+  return Array.from(glyphRenderer._vertices.attributes.slice(offset + 4, offset + 9));
+}
+
+function expectedCoordsFor(glyph) {
+  return [
+    glyph.texturePage,
+    glyph.texturePositionClipSpace.x,
+    glyph.texturePositionClipSpace.y,
+    glyph.sizeClipSpace.x,
+    glyph.sizeClipSpace.y,
+  ];
+}
+
+function assertRowGlyphCoordsEqual(glyphRenderer, cols, expectedGlyph, message) {
+  const expected = expectedCoordsFor(expectedGlyph);
+  for (let col = 0; col < cols; col += 1) {
+    const actual = readBaseGlyphCoords(glyphRenderer, col);
+    assert.equal(actual.length, expected.length, `${message} (col ${col})`);
+    for (let i = 0; i < expected.length; i += 1) {
+      assert.ok(Math.abs(actual[i] - expected[i]) < 1e-6,
+        `${message} (col ${col}, index ${i}): expected ${expected[i]}, got ${actual[i]}`);
+    }
+  }
+}
+
+function driveSoftwareCaret(harness, col, seqStart, atMs, { style = 'reverse', warm = false } = {}) {
+  const INVERSE_ATTR_FLAG = 0x04000000;
+  for (let i = 0; i < harness.grid[0].length; i += 1) {
+    harness.grid[0][i].fg = i === col ? INVERSE_ATTR_FLAG : 0;
+    harness.grid[0][i].bg = 0;
+  }
+  harness.coreService.isCursorHidden = true;
+  const p = harness.adapter.softwareCaretPort;
+  const steps = warm ? 2 : 1;
+  for (let s = 0; s < steps; s += 1) {
+    const seq = seqStart + s;
+    p.enqueued(seq);
+    p.candidate({ x: col, y: 0, char: harness.grid[0][col].chars, width: 1, style, chunkSeq: seq });
+    p.parsed(seq);
+  }
+  harness.setTime(atMs);
+  harness.renderService.refreshRows(0, warm ? harness.terminal.rows - 1 : 0, false);
+}
+
+for (const mode of ['full', 'cached-base']) {
+  test(`post-base atlas merge inside drawBlockGlyph (${mode}) reconciles base vertices and delta same-frame`, () => {
+    const h = createRealWebglHarness({ cols: 12, rows: 4, cursorStyle: 'block', renderScope: 'cursor' });
+    const invertedBg = TEST_RGB_COLOR_MODE | 0xffffff;
+    const probe = makeAtlasGlyphTrigger({ harness: h, triggerBg: invertedBg });
+    try {
+      // Prime base pass on row 0 at cursor (0, 0).
+      h.renderService.refreshRows(0, 3, false);
+      h.setTime(0);
+      h.drainNextVsync();
+      assertRowGlyphCoordsEqual(h.glyphRenderer, 4, probe.preGlyph, `${mode}: pre-bump`);
+
+      if (mode === 'cached-base') {
+        // Start a protocol slide (0 -> 3) so frame 2 runs a pure continuation via renderCachedFrame().
+        h.active.cursorX = 3;
+        h.renderService.refreshRows(0, 0, false);
+        h.setTime(10);
+        h.drainNextVsync();
+        assert.equal(h.adapter.motion.animating, true);
+        assert.equal(h.rafQueue.length, 1);
+      } else {
+        // Dirty frame on full/normal renderRows path.
+        h.active.cursorX = 2;
+        h.grid[0][0].code = 77;
+        h.grid[0][0].chars = 'M';
+        h.renderService.refreshRows(0, 0, false);
+      }
+
+      probe.arm();
+      h.setTime(mode === 'cached-base' ? 20 : 15);
+      const baseBefore = h.adapter.snapshot().counters.baseDrawPasses;
+      const cursorBefore = h.adapter.snapshot().counters.cursorDrawPasses;
+      const cachedBefore = h.adapter.snapshot().counters.cachedBaseDrawPasses;
+      const hiddenDuringUpdate = [];
+      const origUpdateModel = h.renderer._updateModel.bind(h.renderer);
+      h.renderer._updateModel = function (s, e) {
+        hiddenDuringUpdate.push(h.coreService.isCursorHidden);
+        return origUpdateModel(s, e);
+      };
+
+      assert.equal(h.drainNextVsync(), 1);
+      assert.equal(probe.getTriggerCount(), 1, `${mode}: drawBlockGlyph triggered real atlas merge`);
+      assert.equal(h.glyphRenderer.atlasLayoutVersionDelta(), 0,
+        `${mode}: post-cursor reconcile confirmed new atlas layout version`);
+      if (mode === 'cached-base') {
+        assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses - cachedBefore, 1,
+          'cached-base path entered renderCachedFrame before post-cursor merge triggered reconcile');
+      }
+      assert.equal(h.adapter.snapshot().counters.baseDrawPasses - baseBefore, 2,
+        `${mode}: base pass ran initial + full post-merge reconcile`);
+      assert.equal(h.adapter.snapshot().counters.cursorDrawPasses - cursorBefore, 1,
+        `${mode}: logical cursorDrawPasses counter incremented once for the reconciled frame`);
+      assert.equal(h.coreService.isCursorHidden, false,
+        `${mode}: caller coreService.isCursorHidden restored after reconcile`);
+      assert.ok(hiddenDuringUpdate.length >= 1 && hiddenDuringUpdate.every(Boolean),
+        `${mode}: stock cursor remained suppressed during reconciled _updateModel`);
+      assertRowGlyphCoordsEqual(h.glyphRenderer, 4, probe.postGlyph, `${mode}: reconciled base vertices`);
+    } finally {
+      h.adapter.dispose();
+    }
+  });
+}
+
+test('post-base atlas merge inside drawRestoreCell reconciles base frame and repaints overlays after rebuild', () => {
+  const h = createRealWebglHarness({ cols: 12, rows: 4, cursorStyle: 'bar', renderScope: 'cursor' });
+  const restoreBg = TEST_RGB_COLOR_MODE | 0x1a1b26;
+  const probe = makeAtlasGlyphTrigger({ harness: h, triggerBg: restoreBg });
+  try {
+    // Engage trusted software caret so drawRestoreCell runs at (2, 0).
+    driveSoftwareCaret(h, 2, 1, 0, { warm: true });
+    h.drainNextVsync();
+    assert.equal(h.adapter.snapshot().caretOwnership.active, true);
+
+    // Move software caret to (3, 0) while armed to merge inside drawRestoreCell.
+    probe.arm();
+    driveSoftwareCaret(h, 3, 10, 15, { warm: false });
+    const baseBefore = h.adapter.snapshot().counters.baseDrawPasses;
+    const rectBefore = h.adapter.snapshot().counters.rectangleDrawPasses;
+    const trace = [];
+    const origUpdateModel = h.renderer._updateModel.bind(h.renderer);
+    h.renderer._updateModel = function (s, e) {
+      trace.push(`updateModel:${s}-${e}`);
+      return origUpdateModel(s, e);
+    };
+    const origRenderCursor = h.rectRenderer.renderCursor.bind(h.rectRenderer);
+    h.rectRenderer.renderCursor = function (...args) {
+      trace.push('rectRenderCursor');
+      return origRenderCursor(...args);
+    };
+    const origGlyphRender = h.glyphRenderer.render.bind(h.glyphRenderer);
+    h.glyphRenderer.render = function (model) {
+      trace.push(model.lineLengths?.length === 1 && model.lineLengths[0] === 1 ? 'glyphOverlay' : 'glyphBase');
+      return origGlyphRender(model);
+    };
+    assert.equal(h.drainNextVsync(), 1);
+
+    assert.equal(probe.getTriggerCount(), 1, 'drawRestoreCell triggered real atlas merge');
+    assert.equal(h.glyphRenderer.atlasLayoutVersionDelta(), 0,
+      'post-restore reconcile confirmed new atlas layout version');
+    assert.equal(h.adapter.snapshot().counters.baseDrawPasses - baseBefore, 2,
+      'base pass rebuilt full viewport after drawRestoreCell merge');
+    assert.equal(h.adapter.snapshot().counters.rectangleDrawPasses - rectBefore, 2,
+      'caret rectangle repainted once initially and once after base rebuild');
+    const lastRebuildIndex = trace.lastIndexOf('updateModel:0-3');
+    assert.ok(lastRebuildIndex > 0, 'full 0-3 base rebuild ran inside reconcile');
+    assert.deepEqual(trace.slice(lastRebuildIndex + 1), [
+      'glyphBase', 'rectRenderCursor', 'rectRenderCursor', 'glyphOverlay', 'rectRenderCursor',
+    ], 'reconcile drew base pass then restore overlay (rect+glyph) then caret rectangle');
+    assertRowGlyphCoordsEqual(h.glyphRenderer, 4, probe.postGlyph, 'drawRestoreCell reconcile vertices');
+
+    // Verify cleanBaseReady remained false: next continuation must NOT take renderCachedFrame().
+    assert.equal(h.adapter.motion.animating, true);
+    const cachedBefore = h.adapter.snapshot().counters.cachedBaseDrawPasses;
+    h.setTime(25);
+    assert.equal(h.drainNextVsync(), 1);
+    assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses, cachedBefore,
+      'software-restore reconciled frame leaves cleanBaseReady invalidated');
+  } finally {
+    h.adapter.dispose();
+  }
+});
+
+test('atlas reconcile after drawRestoreCell does not double-latch echoSlides or double-consume echoInputCredits', () => {
+  const h = createRealWebglHarness({ cols: 12, rows: 4, cursorStyle: 'block', renderScope: 'cursor' });
+  const restoreBg = TEST_RGB_COLOR_MODE | 0x1a1b26;
+  const probe = makeAtlasGlyphTrigger({ harness: h, triggerBg: restoreBg });
+  try {
+    driveSoftwareCaret(h, 0, 1, 0, { warm: true });
+    h.drainNextVsync();
+    assert.equal(h.adapter.snapshot().caretOwnership.active, true);
+
+    // Bank 2 printable echo credits at t=100, then wait past ECHO_PLAIN_WINDOW_MS (200ms)
+    // so only echoCreditUsable can pay for echo slides.
+    h.setTime(100);
+    h.adapter.noteInput('ab');
+
+    probe.arm();
+    const echoBefore = h.adapter.snapshot().counters.echoSlides;
+    driveSoftwareCaret(h, 1, 10, 400, { warm: false });
+    assert.equal(h.drainNextVsync(), 1);
+
+    assert.equal(probe.getTriggerCount(), 1, 'drawRestoreCell triggered atlas merge on credit-paid slide');
+    assert.equal(h.glyphRenderer.atlasLayoutVersionDelta(), 0);
+    assert.equal(h.adapter.snapshot().counters.echoSlides - echoBefore, 1,
+      'reconcile re-overlay must NOT double-latch echoSlides');
+
+    // Finish the first slide without adding more input so echoSlideLatched resets cleanly.
+    for (let t = 420; t <= 900 && h.adapter.motion.animating; t += 40) {
+      h.setTime(t);
+      h.drainNextVsync();
+    }
+    assert.equal(h.adapter.motion.animating, false);
+
+    // Advance without any new noteInput: the untouched 2nd credit must pay for the next slide.
+    driveSoftwareCaret(h, 2, 20, 950, { warm: false });
+    assert.equal(h.drainNextVsync(), 1);
+    assert.equal(h.adapter.snapshot().counters.echoSlides - echoBefore, 2,
+      'reconcile pass must NOT double-consume echoInputCredits');
+  } finally {
+    h.adapter.dispose();
+  }
+});
+
+test('atlas reconcile terminates cleanly without redundant overlay or stale cleanBase when delta stays unresolved', () => {
+  const h = createRealWebglHarness({ cols: 12, rows: 4, cursorStyle: 'block', renderScope: 'cursor' });
+  const invertedBg = TEST_RGB_COLOR_MODE | 0xffffff;
+  const origContains = h.coreBrowserService.window.document.body.contains;
+  const probe = makeAtlasGlyphTrigger({
+    harness: h,
+    triggerBg: invertedBg,
+    onTrigger: () => {
+      // Simulate detached canvas during drawBlockGlyph so real WebglRenderer.renderRows returns early without clearing delta.
+      h.renderer._isAttached = false;
+      h.coreBrowserService.window.document.body.contains = () => false;
+    },
+  });
+  try {
+    h.renderService.refreshRows(0, 3, false);
+    h.setTime(0);
+    h.drainNextVsync();
+
+    probe.arm();
+    h.active.cursorX = 3;
+    h.renderService.refreshRows(0, 0, false);
+    h.setTime(15);
+    const baseBefore = h.adapter.snapshot().counters.baseDrawPasses;
+    const rectBefore = h.adapter.snapshot().counters.rectangleDrawPasses;
+
+    assert.equal(h.drainNextVsync(), 1);
+    assert.equal(probe.getTriggerCount(), 1);
+    assert.ok(h.glyphRenderer.atlasLayoutVersionDelta() > 0, 'precondition: delta remained unresolved');
+    assert.equal(h.adapter.snapshot().counters.baseDrawPasses - baseBefore, 2,
+      'bounded to one reconcile attempt when layout delta stays unresolved');
+    assert.equal(h.adapter.snapshot().counters.rectangleDrawPasses - rectBefore, 1,
+      'unresolved reconcile must NOT emit a duplicate caret overlay');
+
+    // Re-attach canvas while an animation continuation is pending: unresolved reconcile
+    // must have invalidated cleanBaseReady instead of entering renderCachedFrame().
+    h.coreBrowserService.window.document.body.contains = origContains;
+    h.renderer._isAttached = true;
+    const cachedBefore = h.adapter.snapshot().counters.cachedBaseDrawPasses;
+    h.setTime(25);
+    assert.equal(h.drainNextVsync(), 1);
+    assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses, cachedBefore,
+      'unresolved reconcile keeps cleanBaseReady invalidated for subsequent continuation');
+  } finally {
+    h.adapter.dispose();
+  }
+});
+
+test('atlas reconcile handles mid-reconcile context loss, renderer swap, throw recovery, and bounded loop', () => {
+  // 5a: context loss inside reconcile exits safely without throwing or caching base.
+  {
+    const h = createRealWebglHarness({ cols: 12, rows: 4, cursorStyle: 'block', renderScope: 'cursor' });
+    const invertedBg = TEST_RGB_COLOR_MODE | 0xffffff;
+    const probe = makeAtlasGlyphTrigger({
+      harness: h,
+      triggerBg: invertedBg,
+      onTrigger: () => {
+        const origUpdate = h.renderer._updateModel.bind(h.renderer);
+        h.renderer._updateModel = function (s, e) {
+          h.gl.setContextLost(true);
+          return origUpdate(s, e);
+        };
+      },
+    });
+    try {
+      h.renderService.refreshRows(0, 3, false);
+      h.setTime(0);
+      h.drainNextVsync();
+
+      probe.arm();
+      h.active.cursorX = 3;
+      h.renderService.refreshRows(0, 0, false);
+      h.setTime(15);
+      const rectBefore = h.adapter.snapshot().counters.rectangleDrawPasses;
+      assert.equal(h.drainNextVsync(), 1);
+      assert.equal(h.adapter.snapshot().counters.rectangleDrawPasses - rectBefore, 1,
+        'context-lost reconcile must NOT paint a duplicate overlay or throw');
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+
+  // 5b: synchronous glyphRenderer replacement (delta > 0) during reconcile builds G2 base BEFORE re-overlaying.
+  {
+    const h = createRealWebglHarness({ cols: 12, rows: 4, cursorStyle: 'block', renderScope: 'cursor' });
+    const invertedBg = TEST_RGB_COLOR_MODE | 0xffffff;
+    let swappedRenderer = null;
+    const probe = makeAtlasGlyphTrigger({
+      harness: h,
+      triggerBg: invertedBg,
+      onTrigger: () => {
+        const origUpdate = h.renderer._updateModel.bind(h.renderer);
+        h.renderer._updateModel = function (s, e) {
+          if (!swappedRenderer) {
+            swappedRenderer = Object.create(Object.getPrototypeOf(h.glyphRenderer));
+            Object.assign(swappedRenderer, h.glyphRenderer);
+            swappedRenderer._lastAtlasLayoutVersion = -1;
+            swappedRenderer._vertices = {
+              count: h.glyphRenderer._vertices.count,
+              attributes: new Float32Array(h.glyphRenderer._vertices.attributes.length),
+              attributesBuffers: [
+                new Float32Array(h.glyphRenderer._vertices.attributes.length),
+                new Float32Array(h.glyphRenderer._vertices.attributes.length),
+              ],
+            };
+            swappedRenderer._baseVertices = swappedRenderer._vertices;
+            h.renderer._glyphRenderer.value = swappedRenderer;
+          }
+          return origUpdate(s, e);
+        };
+      },
+    });
+    try {
+      h.renderService.refreshRows(0, 3, false);
+      h.setTime(0);
+      h.drainNextVsync();
+
+      probe.arm();
+      h.active.cursorX = 3;
+      h.renderService.refreshRows(0, 0, false);
+      h.setTime(15);
+      const baseBefore = h.adapter.snapshot().counters.baseDrawPasses;
+      const rectBefore = h.adapter.snapshot().counters.rectangleDrawPasses;
+      assert.equal(h.drainNextVsync(), 1);
+      assert.ok(swappedRenderer, 'glyphRenderer swapped mid-reconcile');
+      assert.equal(swappedRenderer.atlasLayoutVersionDelta(), 0,
+        'reconcile continued until swapped G2 confirmed its base pass');
+      assert.equal(h.adapter.snapshot().counters.baseDrawPasses - baseBefore, 3,
+        'initial pass + G1 pass + G2 full rebuild pass');
+      assert.equal(h.adapter.snapshot().counters.rectangleDrawPasses - rectBefore, 2,
+        'skipped premature G1-era overlay onto G2 and drew once after G2 rebuilt base');
+      assertRowGlyphCoordsEqual(swappedRenderer, 4, probe.postGlyph, 'swapped G2 vertices rebuilt');
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+
+  // 5c: exception thrown inside reconcile restores coreService.isCursorHidden via finally.
+  {
+    const h = createRealWebglHarness({ cols: 12, rows: 4, cursorStyle: 'block', renderScope: 'cursor' });
+    const invertedBg = TEST_RGB_COLOR_MODE | 0xffffff;
+    const probe = makeAtlasGlyphTrigger({
+      harness: h,
+      triggerBg: invertedBg,
+      onTrigger: () => {
+        h.renderer._updateModel = () => {
+          throw new Error('simulated reconcile failure');
+        };
+      },
+    });
+    try {
+      h.renderService.refreshRows(0, 3, false);
+      h.setTime(0);
+      h.drainNextVsync();
+
+      probe.arm();
+      h.active.cursorX = 2;
+      h.renderService.refreshRows(0, 0, false);
+      h.setTime(15);
+      assert.throws(() => h.drainNextVsync(), /simulated reconcile failure/);
+      assert.equal(h.coreService.isCursorHidden, false,
+        'isCursorHidden restored after reconcile throw');
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+
+  // 5d: repeated post-merge bumps are capped by MAX_ATLAS_RECONCILE_PASSES (4) and leave cleanBaseReady false.
+  {
+    const h = createRealWebglHarness({ cols: 12, rows: 4, cursorStyle: 'block', renderScope: 'cursor' });
+    const invertedBg = TEST_RGB_COLOR_MODE | 0xffffff;
+    const probe = makeAtlasGlyphTrigger({
+      harness: h,
+      triggerBg: invertedBg,
+      maxTriggers: 10,
+    });
+    try {
+      h.renderService.refreshRows(0, 3, false);
+      h.setTime(0);
+      h.drainNextVsync();
+
+      probe.arm();
+      h.active.cursorX = 3;
+      h.renderService.refreshRows(0, 0, false);
+      h.setTime(15);
+      const baseBefore = h.adapter.snapshot().counters.baseDrawPasses;
+      assert.equal(h.drainNextVsync(), 1);
+      assert.equal(h.adapter.snapshot().counters.baseDrawPasses - baseBefore, 5,
+        'bounded at 1 initial + MAX_ATLAS_RECONCILE_PASSES (4) reconcile attempts');
+      assert.ok(probe.getTriggerCount() >= 5);
+      assert.ok(h.glyphRenderer.atlasLayoutVersionDelta() > 0);
+
+      // Next continuation must NOT replay cached frame while atlas delta remained unresolved.
+      const cachedBefore = h.adapter.snapshot().counters.cachedBaseDrawPasses;
+      h.setTime(25);
+      assert.equal(h.drainNextVsync(), 1);
+      assert.equal(h.adapter.snapshot().counters.cachedBaseDrawPasses, cachedBefore,
+        'bounded loop exit leaves cleanBaseReady invalidated when delta stays > 0');
+    } finally {
+      h.adapter.dispose();
+    }
+  }
+});
