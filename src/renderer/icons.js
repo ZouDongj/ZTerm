@@ -72,42 +72,40 @@
     'file-filled': '<path d="M6 2c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6H6zm7 7V3.5L18.5 9H13z"/>',
   };
 
-  // Filled two-tone glyphs for objects (terminals, hosts, folders, files,
-  // search): the base shape carries the accent and the inner
-  // details are drawn in the same currentColor at low alpha, so they read as
-  // darker grooves on dark chrome without hardcoding a background colour.
-  // Thin-line glyphs stay for micro controls (chevrons, close, + at 11px).
+  // Two-tone object glyphs (terminals, hosts, folders, files, search, settings
+  // nav): each entry pairs a low-opacity currentColor tint plate
+  // (fill-opacity .14-.18) with full-opacity outline and interior strokes/dots
+  // in currentColor. Drawing low-alpha details over an opaque same-color base
+  // fails under SVG source-over compositing (alpha adds instead of cutting
+  // grooves), whereas a translucent plate keeps interior contrast crisp across
+  // all dark surfaces without hardcoding a background color or duplicate mask
+  // IDs. Thin-line glyphs stay for micro controls (chevrons, close, <14px).
   const DUOTONE_ICONS = {
-    terminal: '<rect x="3" y="4" width="18" height="16" rx="3" opacity=".9"/>' +
-      '<path d="M7.6 9 10.8 12l-3.2 3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" opacity=".28"/>' +
-      '<path d="M12.6 15h4.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" opacity=".28"/>',
-    folder: ICONS.folder +
-      '<path d="M3 9h18" fill="none" stroke="currentColor" stroke-width="1.6" opacity=".22"/>',
-    file: ICONS.file +
-      '<path d="M14 2v4a2 2 0 0 0 2 2h4" fill="none" stroke="currentColor" stroke-width="1.5" opacity=".24"/>',
-    search: '<circle cx="11" cy="11" r="8" opacity=".9"/>' +
-      '<circle cx="11" cy="11" r="3.6" opacity=".28"/>' +
-      '<path d="m21 21-4.35-4.35" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" opacity=".9"/>',
-    plus: '<rect x="10.5" y="4" width="3" height="16" rx="1.5" opacity=".9"/>' +
-      '<rect x="4" y="10.5" width="16" height="3" rx="1.5" opacity=".55"/>',
-    palette: '<path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.12a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.55-2.5 5.55-5.55C21.97 6.01 17.46 2 12 2Z" opacity=".9"/>' +
-      '<circle cx="7.6" cy="9.6" r="1.2" opacity=".26"/><circle cx="10.6" cy="6.6" r="1.2" opacity=".26"/><circle cx="15.2" cy="6.9" r="1.2" opacity=".26"/><circle cx="18.1" cy="10.2" r="1.2" opacity=".26"/>',
-    highlighter: '<path d="M15.6 3.4a2.1 2.1 0 0 1 3 3L8.1 16.9 4 18l1.1-4.1L15.6 3.4Z" opacity=".9"/>' +
-      '<path d="M4 21h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity=".22"/>',
-    keyboard: '<rect x="2.5" y="5.5" width="19" height="13" rx="2.5" opacity=".9"/>' +
-      '<rect x="5.5" y="8" width="2" height="1.6" rx=".5" opacity=".26"/><rect x="8.5" y="8" width="2" height="1.6" rx=".5" opacity=".26"/><rect x="11.5" y="8" width="2" height="1.6" rx=".5" opacity=".26"/><rect x="14.5" y="8" width="2" height="1.6" rx=".5" opacity=".26"/><rect x="17.5" y="8" width="2" height="1.6" rx=".5" opacity=".26"/>' +
-      '<rect x="5.5" y="11.2" width="2" height="1.6" rx=".5" opacity=".26"/><rect x="8.5" y="11.2" width="2" height="1.6" rx=".5" opacity=".26"/><rect x="11.5" y="11.2" width="2" height="1.6" rx=".5" opacity=".26"/><rect x="14.5" y="11.2" width="2" height="1.6" rx=".5" opacity=".26"/>' +
-      '<rect x="7" y="14.4" width="10" height="1.6" rx=".8" opacity=".26"/>',
-    zap: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" opacity=".9"/>',
-    server: '<rect x="2.6" y="3.4" width="18.8" height="4.6" rx="1.6" opacity=".92"/>' +
-      '<rect x="2.6" y="9.7" width="18.8" height="4.6" rx="1.6" opacity=".7"/>' +
-      '<rect x="2.6" y="16" width="18.8" height="4.6" rx="1.6" opacity=".5"/>' +
-      '<circle cx="5.8" cy="5.7" r=".9" opacity=".28"/>' +
-      '<circle cx="5.8" cy="12" r=".9" opacity=".24"/>' +
-      '<circle cx="5.8" cy="18.3" r=".9" opacity=".2"/>' +
-      '<rect x="9" y="5.2" width="8" height="1" rx=".5" opacity=".28"/>' +
-      '<rect x="9" y="11.5" width="8" height="1" rx=".5" opacity=".24"/>' +
-      '<rect x="9" y="17.8" width="8" height="1" rx=".5" opacity=".2"/>',
+    terminal: '<rect x="2.5" y="4" width="19" height="16" rx="3" fill-opacity=".16" stroke="currentColor" stroke-width="1.65"/>' +
+      '<path d="M7 9.2 10.5 12 7 14.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '<path d="M12.5 15h4.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
+    folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" fill-opacity=".18" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>',
+    file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z" fill-opacity=".14" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>' +
+      '<path d="M14 2v5a1 1 0 0 0 1 1h5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '<path d="M8 13h8M8 16.5h5.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
+    search: '<circle cx="10.5" cy="10.5" r="7" fill-opacity=".16" stroke="currentColor" stroke-width="1.75"/>' +
+      '<path d="m20.5 20.5-4.8-4.8" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>',
+    plus: '<rect x="3" y="3" width="18" height="18" rx="5" fill-opacity=".16" stroke="currentColor" stroke-width="1.5"/>' +
+      '<path d="M12 8v8M8 12h8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
+    palette: '<path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.12a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.55-2.5 5.55-5.55C21.97 6.01 17.46 2 12 2Z" fill-opacity=".16" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>' +
+      '<circle cx="7.5" cy="11.5" r="1.25"/><circle cx="9.8" cy="7.3" r="1.25"/><circle cx="14.5" cy="7.3" r="1.25"/><circle cx="17.2" cy="10.8" r="1.25"/>',
+    highlighter: '<path d="m14.8 3.6 5.6 5.6-8.4 8.4-5.6-5.6Z" fill-opacity=".16" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>' +
+      '<path d="M6.4 12 3.5 17.5 6.5 20.5 12 17.6" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '<path d="M10.5 20.5h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+    keyboard: '<rect x="2" y="5" width="20" height="14" rx="2.5" fill-opacity=".16" stroke="currentColor" stroke-width="1.65"/>' +
+      '<circle cx="6.3" cy="9.6" r="1.05"/><circle cx="10.1" cy="9.6" r="1.05"/><circle cx="13.9" cy="9.6" r="1.05"/><circle cx="17.7" cy="9.6" r="1.05"/>' +
+      '<path d="M7.5 14.6h9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+    zap: '<path d="M13 2 3.5 13.5h7.5L10 22l10.5-11.5H13Z" fill-opacity=".18" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>',
+    server: '<rect x="3" y="3" width="18" height="7.5" rx="2" fill-opacity=".16" stroke="currentColor" stroke-width="1.65"/>' +
+      '<rect x="3" y="13.5" width="18" height="7.5" rx="2" fill-opacity=".16" stroke="currentColor" stroke-width="1.65"/>' +
+      '<circle cx="7" cy="6.75" r="1.15"/>' +
+      '<circle cx="7" cy="17.25" r="1.15"/>' +
+      '<path d="M11.2 6.75h6.3M11.2 17.25h6.3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>',
   };
 
   // Build an inline SVG string for `name` at `size` px. Stroked entries match
@@ -121,8 +119,8 @@
   // Purpose-drawn small glyphs (16-unit grid, full opacity, no downscaled
   // 24-grid detail). The settings gear is six teeth, tip r6.55 / valley r5.80,
   // 1.5 stroke and an open r2.7 hub, so it survives 12-14px anti-aliasing.
-  // The plus uses equal 1.6px arms at full opacity; the duotone plus' 55%
-  // horizontal arm reads as an uneven "T" at the 14px add-tab size.
+  // The plus uses equal 1.6px arms at full opacity on a bare 16-unit grid,
+  // avoiding the duotone plus' outer container plate at the 14px add-tab size.
   const SMALL_ICONS = {
     settingsSmall: {
       viewBox: '0 0 16 16',

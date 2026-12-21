@@ -412,6 +412,7 @@ export function loadVm({ wireSmoothCursorStub = true } = {}) {
         _getAccentColor: () => 'rgb(97,175,239)',
         _getAccentColorAlpha: (a) => `rgba(97,175,239,${a})`,
         _clampFontWeight: (v, d) => d,
+        applyNoAnimationsClass() {},
         _settingsConfig: {},
         ptyBuffers: {},
         GAP_PX: 8,

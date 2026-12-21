@@ -536,6 +536,7 @@ test('main.js MutationObserver skips xterm render subtrees while still guarding 
         applyAccentColor: () => {},
         applyTerminalScheme: () => {},
         applyUiFont: () => {},
+        applyNoAnimationsClass: () => {},
         showToast: () => {},
         CONFIG_FILE: null,
         BUNDLED_NF_MONO_FAMILY: undefined,

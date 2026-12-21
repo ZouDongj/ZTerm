@@ -84,6 +84,7 @@ function loadSettingsVm(contrastValue) {
         getAllPanes: () => [],
         _normalizeFontFamily: (family) => family || '',
         _clampFontWeight: (v, dflt) => parseInt(v, 10) || parseInt(dflt, 10),
+        applyNoAnimationsClass() {},
         showToast() {},
     };
     context.window = context;

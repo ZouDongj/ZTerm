@@ -219,22 +219,6 @@ function _stripSoftWrap(text, term) {
     }
 }
 
-function _ansiToHtml(text, term) {
-    // Convert ANSI escape sequences to HTML with inline styles
-    // This is a simplified version - full ANSI parsing would be more complex
-    try {
-        const theme = getTerminalTheme();
-        let html = '<div style="font-family:monospace;white-space:pre;background:' + theme.background + ';color:' + theme.foreground + '">';
-        // For now, just escape HTML and wrap in a styled div
-        // A full implementation would parse ANSI codes and convert to spans
-        html += text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
-        html += '</div>';
-        return html;
-    } catch(e) {
-        return text;
-    }
-}
-
 // ── Build terminal options from settings ──
 function _getAccentColor() {
     const rgb = getComputedStyle(document.documentElement).getPropertyValue('--accent-rgb').trim();
@@ -343,5 +327,21 @@ function _clampFontWeight(v, dflt) {
 // share this logic.
 function _normalizeWordSeparators(value) {
     return typeof value === 'string' && value ? value : '';
+}
+
+// Mirror the in-app animations setting onto both .window and document.body so
+// body-level sibling overlays outside .window (startup splash, session selector,
+// SSH template picker) suppress CSS transitions identically. Startup (main.js)
+// and the settings hot update (saveAppearance) must share this logic.
+function applyNoAnimationsClass(animationsEnabled, doc = (typeof document !== 'undefined' ? document : null)) {
+    if (!doc) return;
+    const disabled = animationsEnabled === false;
+    const winEl = typeof doc.querySelector === 'function' ? doc.querySelector('.window') : null;
+    if (winEl && winEl.classList && typeof winEl.classList.toggle === 'function') {
+        winEl.classList.toggle('no-animations', disabled);
+    }
+    if (doc.body && doc.body.classList && typeof doc.body.classList.toggle === 'function') {
+        doc.body.classList.toggle('no-animations', disabled);
+    }
 }
 

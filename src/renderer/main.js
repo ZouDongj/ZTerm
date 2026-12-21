@@ -620,12 +620,7 @@ function bindReducedMotionBodyClass(reducedMotion, doc = (typeof document !== 'u
     applyUiFont();
     // Top-bar menu shortcut hints must reflect user customization: fill them right after loadSettings
     if (typeof updateMenuShortcuts === 'function') updateMenuShortcuts();
-    const _winEl = document.querySelector('.window');
-    if (_winEl && _settingsConfig.animations === false) {
-        _winEl.classList.add('no-animations');
-        // The splash lives outside .window, so sibling selectors cannot reach it: mirror the anchor onto body (app.css depends on it)
-        document.body.classList.add('no-animations');
-    }
+    applyNoAnimationsClass(_settingsConfig.animations);
     // The font preload and initial native reduced-motion query must land before
     // the first terminal opens and draws; everything above does not create terminals.
     await Promise.all([fontPreload, reducedMotionReady]);

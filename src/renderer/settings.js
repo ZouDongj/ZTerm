@@ -497,7 +497,6 @@ function loadSettingsIntoForm() {
     setToggle('toggle-pane-ring', config.paneRing === true);
     setToggle('toggle-panel-edge', config.panelEdge !== false);
     setToggle('toggle-sftp-material', config.sftpMaterial === true);
-    setToggle('toggle-richtext', config.richTextCopy === true);
     setToggle('toggle-smartcopy', config.smartCopy !== false);
     setToggle('toggle-osc52', config.osc52 !== false);
     setToggle('toggle-restore-local', config.restoreLocalContent === true);
@@ -966,9 +965,8 @@ function saveAppearance() {
     applyUiFont();
     _updateNfMonoHint();
 
-    // Apply animations setting
-    const winEl = document.querySelector('.window');
-    if (winEl) winEl.classList.toggle('no-animations', animations === false);
+    // Apply animations setting (mirrors onto both .window and document.body).
+    applyNoAnimationsClass(animations);
     if (typeof applyChromeFlags === 'function') applyChromeFlags();
 
     // Apply status dot and adaptive tab width settings; TabManager.render()
@@ -1045,7 +1043,9 @@ function saveTerminal() {
     const wordSeparators = _normalizeWordSeparators(document.getElementById('set-word-separators')?.value);
     const autoCopy = getToggle('toggle-autocopy');
     const rightClickPaste = getToggle('toggle-rightclick');
-    const richTextCopy = getToggle('toggle-richtext');
+    // Rich-text copy was removed while unimplemented; never call getToggle on
+    // the absent element because getToggle defaults missing elements to true.
+    const richTextCopy = false;
     const smartCopy = getToggle('toggle-smartcopy');
     const osc52 = getToggle('toggle-osc52');
     const restoreLocalContent = getToggle('toggle-restore-local');
