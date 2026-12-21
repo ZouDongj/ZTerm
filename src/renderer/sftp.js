@@ -1166,22 +1166,13 @@ const SFTP = {
         body.appendChild(box);
     },
 
-    // Count in-flight SFTP transfers currently bound to backend sessionId.
-    // Delegates to SftpTransferGuard when loaded so active-transfer semantics
-    // stay single-sourced across close and reconnect guards.
+    // Count in-flight SFTP transfers currently bound to backend sessionId via
+    // SftpTransferGuard (single source of truth across close/reconnect guards).
     _countActiveTransfers(sessionId) {
         if (!sessionId || typeof sessionId !== 'string' || typeof TransferManager === 'undefined' || !Array.isArray(TransferManager._transfers)) {
             return 0;
         }
-        if (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.countActiveTransfers) {
-            return SftpTransferGuard.countActiveTransfers(TransferManager._transfers, [sessionId]);
-        }
-        const isActive = typeof TransferManager._isActive === 'function'
-            ? (t) => TransferManager._isActive(t)
-            : (t) => Boolean(t && typeof t === 'object' && !t.done && !t.cancelled && !t.failed && !t.error);
-        return TransferManager._transfers.filter(
-            t => t && typeof t === 'object' && t.tabId === sessionId && isActive(t)
-        ).length;
+        return SftpTransferGuard.countActiveTransfers(TransferManager._transfers, [sessionId]);
     },
 
     // Reusable confirmation prompt before reconnecting an SSH session. Explains
@@ -2116,23 +2107,11 @@ const TransferManager = {
     },
 
     _isActive(t) {
-        if (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard && typeof SftpTransferGuard.isActiveTransfer === 'function') {
-            return SftpTransferGuard.isActiveTransfer(t);
-        }
-        return Boolean(t && typeof t === 'object' && !t.done && !t.cancelled && !t.failed && !t.error);
+        return SftpTransferGuard.isActiveTransfer(t);
     },
 
     _escAttr(s) {
-        const str = s == null ? '' : String(s);
-        if (typeof escAttr === 'function') return escAttr(str);
-        return str
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-            .replace(/"/g, '&quot;')
-            .replace(/'/g, '&#39;')
-            .replace(/\r/g, '&#13;')
-            .replace(/\n/g, '&#10;');
+        return escAttr(s == null ? '' : String(s));
     },
 
     _activeCount() {
@@ -2284,9 +2263,10 @@ const TransferManager = {
         if (!t) return;
         t.transferred = transferred;
         t.total = total;
-        // Speed is smoothed with an EMA (instantaneous rate over the recent window)
-        // inside update() rather than render, so _renderPanel() stays pure and
-        // group rates reflect the current tick immediately without distorting dt on UI toggles.
+        // Speed is smoothed with a continuous-time EMA (0.6s time constant)
+        // inside update() rather than render, so _renderPanel() stays pure,
+        // smoothing stays invariant across 50ms progress ticks, and group rates
+        // reflect the current tick immediately without distorting dt on UI toggles.
         if (this._isActive(t)) {
             const now = Date.now();
             if (!Number.isFinite(t._lastUpdate)) {
@@ -2296,7 +2276,8 @@ const TransferManager = {
                 const dt = (now - t._lastUpdate) / 1000;
                 if (dt > 0.05) {
                     const inst = Math.max(0, (Number(t.transferred) || 0) - (Number(t._lastBytes) || 0)) / dt;
-                    t._speed = t._speed > 0 ? t._speed * 0.6 + inst * 0.4 : inst;
+                    const alpha = 1 - Math.exp(-dt / 0.6);
+                    t._speed = t._speed > 0 ? t._speed * (1 - alpha) + inst * alpha : inst;
                     t._lastUpdate = now;
                     t._lastBytes = Number(t.transferred) || 0;
                 }
@@ -2525,6 +2506,49 @@ const TransferManager = {
         return null;
     },
 
+    _readNonNegativeIntAttr(el, attrName, datasetKey) {
+        const raw = this._readAttr(el, attrName, datasetKey);
+        if (raw === null || raw === undefined) return null;
+        const trimmed = String(raw).trim();
+        if (!trimmed) return null;
+        const num = Number(trimmed);
+        return Number.isInteger(num) && num >= 0 ? num : null;
+    },
+
+    _HEADER_ACTION_HANDLERS: {
+        'clear-done'(mgr) { mgr.clearDone(); },
+        'expand-all'(mgr) { mgr.expandAll(); },
+        'collapse-all'(mgr) { mgr.collapseAll(); },
+    },
+
+    _BODY_ACTION_HANDLERS: {
+        'toggle-group'(mgr, el) {
+            const groupId = mgr._readAttr(el, 'data-group-id', 'groupId');
+            if (groupId !== null && groupId !== undefined) mgr.toggleGroup(groupId);
+        },
+        'remove'(mgr, el) {
+            const id = mgr._readNonNegativeIntAttr(el, 'data-transfer-id', 'transferId');
+            if (id !== null) mgr.remove(id);
+        },
+        'cancel'(mgr, el) {
+            const id = mgr._readNonNegativeIntAttr(el, 'data-transfer-id', 'transferId');
+            if (id !== null) mgr.cancel(id);
+        },
+        'open-in-explorer'(mgr, el) {
+            const idx = mgr._readNonNegativeIntAttr(el, 'data-history-index', 'historyIndex');
+            if (idx !== null) mgr.openInExplorer(idx);
+        },
+        'remove-history'(mgr, el) {
+            const idx = mgr._readNonNegativeIntAttr(el, 'data-history-index', 'historyIndex');
+            if (idx !== null) mgr.removeHistory(idx);
+        },
+    },
+
+    _dispatchDelegatedAction(handlers, hit) {
+        if (!hit || !Object.prototype.hasOwnProperty.call(handlers, hit.action)) return;
+        handlers[hit.action](this, hit.el);
+    },
+
     _bindPanelDelegation(body, actionsEl) {
         if (actionsEl && !actionsEl._transferActionsBound && typeof actionsEl.addEventListener === 'function') {
             actionsEl._transferActionsBound = true;
@@ -2535,11 +2559,7 @@ const TransferManager = {
             });
             actionsEl.addEventListener('click', (e) => {
                 const hit = this._findActionTarget(e && e.target, actionsEl);
-                if (!hit) return;
-                e.stopPropagation?.();
-                if (hit.action === 'clear-done') this.clearDone();
-                else if (hit.action === 'expand-all') this.expandAll();
-                else if (hit.action === 'collapse-all') this.collapseAll();
+                this._dispatchDelegatedAction(this._HEADER_ACTION_HANDLERS, hit);
             });
         }
         if (body && !body._transferBodyBound && typeof body.addEventListener === 'function') {
@@ -2552,24 +2572,7 @@ const TransferManager = {
             });
             body.addEventListener('click', (e) => {
                 const hit = this._findActionTarget(e && e.target, body);
-                if (!hit) return;
-                e.stopPropagation?.();
-                if (hit.action === 'toggle-group') {
-                    const groupId = this._readAttr(hit.el, 'data-group-id', 'groupId');
-                    if (groupId !== null && groupId !== undefined) this.toggleGroup(groupId);
-                } else if (hit.action === 'remove') {
-                    const id = Number(this._readAttr(hit.el, 'data-transfer-id', 'transferId'));
-                    if (Number.isFinite(id)) this.remove(id);
-                } else if (hit.action === 'cancel') {
-                    const id = Number(this._readAttr(hit.el, 'data-transfer-id', 'transferId'));
-                    if (Number.isFinite(id)) this.cancel(id);
-                } else if (hit.action === 'open-in-explorer') {
-                    const idx = Number(this._readAttr(hit.el, 'data-history-index', 'historyIndex'));
-                    if (Number.isInteger(idx) && idx >= 0) this.openInExplorer(idx);
-                } else if (hit.action === 'remove-history') {
-                    const idx = Number(this._readAttr(hit.el, 'data-history-index', 'historyIndex'));
-                    if (Number.isInteger(idx) && idx >= 0) this.removeHistory(idx);
-                }
+                this._dispatchDelegatedAction(this._BODY_ACTION_HANDLERS, hit);
             });
         }
     },

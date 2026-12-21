@@ -1,5 +1,9 @@
 // ZTerm - in-app update pure logic (no DOM dependency; browser global + CommonJS dual export, node:test-able)
 
+const _nodeTransferGuard = (typeof module !== 'undefined' && module.exports && typeof require === 'function')
+    ? require('./sftp-transfer-guard.js')
+    : null;
+
 // Count the activities that an update install would interrupt: live SSH
 // sessions (including split panes) and in-flight SFTP transfers. Local
 // shells are ignored on purpose — they die on every ordinary app exit.
@@ -16,10 +20,12 @@ function countUpdateBlockers(tabs, transfers, getPanes) {
             ssh++;
         }
     }
-    const isActive = (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard && typeof SftpTransferGuard.isActiveTransfer === 'function')
-        ? SftpTransferGuard.isActiveTransfer
-        : (t => Boolean(t && typeof t === 'object' && !t.done && !t.cancelled && !t.failed && !t.error));
-    const sftp = (transfers || []).filter(isActive).length;
+    const guard = (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard)
+        || _nodeTransferGuard;
+    if (!guard || typeof guard.isActiveTransfer !== 'function') {
+        throw new Error('SftpTransferGuard.isActiveTransfer is unavailable; load sftp-transfer-guard.js first');
+    }
+    const sftp = (transfers || []).filter(t => guard.isActiveTransfer(t)).length;
     return { ssh, sftp };
 }
 

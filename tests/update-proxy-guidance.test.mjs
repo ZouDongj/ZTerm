@@ -91,6 +91,7 @@ test('prerelease feed and API fallback connect errors keep connection guidance',
 });
 
 test('_syncUpdateCardFromState restores prerelease tag/URL and sanitizes invalid st.tag', async () => {
+    const guardSource = readFileSync(new URL('../src/renderer/sftp-transfer-guard.js', import.meta.url), 'utf8');
     const utilsSource = readFileSync(new URL('../src/renderer/update-utils.js', import.meta.url), 'utf8');
     const startMarker = '// ── In-app update download (about page state machine) ──';
     const endMarker = '// Update check (about page): check -> download -> ready -> restart & install.';
@@ -120,7 +121,9 @@ test('_syncUpdateCardFromState restores prerelease tag/URL and sanitizes invalid
         clearInterval: () => {},
         URL,
     });
-    vm.runInContext(utilsSource, cardCtx);
+    cardCtx.globalThis = cardCtx;
+    vm.runInContext(guardSource, cardCtx, { filename: 'sftp-transfer-guard.js' });
+    vm.runInContext(utilsSource, cardCtx, { filename: 'update-utils.js' });
     vm.runInContext(source.slice(startIdx, endIdx), cardCtx);
 
     // Failed prerelease download: restores tag and exact release tag URL on reopen.

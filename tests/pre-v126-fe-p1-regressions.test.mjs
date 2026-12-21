@@ -39,7 +39,7 @@ test('Fix 1: update-utils countUpdateBlockers excludes failed/errored/null trans
     assert.deepEqual(
         countUpdateBlockers([], mixed, () => []),
         { ssh: 0, sftp: 1 },
-        'standalone CJS fallback excludes done, cancelled, failed, errored, and non-object entries',
+        'CJS update-utils resolves sftp-transfer-guard.js and excludes done, cancelled, failed, errored, and non-object entries',
     );
 
     // When SftpTransferGuard is loaded in browser global scope, countUpdateBlockers delegates to it.
@@ -61,7 +61,7 @@ test('Fix 1: update-utils countUpdateBlockers excludes failed/errored/null trans
     assert.equal(guardCalls, mixed.length, 'countUpdateBlockers delegates each entry to SftpTransferGuard.isActiveTransfer');
 });
 
-test('Fix 1: sftp-progress-ring delegates to SftpTransferGuard when present and enforces 4-flag object fallback standalone', () => {
+test('Fix 1: sftp-progress-ring delegates to SftpTransferGuard in both CJS and browser global scopes', () => {
     const ringCjs = require('../src/renderer/sftp-progress-ring.js');
     assert.equal(ringCjs.isActiveTransfer({ done: false, cancelled: false }), true);
     assert.equal(ringCjs.isActiveTransfer({ done: false, cancelled: false, failed: true }), false);
@@ -134,11 +134,54 @@ test('Fix 1: TransferManager and SFTP._countActiveTransfers treat failed/errored
     vmEnv.TransferManager.clearDone();
     assert.deepEqual(Array.from(vmEnv.TransferManager._transfers, t => t.id), [activeId]);
 
-    // Fallback when SftpTransferGuard is unavailable still excludes failed/errored entries.
-    vmEnv.ctx.SftpTransferGuard = undefined;
-    vmEnv.TransferManager._transfers.push({ id: 99, tabId: 'sessA', done: false, cancelled: false, failed: true });
-    assert.equal(vmEnv.SFTP._countActiveTransfers('sessA'), 1);
+    // Verify TransferManager and SFTP delegate directly to SftpTransferGuard (single source of truth).
+    let isActiveCalls = 0;
+    let countActiveCalls = 0;
+    const origIsActive = vmEnv.ctx.SftpTransferGuard.isActiveTransfer;
+    const origCountActive = vmEnv.ctx.SftpTransferGuard.countActiveTransfers;
+    vmEnv.ctx.SftpTransferGuard.isActiveTransfer = (t) => { isActiveCalls++; return origIsActive(t); };
+    vmEnv.ctx.SftpTransferGuard.countActiveTransfers = (list, ids) => { countActiveCalls++; return origCountActive(list, ids); };
     assert.equal(vmEnv.TransferManager._activeCount(), 1);
+    assert.equal(vmEnv.SFTP._countActiveTransfers('sessA'), 1);
+    assert.ok(isActiveCalls >= 1, 'TransferManager._isActive delegates to SftpTransferGuard.isActiveTransfer');
+    assert.equal(countActiveCalls, 1, 'SFTP._countActiveTransfers delegates to SftpTransferGuard.countActiveTransfers');
+});
+
+test('Fix 1: zero duplicated 4-flag isActiveTransfer predicates in update-utils, sftp-progress-ring, or sftp.js', () => {
+    const fourFlagRe = /![\w.]+\.done\s*&&\s*![\w.]+\.cancelled\s*&&\s*![\w.]+\.failed\s*&&\s*![\w.]+\.error/;
+    for (const rel of ['src/renderer/update-utils.js', 'src/renderer/sftp-progress-ring.js', 'src/renderer/sftp.js']) {
+        assert.doesNotMatch(readSrc(rel), fourFlagRe, `${rel} must delegate to SftpTransferGuard instead of copying the 4-flag predicate`);
+    }
+    assert.match(readSrc('src/renderer/sftp-transfer-guard.js'), fourFlagRe,
+        'sftp-transfer-guard.js remains the single source of truth for the 4-flag predicate');
+});
+
+test('Fix 1: browser-like require shim without SftpTransferGuard is never invoked and throws clear load-order error', () => {
+    const requireCalls = [];
+    const ctx = vm.createContext({
+        require(mod) {
+            requireCalls.push(mod);
+            return {};
+        },
+    });
+    ctx.window = ctx;
+    ctx.globalThis = ctx;
+
+    vm.runInContext(readSrc('src/renderer/update-utils.js'), ctx, { filename: 'update-utils.js' });
+    vm.runInContext(readSrc('src/renderer/sftp-progress-ring.js'), ctx, { filename: 'sftp-progress-ring.js' });
+
+    assert.equal(requireCalls.length, 0, 'module load in browser-like VM without module.exports must not call require shim');
+    assert.throws(
+        () => ctx.countUpdateBlockers([], []),
+        /SftpTransferGuard\.isActiveTransfer is unavailable/,
+        'countUpdateBlockers fails loudly even on empty transfers when SftpTransferGuard is missing',
+    );
+    assert.throws(
+        () => ctx.SftpProgressRing.isActiveTransfer({}),
+        /SftpTransferGuard\.isActiveTransfer is unavailable/,
+        'SftpProgressRing.isActiveTransfer fails loudly when SftpTransferGuard is missing',
+    );
+    assert.equal(requireCalls.length, 0, 'calling countUpdateBlockers/isActiveTransfer must never invoke browser require shim');
 });
 
 test('Fix 1: renderer.html loads sftp-transfer-guard.js before all consumers', () => {
@@ -188,7 +231,7 @@ test('Fix 2: transfer flyout uses delegated data-action handlers with zero inlin
 
     let stopped = false;
     body.dispatch('click', { target: labelSpan, stopPropagation() { stopped = true; } });
-    assert.equal(stopped, true, 'handled flyout click stops propagation before document click-outside');
+    assert.equal(stopped, false, 'handled flyout click bubbles to document instead of stopping propagation');
     assert.equal(vmEnv.TransferManager._collapsedGroups.has(hostileId), true, 'hostile group collapsed via delegation');
 
     body.dispatch('click', { target: labelSpan, stopPropagation() {} });
@@ -273,11 +316,256 @@ test('Fix 2: EMA speed updates inside TransferManager.update() on the same tick 
     assert.equal(entry._lastUpdate, 2000, 'pure render does not advance _lastUpdate');
     assert.equal(entry._lastBytes, 1000, 'pure render does not mutate _lastBytes');
 
-    // Next progress update applies EMA smoothing: 2000 bytes over 4s -> inst = 500 -> 1000*0.6 + 500*0.4 = 800.
+    // Next progress update applies continuous-time EMA (tau = 0.6s): 2000 bytes over 4s -> inst = 500.
     vmEnv.TransferManager.update(id, 3000, 10000);
-    assert.equal(entry._speed, 800, 'subsequent update() smooths speed with EMA');
+    const expectedAlpha = 1 - Math.exp(-4 / 0.6);
+    const expectedSpeed = 1000 * (1 - expectedAlpha) + 500 * expectedAlpha;
+    assert.ok(Math.abs(entry._speed - expectedSpeed) < 1e-9,
+        `subsequent update() smooths speed with continuous-time EMA (got ${entry._speed}, expected ${expectedSpeed})`);
     assert.equal(entry._lastUpdate, 6000);
     assert.equal(entry._lastBytes, 3000);
+});
+
+test('Fix 2: continuous-time EMA keeps 50ms jittered chunk updates smooth and converges promptly after stalls', async () => {
+    const vmEnv = await loadSftpVm();
+    let nowMs = 10_000;
+    vmEnv.ctx.Date = class extends Date {
+        static now() { return nowMs; }
+    };
+
+    const CHUNK = 256 * 1024; // 256 KiB discrete chunks
+    const TARGET_RATE = 10 * 1024 * 1024; // 10 MiB/s -> 1 chunk every 25ms
+    const TOTAL = 200 * 1024 * 1024;
+
+    const id = vmEnv.TransferManager.add('archive.tar', 'download', 'sessA', 'C:\\archive.tar');
+    const entry = vmEnv.TransferManager._transfers.find(t => t.id === id);
+
+    // Deterministic ~50ms tick schedule with +/-30% interval jitter (35ms..65ms).
+    const jitteredDeltas = [
+        55, 65, 35, 58, 42, 62, 52, 48, 64, 38,
+        56, 44, 61, 39, 54, 63, 37, 59, 45, 60,
+        51, 49, 65, 36, 57, 43, 62, 40, 53, 64,
+        46, 58, 35, 61, 50, 63, 41, 55, 47, 59,
+    ];
+
+    let elapsedMs = 0;
+    let deliveredBytes = 0;
+    const speeds = [];
+    for (const deltaMs of jitteredDeltas) {
+        nowMs += deltaMs;
+        elapsedMs += deltaMs;
+        const completedChunks = Math.floor((elapsedMs / 1000) * TARGET_RATE / CHUNK);
+        deliveredBytes = completedChunks * CHUNK;
+        vmEnv.TransferManager.update(id, deliveredBytes, TOTAL);
+        if (entry._speed > 0) speeds.push(entry._speed);
+    }
+
+    // After warm-up, adjacent displayed speed samples must stay smoothly bounded (< 8% jump, well below 10%).
+    const settled = speeds.slice(8);
+    assert.ok(settled.length >= 20, 'collected enough settled speed samples');
+    let maxRelJump = 0;
+    for (let i = 1; i < settled.length; i++) {
+        const relJump = Math.abs(settled[i] - settled[i - 1]) / settled[i - 1];
+        if (relJump > maxRelJump) maxRelJump = relJump;
+    }
+    assert.ok(maxRelJump < 0.08, `adjacent 50ms jittered speed jump stayed smooth (max ${(maxRelJump * 100).toFixed(2)}%)`);
+    const avgSettled = settled.reduce((a, b) => a + b, 0) / settled.length;
+    assert.ok(Math.abs(avgSettled - TARGET_RATE) / TARGET_RATE < 0.1,
+        `settled EMA tracks target 10 MiB/s closely (avg ${(avgSettled / (1024 * 1024)).toFixed(2)} MiB/s)`);
+
+    // Large stall gap (dt = 5s) with sustained drop to 1 MiB/s converges promptly without stale lag.
+    const slowRate = 1 * 1024 * 1024;
+    nowMs += 5000;
+    deliveredBytes += slowRate * 5;
+    vmEnv.TransferManager.update(id, deliveredBytes, TOTAL);
+    assert.ok(Math.abs(entry._speed - slowRate) / slowRate < 0.01,
+        `5s slowdown converges within 1% immediately (got ${entry._speed}, expected ~${slowRate})`);
+
+    // Full 5s stall (0 bytes transferred) drops speed promptly near zero.
+    const beforeFullStall = entry._speed;
+    nowMs += 5000;
+    vmEnv.TransferManager.update(id, deliveredBytes, TOTAL);
+    assert.ok(entry._speed < beforeFullStall * 0.001,
+        `5s zero-byte stall decays speed to < 0.1% immediately (got ${entry._speed})`);
+});
+
+test('Fix 2: clicking inside transfer body/actions bubbles to close tab context menu while keeping transfer flyout open', async () => {
+    const vmEnv = await loadSftpVm();
+    vmEnv.ctx._getShortcutBindings = () => ({});
+    vmEnv.ctx._comboDisplay = () => '';
+
+    const panel = vmEnv.ctx.document.getElementById('transfer-panel');
+    const win = vmEnv.ctx.document.getElementById('transfer-window');
+    const body = vmEnv.ctx.document.getElementById('transfer-panel-body');
+    const actions = vmEnv.ctx.document.getElementById('transfer-header-actions');
+    // Mirror renderer.html DOM nesting: #transfer-panel > #transfer-window > (#transfer-header-actions, #transfer-panel-body).
+    panel.appendChild(win);
+    win.appendChild(actions);
+    win.appendChild(body);
+
+    const activeId = vmEnv.TransferManager.add('live.bin', 'upload', 'sessA', undefined, '/srv/live.bin');
+    const doneId = vmEnv.TransferManager.add('done.bin', 'download', 'sessB', 'C:\\done.bin');
+    vmEnv.TransferManager.complete(doneId);
+    vmEnv.TransferManager.openPanel();
+    assert.equal(panel.classList.contains('open'), true, 'transfer flyout starts open');
+
+    const openTabContextMenu = () => {
+        vmEnv.ctx.TabManager.showTabContextMenu({ clientX: 20, clientY: 20 }, 'tabA');
+        vmEnv.ctx.__tq.advance(0);
+        assert.ok(vmEnv.ctx.document.getElementById('tab-context-menu'), 'tab context menu mounted');
+    };
+
+    // Helper simulating a browser click that captures composedPath before listeners
+    // run, detaches the clicked target on re-render, and bubbles to document unless stopped.
+    const simulateBubblingClick = (container, targetEl) => {
+        const path = [];
+        for (let cur = targetEl; cur; cur = cur.parentElement) path.push(cur);
+        path.push(vmEnv.ctx.document);
+        const ev = {
+            target: targetEl,
+            defaultPrevented: false,
+            propagationStopped: false,
+            preventDefault() { this.defaultPrevented = true; },
+            stopPropagation() { this.propagationStopped = true; },
+            composedPath() { return path; },
+        };
+        container.dispatch('click', ev);
+        // Simulate real browser innerHTML replacement detaching the clicked element during _renderPanel().
+        targetEl.remove();
+        if (!ev.propagationStopped) {
+            (vmEnv.ctx.__docListeners.get('click') || []).slice().forEach(fn => fn(ev));
+        }
+        return ev;
+    };
+
+    // Case 1: click button inside #transfer-panel-body (toggle-group).
+    openTabContextMenu();
+    const header = vmEnv.ctx.document.createElement('div');
+    header.className = 'transfer-group-header';
+    header.setAttribute('data-action', 'toggle-group');
+    header.setAttribute('data-group-id', 'sessA');
+    const span = vmEnv.ctx.document.createElement('span');
+    header.appendChild(span);
+    body.appendChild(header);
+
+    const evBody = simulateBubblingClick(body, span);
+    assert.equal(evBody.propagationStopped, false, 'body delegated click does not stop propagation');
+    assert.equal(win.contains(span), false, 'clicked body node detached by re-render');
+    assert.equal(vmEnv.ctx.document.getElementById('tab-context-menu'), null,
+        'bubbled body click closes open tab context menu');
+    assert.equal(panel.classList.contains('open'), true,
+        'transfer flyout remains open via composedPath() despite detached target');
+    assert.equal(vmEnv.TransferManager._collapsedGroups.has('sessA'), true);
+
+    // Case 2: click button inside #transfer-header-actions (clear-done).
+    openTabContextMenu();
+    const clearBtn = vmEnv.ctx.document.createElement('button');
+    clearBtn.className = 'transfer-group-btn';
+    clearBtn.setAttribute('data-action', 'clear-done');
+    actions.appendChild(clearBtn);
+
+    const evActions = simulateBubblingClick(actions, clearBtn);
+    assert.equal(evActions.propagationStopped, false, 'header-actions delegated click does not stop propagation');
+    assert.equal(win.contains(clearBtn), false, 'clicked header button detached by re-render');
+    assert.equal(vmEnv.ctx.document.getElementById('tab-context-menu'), null,
+        'bubbled header-actions click closes open tab context menu');
+    assert.equal(panel.classList.contains('open'), true,
+        'transfer flyout remains open via composedPath() after header-actions click');
+    assert.deepEqual(Array.from(vmEnv.TransferManager._transfers, t => t.id), [activeId]);
+});
+
+test('Fix 2: TransferManager._escAttr delegates to utils escAttr, handles 0 safely, and delegation rejects malformed numeric attrs and prototype keys', async () => {
+    const vmEnv = await loadSftpVm();
+
+    // _escAttr preserves numeric 0 and delegates directly to utils.js escAttr (zero duplicated regex chain).
+    let escAttrCalls = 0;
+    const origEscAttr = vmEnv.ctx.escAttr;
+    vmEnv.ctx.escAttr = (s) => { escAttrCalls++; return origEscAttr(s); };
+    assert.equal(vmEnv.TransferManager._escAttr(0), '0', 'numeric 0 is not coerced to empty string');
+    assert.equal(vmEnv.TransferManager._escAttr(null), '');
+    assert.equal(vmEnv.TransferManager._escAttr(undefined), '');
+    assert.equal(
+        vmEnv.TransferManager._escAttr(`&<>"'\r\n`),
+        '&amp;&lt;&gt;&quot;&#39;&#13;&#10;',
+        'all 7 attribute-unsafe characters escaped via utils.js escAttr',
+    );
+    assert.equal(escAttrCalls, 4, 'TransferManager._escAttr delegates every call to global escAttr');
+
+    const sftpSrc = readSrc('src/renderer/sftp.js');
+    const escAttrBlock = sftpSrc.match(/_escAttr\(s\)\s*\{[\s\S]*?\n    \},/)?.[0] || '';
+    assert.ok(escAttrBlock.includes('escAttr(') && !escAttrBlock.includes('.replace('),
+        'sftp.js _escAttr contains zero duplicated .replace() escaping chains');
+
+    // Stage transfer + history index 0 and verify history index 0 renders data-history-index="0".
+    const activeId = vmEnv.TransferManager.add('keep.bin', 'upload', 'sessA', undefined, '/srv/keep.bin');
+    const dlId = vmEnv.TransferManager.add('hist0.bin', 'download', 'sessA', 'C:\\hist0.bin');
+    vmEnv.TransferManager.complete(dlId);
+    vmEnv.TransferManager.openPanel();
+    const body = vmEnv.ctx.document.getElementById('transfer-panel-body');
+    const actions = vmEnv.ctx.document.getElementById('transfer-header-actions');
+    assert.ok(body.innerHTML.includes('data-history-index="0"'), 'first history row renders data-history-index="0"');
+
+    // Missing / empty / whitespace / negative / fractional / non-numeric attrs MUST NOT coerce to 0.
+    const badAttrValues = [null, '', '   ', '-1', '1.5', 'abc', 'Infinity'];
+    const openCallsBefore = vmEnv.ctx.__sends.filter(s => s.cmd === 'open-in-explorer').length;
+    const cancelCallsBefore = vmEnv.ctx.__sends.filter(s => s.cmd === 'sftp-cancel-transfer').length;
+
+    for (const bad of badAttrValues) {
+        for (const action of ['remove-history', 'open-in-explorer']) {
+            const btn = vmEnv.ctx.document.createElement('button');
+            btn.setAttribute('data-action', action);
+            if (bad !== null) btn.setAttribute('data-history-index', bad);
+            body.appendChild(btn);
+            body.dispatch('click', { target: btn });
+            btn.remove();
+        }
+        for (const action of ['remove', 'cancel']) {
+            const btn = vmEnv.ctx.document.createElement('button');
+            btn.setAttribute('data-action', action);
+            if (bad !== null) btn.setAttribute('data-transfer-id', bad);
+            body.appendChild(btn);
+            body.dispatch('click', { target: btn });
+            btn.remove();
+        }
+    }
+
+    assert.equal(vmEnv.TransferManager._history.length, 1, 'malformed data-history-index never deletes history[0]');
+    assert.equal(vmEnv.ctx.__sends.filter(s => s.cmd === 'open-in-explorer').length, openCallsBefore,
+        'malformed data-history-index never opens history[0]');
+    assert.equal(vmEnv.TransferManager._transfers.length, 1, 'malformed data-transfer-id never removes active transfer');
+    assert.equal(vmEnv.TransferManager._transfers[0].id, activeId);
+    assert.equal(vmEnv.TransferManager._transfers[0].cancelled, false);
+    assert.equal(vmEnv.ctx.__sends.filter(s => s.cmd === 'sftp-cancel-transfer').length, cancelCallsBefore);
+
+    // Prototype property names as data-action must be ignored safely without throwing.
+    for (const protoAction of ['toString', 'constructor', 'valueOf', '__proto__']) {
+        const bodyEl = vmEnv.ctx.document.createElement('button');
+        bodyEl.setAttribute('data-action', protoAction);
+        body.appendChild(bodyEl);
+        assert.doesNotThrow(() => body.dispatch('click', { target: bodyEl }));
+        bodyEl.remove();
+
+        const hdrEl = vmEnv.ctx.document.createElement('button');
+        hdrEl.setAttribute('data-action', protoAction);
+        actions.appendChild(hdrEl);
+        assert.doesNotThrow(() => actions.dispatch('click', { target: hdrEl }));
+        hdrEl.remove();
+    }
+
+    // Valid '0' history index still works for both open-in-explorer and remove-history.
+    const openBtn = vmEnv.ctx.document.createElement('button');
+    openBtn.setAttribute('data-action', 'open-in-explorer');
+    openBtn.setAttribute('data-history-index', '0');
+    body.appendChild(openBtn);
+    body.dispatch('click', { target: openBtn });
+    assert.equal(vmEnv.ctx.__sends.filter(s => s.cmd === 'open-in-explorer').length, openCallsBefore + 1);
+
+    const rmHistBtn = vmEnv.ctx.document.createElement('button');
+    rmHistBtn.setAttribute('data-action', 'remove-history');
+    rmHistBtn.setAttribute('data-history-index', '0');
+    body.appendChild(rmHistBtn);
+    body.dispatch('click', { target: rmHistBtn });
+    assert.equal(vmEnv.TransferManager._history.length, 0);
 });
 
 // ── Fix 3: Split-pane SSH restore decrypt & close-in-flight guards ───────────
@@ -421,6 +709,79 @@ test('Fix 3: split-pane SSH restore revokes credential and aborts spawn if pane 
         assert.equal(revokes.length, 1, 'orphaned tab credential revoked immediately while tab is closing');
         assert.equal(invokes.filter(i => i.cmd === 'ssh-connect').length, 0, 'closing tab never spawns ssh-connect');
     }
+});
+
+test('Fix 3: tabs.js shares _registerRestoreCredential and single decrypt-failure helper/message across all 3 SSH sites', async () => {
+    const tabsSrc = readSrc('src/renderer/tabs.js');
+    const msgMatches = tabsSrc.match(/已保存的密码无法在此计算机上解密，请编辑该连接并重新输入密码/g) || [];
+    const regexMatches = tabsSrc.match(/\/decrypt\|解密\/i/g) || [];
+    assert.equal(msgMatches.length, 1, 'tabs.js defines decrypt-failure message literal exactly once');
+    assert.equal(regexMatches.length, 1, 'tabs.js defines decrypt-failure regex literal exactly once');
+    assert.ok(tabsSrc.includes('function _registerRestoreCredential('), 'shared restore credential helper exists');
+
+    // Verify single-tab restore shares _registerRestoreCredential and delegates to global ssh.js helpers when present.
+    const { ctx, invokes, toasts } = loadSplitRestoreVm();
+    let globalHelperCalls = 0;
+    ctx._isCredentialDecryptFailure = (res, err) => {
+        globalHelperCalls++;
+        return Boolean((res && res.errorKind === 'credential-decrypt-failed') || /decrypt/i.test(String((err && err.message) || '')));
+    };
+    ctx._CRED_DECRYPT_FAIL_MSG = 'CUSTOM_DECRYPT_MSG_FROM_SSH_JS';
+
+    let profilesFn = null;
+    ctx.ipcRenderer.once = (ch, fn) => { if (ch === 'profiles') profilesFn = fn; };
+    const origInvoke = ctx.ipcRenderer.invoke;
+    ctx.ipcRenderer.invoke = (cmd, payload) => {
+        if (cmd === 'get-local-shells') return Promise.resolve([]);
+        return origInvoke(cmd, payload);
+    };
+    ctx.TabManager.init();
+    assert.ok(profilesFn, 'profiles restore handler registered');
+    const restoreDone = profilesFn({}, {
+        profiles: [],
+        sshProfiles: [{ id: 'p_single', host: 's.example', port: 22, username: 'ops', encryptedPassword: 'enc_single' }],
+        lastTabs: [
+            { name: 'Single A', type: 'ssh', host: 's.example', port: 22, user: 'ops', sshProfileId: 'p_single' },
+            { name: 'Single B', type: 'ssh', host: 's.example', port: 22, user: 'ops', sshProfileId: 'p_single' },
+        ],
+    });
+    await restoreDone;
+    await flushAsync();
+
+    const regs = invokes.filter(i => i.cmd === 'register-credential');
+    assert.equal(regs.length, 2, 'single-tab restore invokes register-credential for both SSH tabs');
+
+    // Tab A fails with credential-decrypt-failed AND a stray credId -> revokes credId, marks errored, uses global message.
+    regs[0].resolve({ credId: 'cred_stray_on_err', error: 'DPAPI decrypt failed', errorKind: 'credential-decrypt-failed' });
+    // Tab B closes before its registration resolves -> revokes orphaned credId and never spawns ssh-connect.
+    const tabB = ctx.TabManager.tabs[1];
+    ctx.TabManager._closingTabs.add(tabB.id);
+    regs[1].resolve({ credId: 'cred_orphan_single' });
+    await flushAsync();
+
+    const tabA = ctx.TabManager.tabs[0];
+    assert.equal(tabA.connected, false);
+    assert.equal(tabA._sshErrored, true);
+    assert.ok(globalHelperCalls >= 1, '_isTabsCredentialDecryptFailure prefers global _isCredentialDecryptFailure');
+    assert.ok(toasts.some(t => t.isError && t.msg === 'CUSTOM_DECRYPT_MSG_FROM_SSH_JS'),
+        '_getTabsCredDecryptFailMsg prefers global _CRED_DECRYPT_FAIL_MSG');
+    assert.equal(ctx.__sends.filter(s => s.cmd === 'revoke-credential' && s.payload?.credId === 'cred_stray_on_err').length, 1);
+    assert.equal(ctx.__sends.filter(s => s.cmd === 'revoke-credential' && s.payload?.credId === 'cred_orphan_single').length, 1);
+    assert.equal(invokes.filter(i => i.cmd === 'ssh-connect').length, 0);
+
+    // Also verify _sshConnectWithCredentials delegates to the same single helper/message.
+    const helperCallsBefore = globalHelperCalls;
+    const termErrors = [];
+    tabA.term = { write(s) { termErrors.push(String(s)); } };
+    ctx._sshConnectWithCredentials(tabA, null);
+    await flushAsync();
+    const reconnReg = invokes.filter(i => i.cmd === 'register-credential')[2];
+    assert.ok(reconnReg, '_sshConnectWithCredentials invoked register-credential');
+    reconnReg.resolve({ credId: null, error: 'DPAPI decrypt failed', errorKind: 'credential-decrypt-failed' });
+    await flushAsync();
+    assert.ok(globalHelperCalls > helperCallsBefore, '_sshConnectWithCredentials delegates to _isTabsCredentialDecryptFailure');
+    assert.ok(termErrors.some(s => s.includes('CUSTOM_DECRYPT_MSG_FROM_SSH_JS')),
+        '_sshConnectWithCredentials uses _getTabsCredDecryptFailMsg');
 });
 
 // ── Fix 4: Split-pane pty-output flushes ptyBuffers ──────────────────────────

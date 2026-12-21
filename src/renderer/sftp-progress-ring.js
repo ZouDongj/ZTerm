@@ -4,6 +4,10 @@
 (function (root) {
     'use strict';
 
+    const _nodeTransferGuard = (typeof module !== 'undefined' && module.exports && typeof require === 'function')
+        ? require('./sftp-transfer-guard.js')
+        : null;
+
     function toNonNegativeBytes(value) {
         const n = Number(value);
         return Number.isFinite(n) && n > 0 ? n : 0;
@@ -11,18 +15,12 @@
 
     function isActiveTransfer(transfer) {
         const guard = (root && root.SftpTransferGuard)
-            || (typeof SftpTransferGuard !== 'undefined' ? SftpTransferGuard : null);
-        if (guard && typeof guard.isActiveTransfer === 'function') {
-            return guard.isActiveTransfer(transfer);
+            || (typeof SftpTransferGuard !== 'undefined' ? SftpTransferGuard : null)
+            || _nodeTransferGuard;
+        if (!guard || typeof guard.isActiveTransfer !== 'function') {
+            throw new Error('SftpTransferGuard.isActiveTransfer is unavailable; load sftp-transfer-guard.js first');
         }
-        return Boolean(
-            transfer
-            && typeof transfer === 'object'
-            && !transfer.done
-            && !transfer.cancelled
-            && !transfer.failed
-            && !transfer.error
-        );
+        return guard.isActiveTransfer(transfer);
     }
 
     function computeTransferRingState(transfers, opts) {
