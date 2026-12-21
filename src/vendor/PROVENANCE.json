@@ -48,6 +48,26 @@
       "file": "addon-webgl.js",
       "description": "WebglRenderer creates its canvas and verifies the WebGL2 context before allocating render layers, theme/option listeners or the cursor blink manager; the blink manager is registered for disposal, and a failure later in the constructor disposes render layers, removes the canvas, releases the texture atlas cache entry and disposes registered resources before rethrowing.",
       "notes": "Local hardening for bounded WebGL self-healing (issue #44); not an upstream backport. Constructor failure does not call WEBGL_lose_context, so a context created before a later failure is reclaimed by garbage collection."
+    },
+    {
+      "file": "addon-webgl.js",
+      "description": "Maintain dedicated transient/cursor VAOs and VBOs on GlyphRenderer and RectangleRenderer with _vboDirty/_bgVboDirty/_baseDirty tracking and expose fail-closed WebglRenderer.renderCachedFrame() to replay clean viewport geometry during pure smooth-cursor continuation frames.",
+      "notes": "Local performance optimization introduced in PR #100; falls back to full model rebuild and upload on any dirty row, scroll, selection, resize, atlas layout change, theme change, or context loss."
+    },
+    {
+      "file": "addon-webgl.js",
+      "description": "Declare in highp vec2 v_texcoord in the GlyphRenderer GLSL ES 3.00 fragment shader while preserving default precision lowp float for color outputs.",
+      "notes": "Local fix preventing UV quantization drift on 1024px/2048px glyph atlases on mobile/ARM GPUs (Mali/Maleoon)."
+    },
+    {
+      "file": "xterm.js",
+      "description": "Guard Terminal.open _onScroll and viewport scroll callbacks on (SelectionService.hasSelection || SelectionService._lastDrawnHadSelection), and track _lastDrawnHadSelection inside SelectionService._refresh() so empty-selection scrolling emits zero redundant redraw requests while clearSelection() and trim-collapsed selections still emit one redraw to erase any previously drawn selection highlight.",
+      "notes": "Local fix (S0-1) eliminating empty-selection double full-screen WebGL redraws on scroll."
+    },
+    {
+      "file": "xterm.js",
+      "description": "Reset Viewport._wheelPartialScroll on pixel-wheel direction reversal or >200ms idle gaps (using monotonic performance.now() with Date.now() fallback), and cap per-wheel-event arrow-key emission in non-mouse alternate-screen mode (Terminal.bindMouse, !this.buffer.hasScrollback) at 3 arrows while preserving single-packet button 64/65 emission in VT mouse-tracking mode.",
+      "notes": "Local fix (S0-4) preventing stale partial-scroll drift and excessive alternate-screen arrow bursts from discrete mouse-wheel notches."
     }
   ]
 }
