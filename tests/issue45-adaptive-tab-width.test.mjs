@@ -418,6 +418,7 @@ function loadSettingsIntegrationVm() {
         _normalizeFontFamily: (f) => f || '',
         _normalizeWordSeparators: (v) => v || '',
         _clampFontWeight: (v, d) => parseInt(v, 10) || parseInt(d, 10),
+        applyNoAnimationsClass() {},
         showToast() {},
     };
     context.window = context;

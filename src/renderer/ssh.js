@@ -70,6 +70,17 @@ document.addEventListener('click', (e) => {
 // module's own listeners, bound on open and unbound on close.
 let _sessionSel = null;
 
+// Apply aria-selected / aria-activedescendant before revealing the overlay so
+// the first visible paint has no CSS transition flash, reset stale scrollTop,
+// then scroll the preselected row into view against the visible layout box.
+function _openSelectorOverlay(overlayId, listId, syncSelection) {
+    syncSelection(false);
+    openOverlay(overlayId);
+    const list = document.getElementById(listId);
+    if (list) list.scrollTop = 0;
+    syncSelection(true);
+}
+
 function openSessionSelector() {
     // The add-connection menu is a floating popup (not an .overlay), so the
     // closeAllOverlays pass inside openOverlay never dismisses it: close it
@@ -91,17 +102,7 @@ function openSessionSelector() {
     const items = getSessionItems('');
     const defId = 'local_' + getDefaultLocalProfile().id;
     _sessionSel.activeId = items.some(i => i.id === defId) ? defId : (items.length ? items[0].id : null);
-    // Apply aria-selected and aria-activedescendant before opening so the
-    // first visible paint holds the selected state without flashing a CSS
-    // transition when scrollTop resets.
-    _syncSessionSelection(false);
-    openOverlay('overlay-sessions');
-    const list = document.getElementById('sessions-list');
-    if (list) list.scrollTop = 0;
-    // Scroll the preselected row into view after opening so scrollIntoView
-    // runs on a visible layout box; resetting scrollTop first clears stale
-    // scroll offsets while leaving first-fold selections at the top.
-    _syncSessionSelection(true);
+    _openSelectorOverlay('overlay-sessions', 'sessions-list', _syncSessionSelection);
     _bindSessionKeys();
     // Focus only while this exact opening is still live (a close/reopen within
     // the delay must not steal focus back).
@@ -1170,13 +1171,7 @@ function openSSHTemplatePicker(opener) {
     _updateSshTemplateClearBtn();
     const items = renderSSHTemplateList('');
     _sshTpl.activeId = items.length ? items[0].id : null;
-    // Apply aria-selected before opening so the first visible paint has no
-    // transition flash when scrollTop resets.
-    _syncSshTemplateSelection(false);
-    openOverlay('overlay-ssh-template');
-    const list = document.getElementById('ssh-template-list');
-    if (list) list.scrollTop = 0;
-    _syncSshTemplateSelection(true);
+    _openSelectorOverlay('overlay-ssh-template', 'ssh-template-list', _syncSshTemplateSelection);
     _bindSshTemplateKeys();
     // Focus only while this exact opening is still live.
     const openToken = _sshTpl;

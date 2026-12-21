@@ -42,6 +42,7 @@ function fixture(implementation = () => Promise.resolve()) {
         _clampFontWeight: (value, fallback) => Number(value || fallback),
         _normalizeFontFamily: value => value,
         updateAccentDot() {}, applyUiFont() {}, _updateNfMonoHint() {},
+        applyNoAnimationsClass() {},
         applyTerminalScheme() {}, syncUiFollowUI() {},
     });
     vm.runInContext(functions, context);

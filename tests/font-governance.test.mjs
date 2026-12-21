@@ -406,6 +406,7 @@ function loadSaveVm(fontFamily, installedFonts, tabs) {
         // plumbing out of scope (covered by settings-appearance.test.mjs).
         _normalizeFontFamily: (f) => f || '',
         _clampFontWeight: (v, d) => d,
+        applyNoAnimationsClass() {},
         showToast() {},
     };
     context.window = context;

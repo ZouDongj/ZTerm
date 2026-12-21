@@ -105,6 +105,7 @@ function loadMainVm(beforeLoad) {
         applyAccentColor: () => {},
         applyTerminalScheme: () => {},
         applyUiFont: () => {},
+        applyNoAnimationsClass: () => {},
         saveConfig: () => Promise.resolve(),
         showToast: () => {},
         CONFIG_FILE: null,

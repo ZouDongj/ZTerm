@@ -965,11 +965,8 @@ function saveAppearance() {
     applyUiFont();
     _updateNfMonoHint();
 
-    // Apply animations setting (mirror onto body so sibling overlays outside
-    // .window — session selector, SSH template picker, splash — honor it too).
-    const winEl = document.querySelector('.window');
-    if (winEl && winEl.classList) winEl.classList.toggle('no-animations', animations === false);
-    if (document.body && document.body.classList) document.body.classList.toggle('no-animations', animations === false);
+    // Apply animations setting (mirrors onto both .window and document.body).
+    applyNoAnimationsClass(animations);
     if (typeof applyChromeFlags === 'function') applyChromeFlags();
 
     // Apply status dot and adaptive tab width settings; TabManager.render()

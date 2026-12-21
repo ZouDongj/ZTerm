@@ -30,10 +30,15 @@ const { iconSvg, DUOTONE_ICONS } = require('../src/renderer/icons.js');
 const SshDisplay = require('../src/renderer/ssh-display.js');
 
 const ruleBody = (selector, source = css) => {
-    const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const m = source.match(new RegExp('(?:^|\\r?\\n)[ \\t]*' + esc + '\\s*\\{([^}]*)\\}'));
-    assert.ok(m, `CSS rule not found: ${selector}`);
-    return m[1];
+    const stripped = source.replace(/\/\*[\s\S]*?\*\//g, '');
+    const re = /([^{}]+)\{([^{}]*)\}/g;
+    for (let m; (m = re.exec(stripped)); ) {
+        const rawSel = m[1].trim();
+        if (rawSel === selector || rawSel.split(',').map(s => s.trim()).includes(selector)) {
+            return m[2];
+        }
+    }
+    assert.fail(`CSS rule not found: ${selector}`);
 };
 
 // ── 1. DUOTONE_ICONS legibility ──
@@ -70,14 +75,20 @@ test('ss-row and v3-item restore the unified 3px left accent bar for hover and s
         ['.ss-row', '[aria-selected=true]', '24px'],
         ['.v3-item', '[data-selected]', '20px'],
     ]) {
+        const baseRow = ruleBody(cls);
+        assert.ok(baseRow.includes(`--accent-bar-h:${height}`), `${cls} sets --accent-bar-h to ${height}`);
+
         const baseBar = ruleBody(`${cls}::before`);
         assert.ok(baseBar.includes('content:""'), `${cls}::before renders bar`);
+        assert.ok(baseBar.includes('position:absolute'), `${cls}::before positions absolutely`);
         assert.ok(baseBar.includes('left:2px'), `${cls}::before aligns with ssh-mgr-row left offset`);
+        assert.ok(baseBar.includes('top:50%') && baseBar.includes('translate:0 -50%'), `${cls}::before centers vertically`);
         assert.ok(baseBar.includes('width:3px'), `${cls}::before uses 3px width`);
-        assert.ok(baseBar.includes(`height:${height}`), `${cls}::before height is ${height}`);
+        assert.ok(baseBar.includes('height:var(--accent-bar-h)'), `${cls}::before consumes --accent-bar-h`);
         assert.ok(baseBar.includes('border-radius:2px'), `${cls}::before uses 2px radius`);
         assert.ok(baseBar.includes('background:rgb(var(--accent-rgb))'), `${cls}::before uses accent color`);
         assert.ok(baseBar.includes('opacity:0') && baseBar.includes('scale:1 .4'), `${cls}::before starts collapsed and hidden`);
+        assert.ok(baseBar.includes('pointer-events:none'), `${cls}::before does not intercept pointer events`);
         assert.match(baseBar, /transition:opacity \.1s ease-out,scale \.1s ease-out/, `${cls}::before animates opacity and scale`);
 
         const hoverRow = ruleBody(`${cls}:hover:not(${selAttr})`);
@@ -90,6 +101,17 @@ test('ss-row and v3-item restore the unified 3px left accent bar for hover and s
         const selBar = ruleBody(`${cls}${selAttr}::before`);
         assert.ok(selBar.includes('opacity:.95') && selBar.includes('scale:1 1'), `${cls} selected shows full crisp accent bar`);
     }
+    assert.equal(ruleBody('.v3-item::before'), ruleBody('.ss-row::before'), 'base accent-bar rule is consolidated');
+    assert.equal(
+        ruleBody('.v3-item:hover:not([data-selected])::before'),
+        ruleBody('.ss-row:hover:not([aria-selected=true])::before'),
+        'hover accent-bar rule is consolidated',
+    );
+    assert.equal(
+        ruleBody('.v3-item[data-selected]::before'),
+        ruleBody('.ss-row[aria-selected=true]::before'),
+        'selected accent-bar rule is consolidated',
+    );
 
     // Reduced-motion & in-app no-animations guardrails cover body-level overlays
     // (such as #overlay-sessions and #overlay-ssh-template outside .window) as
@@ -99,15 +121,20 @@ test('ss-row and v3-item restore the unified 3px left accent bar for hover and s
         /\.window\.no-animations \*::before[\s\S]*?body\.no-animations \*::before[\s\S]*?body\.reduced-motion \*::before[\s\S]*?transition:none!important;animation:none!important/,
         'app.css disables ::before transitions for .window.no-animations, body.no-animations, and body.reduced-motion',
     );
+    const utilsIdx = html.indexOf('renderer/utils.js');
+    const settingsIdx = html.indexOf('renderer/settings.js');
+    const mainIdx = html.indexOf('renderer/main.js');
+    assert.ok(utilsIdx > 0 && utilsIdx < settingsIdx && utilsIdx < mainIdx,
+        'renderer.html loads utils.js before settings.js and main.js');
     assert.match(
         settingsSrc,
-        /if \(document\.body && document\.body\.classList\) document\.body\.classList\.toggle\('no-animations', animations === false\);/,
-        'saveAppearance mirrors no-animations onto document.body for sibling overlays',
+        /\bapplyNoAnimationsClass\(animations\);/,
+        'saveAppearance delegates no-animations syncing to shared applyNoAnimationsClass helper',
     );
     assert.match(
         mainSrc,
-        /if \(document\.body && document\.body\.classList\) document\.body\.classList\.add\('no-animations'\);/,
-        'startup mirrors no-animations onto document.body for sibling overlays',
+        /\bapplyNoAnimationsClass\(_settingsConfig\.animations\);/,
+        'startup delegates no-animations syncing to shared applyNoAnimationsClass helper',
     );
     assert.ok(ruleBody('.xterm .xterm-helper-textarea,.xterm .composition-view').includes('transition:none'));
     assert.equal(
@@ -118,10 +145,11 @@ test('ss-row and v3-item restore the unified 3px left accent bar for hover and s
     assert.ok(!e2eCheckSrc.includes("barContent !== 'none'"), 'e2e-check.mjs matches restored left accent bar contract');
 });
 
-test('saveAppearance mirrors no-animations onto both .window and document.body', () => {
+test('applyNoAnimationsClass and saveAppearance mirror no-animations onto both .window and document.body', () => {
+    const applyNoAnimFn = utilsSrc.match(/function applyNoAnimationsClass\([\s\S]*?\n\}/)?.[0];
     const saveAppFn = settingsSrc.match(/function saveAppearance\(\) \{[\s\S]*?\n\}/)?.[0];
     const getToggleFn = splitSrc.match(/function getToggle\([\s\S]*?\n\}/)?.[0];
-    assert.ok(saveAppFn && getToggleFn, 'saveAppearance and getToggle found');
+    assert.ok(applyNoAnimFn && saveAppFn && getToggleFn, 'applyNoAnimationsClass, saveAppearance, and getToggle found');
 
     const mkClassList = () => {
         const set = new Set();
@@ -164,7 +192,29 @@ test('saveAppearance mirrors no-animations onto both .window and document.body',
         showToast() {},
     };
     vm.createContext(ctx);
-    vm.runInContext(`${getToggleFn}\n${saveAppFn}`, ctx);
+    vm.runInContext(`${applyNoAnimFn}\n${getToggleFn}\n${saveAppFn}`, ctx);
+
+    // Direct applyNoAnimationsClass behavior: false adds, true / undefined remove, explicit doc overrides global document.
+    ctx.applyNoAnimationsClass(false);
+    assert.equal(winEl.classList.contains('no-animations'), true);
+    assert.equal(bodyEl.classList.contains('no-animations'), true);
+    ctx.applyNoAnimationsClass(true);
+    assert.equal(winEl.classList.contains('no-animations'), false);
+    assert.equal(bodyEl.classList.contains('no-animations'), false);
+    ctx.applyNoAnimationsClass(false);
+    ctx.applyNoAnimationsClass(undefined);
+    assert.equal(winEl.classList.contains('no-animations'), false);
+    assert.equal(bodyEl.classList.contains('no-animations'), false);
+
+    const otherWin = { classList: mkClassList() };
+    const otherBody = { classList: mkClassList() };
+    const otherDoc = { body: otherBody, querySelector: (sel) => (sel === '.window' ? otherWin : null) };
+    ctx.applyNoAnimationsClass(false, otherDoc);
+    assert.equal(otherWin.classList.contains('no-animations'), true);
+    assert.equal(otherBody.classList.contains('no-animations'), true);
+    assert.equal(winEl.classList.contains('no-animations'), false, 'explicit doc does not mutate global document');
+    assert.doesNotThrow(() => ctx.applyNoAnimationsClass(false, null));
+    assert.doesNotThrow(() => ctx.applyNoAnimationsClass(false, {}));
 
     // Animations toggle OFF -> both .window and document.body get no-animations.
     ctx.saveAppearance();

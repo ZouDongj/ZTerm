@@ -116,6 +116,7 @@ function loadSettingsVm() {
         _firstFontName: (family) => family || '',
         _normalizeWordSeparators: (v) => (typeof v === 'string' && v ? v : ''),
         _clampFontWeight: (v, dflt) => parseInt(v, 10) || parseInt(dflt, 10),
+        applyNoAnimationsClass() {},
         showToast: (msg, isError) => toasts.push({ msg, isError }),
     };
     context.window = context;

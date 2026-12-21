@@ -114,6 +114,7 @@ function loadSettingsVm({ openDropdowns = [] } = {}) {
         _normalizeFontFamily: (family) => family || '',
         _normalizeWordSeparators: (v) => (typeof v === 'string' && v ? v : ''),
         _clampFontWeight: (v, dflt) => parseInt(v, 10) || parseInt(dflt, 10),
+        applyNoAnimationsClass() {},
         showToast: (msg, isError) => toasts.push({ msg, isError }),
         // Only referenced by loadSettingsIntoForm; stubbed so the form-fill
         // path is drivable without state.js / utils.js.

@@ -677,12 +677,9 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
 .v3-section:not(:first-child){margin-top:12px;padding-top:3px}
 /* V3 list item, mirrors .ss-row: neutral luminance selection layer with 8px
    radius, 42px row height (matching .ss-search), and unified left accent bar. */
-.v3-item{position:relative;display:flex;align-items:center;gap:11px;padding:10px 11px;border:1px solid transparent;border-radius:var(--r-m);cursor:pointer;user-select:none;margin-bottom:1px;transition:background-color .08s ease-out,border-color .08s ease-out,color .08s ease-out}
-.v3-item::before{content:"";position:absolute;left:2px;top:50%;translate:0 -50%;width:3px;height:20px;border-radius:2px;background:rgb(var(--accent-rgb));opacity:0;scale:1 .4;pointer-events:none;transition:opacity .1s ease-out,scale .1s ease-out}
+.v3-item{--accent-bar-h:20px;position:relative;display:flex;align-items:center;gap:11px;padding:10px 11px;border:1px solid transparent;border-radius:var(--r-m);cursor:pointer;user-select:none;margin-bottom:1px;transition:background-color .08s ease-out,border-color .08s ease-out,color .08s ease-out}
 .v3-item:hover:not([data-selected]){background:var(--fill-hover);border-color:transparent}
-.v3-item:hover:not([data-selected])::before{opacity:.55;scale:1 .85}
 .v3-item[data-selected]{background:rgba(255,255,255,.075);border-color:transparent}
-.v3-item[data-selected]::before{opacity:.95;scale:1 1}
 .v3-name{flex:1;min-width:0;font-size:14px;font-weight:500;line-height:20px;color:var(--text-1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* No hardcoded font stack: the command text inherits the UI font, which in
    follow mode IS the configured terminal font. */
@@ -709,11 +706,15 @@ body.menu-open #btn-add-tab:hover,body.menu-open #btn-menu:hover{background:none
 .ss-results{overflow-y:auto;overscroll-behavior:contain;min-height:0;max-height:431px;padding:4px 10px 12px 16px;scrollbar-gutter:stable;flex:1}
 .ss-section-label{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--text-3);min-height:29px;padding:1px 12px 5px;user-select:none}
 .ss-section:not(:first-child) .ss-section-label{margin-top:12px;padding-top:3px}
-.ss-row{position:relative;display:flex;align-items:center;gap:11px;min-height:58px;padding:9px 11px;border:1px solid transparent;border-radius:var(--r-m);cursor:pointer;user-select:none;margin-bottom:1px;transition:background-color .08s ease-out,border-color .08s ease-out,color .08s ease-out}
-.ss-row::before{content:"";position:absolute;left:2px;top:50%;translate:0 -50%;width:3px;height:24px;border-radius:2px;background:rgb(var(--accent-rgb));opacity:0;scale:1 .4;pointer-events:none;transition:opacity .1s ease-out,scale .1s ease-out}
+.ss-row{--accent-bar-h:24px;position:relative;display:flex;align-items:center;gap:11px;min-height:58px;padding:9px 11px;border:1px solid transparent;border-radius:var(--r-m);cursor:pointer;user-select:none;margin-bottom:1px;transition:background-color .08s ease-out,border-color .08s ease-out,color .08s ease-out}
 .ss-row:hover:not([aria-selected=true]){background:var(--fill-hover);border-color:transparent}
-.ss-row:hover:not([aria-selected=true])::before{opacity:.55;scale:1 .85}
 .ss-row[aria-selected=true]{background:rgba(255,255,255,.075);border-color:transparent}
+/* Unified 3px left accent bar shared by .v3-item (20px) and .ss-row (24px). */
+.v3-item::before,
+.ss-row::before{content:"";position:absolute;left:2px;top:50%;translate:0 -50%;width:3px;height:var(--accent-bar-h);border-radius:2px;background:rgb(var(--accent-rgb));opacity:0;scale:1 .4;pointer-events:none;transition:opacity .1s ease-out,scale .1s ease-out}
+.v3-item:hover:not([data-selected])::before,
+.ss-row:hover:not([aria-selected=true])::before{opacity:.55;scale:1 .85}
+.v3-item[data-selected]::before,
 .ss-row[aria-selected=true]::before{opacity:.95;scale:1 1}
 .ss-row-icon{width:25px;flex:none;display:flex;align-items:center;justify-content:center;color:var(--text-3)}
 .ss-row[aria-selected=true] .ss-row-icon{color:var(--text-accent-bright)}
