@@ -133,8 +133,8 @@ async fn main() {
             // Stay hidden until the window state is restored — otherwise the window
             // flashes at the default size, then jumps from windowed to maximized
             .visible(false)
-            .focused(!background_e2e::enabled())
-            .focusable(!background_e2e::enabled())
+            .focused(background_e2e::allows_window_focus())
+            .focusable(background_e2e::allows_window_focus())
             // Disable WebView2 form autofill (the white suggestion popup shown while typing);
             // a terminal has no use for browser-style autofill
             .general_autofill_enabled(false)
