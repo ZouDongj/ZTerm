@@ -355,6 +355,50 @@ function _sshReconnectStartDir(tab, pane, followCwd) {
     return saved.path;
 }
 
+const _TABS_CRED_DECRYPT_FAIL_MSG = '已保存的密码无法在此计算机上解密，请编辑该连接并重新输入密码';
+
+function _getTabsCredDecryptFailMsg() {
+    return typeof _CRED_DECRYPT_FAIL_MSG === 'string'
+        ? _CRED_DECRYPT_FAIL_MSG
+        : _TABS_CRED_DECRYPT_FAIL_MSG;
+}
+
+function _isTabsCredentialDecryptFailure(res, err) {
+    if (typeof _isCredentialDecryptFailure === 'function') {
+        return _isCredentialDecryptFailure(res, err);
+    }
+    const kind = res && (res.errorKind || res.kind);
+    if (kind === 'credential-decrypt-failed') return true;
+    const msg = String((res && res.error) || (err && err.message) || err || '');
+    return /decrypt|解密/i.test(msg);
+}
+
+// Shared restore-time credential registration state machine for plain SSH tabs
+// and split SSH panes: registers credentials, revokes orphaned handles if the
+// owner died or already connected in flight, and routes errors/rejections to
+// onFailure without falling back to a bare passwordless connect.
+function _registerRestoreCredential({ encryptedPassword, privateKeyPath, isAlive, onRegistered, onFailure }) {
+    return ipcRenderer.invoke('register-credential', {
+        encryptedPassword: encryptedPassword || '',
+        privateKeyPath: privateKeyPath || '',
+    }).then((res) => {
+        const { credId, error } = res || {};
+        if (!isAlive()) {
+            if (credId) ipcRenderer.send('revoke-credential', { credId });
+            return;
+        }
+        if (error || !credId) {
+            if (credId) ipcRenderer.send('revoke-credential', { credId });
+            onFailure(res, null);
+            return;
+        }
+        onRegistered(credId);
+    }).catch((e) => {
+        if (!isAlive()) return;
+        onFailure(null, e);
+    });
+}
+
 function _sshConnectWithCredentials(tab, pane) {
     const isPane = !!pane;
     // One NEW attempt per initiated connect: reconnect/retry callers cancel
@@ -394,16 +438,11 @@ function _sshConnectWithCredentials(tab, pane) {
             // 'credential-decrypt-failed', or a decrypt-flavored error string
             // on older backends) and mints no empty-password handle. That is
             // not "no credential": fail the attempt with the specific reason
-            // instead of connecting bare into a generic auth failure. The
-            // matcher is inlined (not ssh.js's _isCredentialDecryptFailure):
-            // tabs.js loads before ssh.js, and test VMs load tabs.js alone.
-            const regErr = String((res && res.error) || '');
-            if (res && (res.errorKind === 'credential-decrypt-failed' || res.kind === 'credential-decrypt-failed'
-                || /decrypt|解密/i.test(regErr))) {
+            // instead of connecting bare into a generic auth failure.
+            if (_isTabsCredentialDecryptFailure(res, null)) {
                 if (newCredId) ipcRenderer.send('revoke-credential', { credId: newCredId });
                 if (sshAttempts.ownerWants(token)) {
-                    sshAttempts.onRpcTerminal(token, 'failed', null,
-                        '已保存的密码无法在此计算机上解密，请编辑该连接并重新输入密码');
+                    sshAttempts.onRpcTerminal(token, 'failed', null, _getTabsCredDecryptFailMsg());
                 }
                 return;
             }
@@ -438,9 +477,8 @@ function _sshConnectWithCredentials(tab, pane) {
             if (!sshAttempts.ownerWants(token)) return;
             // The same refusal surfacing as an invoke rejection (message
             // match): fail with the specific reason instead of a bare connect.
-            if (/decrypt|解密/i.test(String((e && e.message) || e || ''))) {
-                sshAttempts.onRpcTerminal(token, 'failed', null,
-                    '已保存的密码无法在此计算机上解密，请编辑该连接并重新输入密码');
+            if (_isTabsCredentialDecryptFailure(null, e)) {
+                sshAttempts.onRpcTerminal(token, 'failed', null, _getTabsCredDecryptFailMsg());
             } else {
                 send(null);
             }
@@ -1077,15 +1115,13 @@ const TabManager = {
             // and answers kind 'credential-decrypt-failed') is not "no
             // credential": flag the error state (red dot + reconnect
             // affordance) and say why; a manual reconnect re-registers and
-            // reports the same reason into the terminal. The matcher mirrors
-            // _sshConnectWithCredentials' (tabs.js loads before ssh.js, and
-            // test VMs load tabs.js alone).
-            const failRestoreRegistration = (reTab, errorText, errKind) => {
+            // reports the same reason into the terminal.
+            const failRestoreRegistration = (reTab, res, err) => {
                 reTab.connected = false;
-                if (errKind === 'credential-decrypt-failed' || /decrypt|解密/i.test(String(errorText || ''))) {
+                if (_isTabsCredentialDecryptFailure(res, err)) {
                     reTab._sshErrored = true;
                     if (typeof showToast === 'function') {
-                        showToast('已保存的密码无法在此计算机上解密，请编辑该连接并重新输入密码', true);
+                        showToast(_getTabsCredDecryptFailMsg(), true);
                     }
                 }
                 this.render();
@@ -1139,6 +1175,10 @@ const TabManager = {
 
                 if (sshOpts && sshOpts._encryptedPwd) {
                     const capturedId = tid;
+                    const findAliveTab = () => {
+                        const reTab = this.tabs.find(x => x.id === capturedId);
+                        return (reTab && !this._closingTabs.has(reTab.id) && !reTab.connected) ? reTab : null;
+                    };
                     // Register the credential with the main process for a
                     // credentialId; the plaintext password never reaches the
                     // renderer. The connect itself goes through the app-wide
@@ -1146,29 +1186,20 @@ const TabManager = {
                     // once and strict sshd configs randomly drop concurrent
                     // handshakes, whose retry churn used to trigger the
                     // zombie-wrap bug.
-                    ipcRenderer.invoke('register-credential', {
+                    _registerRestoreCredential({
                         encryptedPassword: sshOpts._encryptedPwd,
                         privateKeyPath: sshOpts.privateKey,
-                    }).then(({ credId, error, errorKind, kind }) => {
-                        const reTab = this.tabs.find(x => x.id === capturedId);
-                        if (!reTab || reTab.connected) {
-                            // The registration outlived its consumer (the tab
-                            // closed or connected another way): nobody will
-                            // hold this handle — release the plaintext now.
-                            if (credId) ipcRenderer.send('revoke-credential', { credId });
-                            return;
-                        }
-                        if (error || !credId) {
-                            failRestoreRegistration(reTab, error, errorKind || kind);
-                            return;
-                        }
-                        reTab._credId = credId;
-                        _sshConnectWithCredentials(reTab, null);
-                    }).catch((e) => {
-                        const reTab = this.tabs.find(x => x.id === capturedId);
-                        if (reTab && !reTab.connected) {
-                            failRestoreRegistration(reTab, (e && e.message) || e, null);
-                        }
+                        isAlive: () => !!findAliveTab(),
+                        onRegistered: (credId) => {
+                            const reTab = findAliveTab();
+                            if (!reTab) return;
+                            reTab._credId = credId;
+                            _sshConnectWithCredentials(reTab, null);
+                        },
+                        onFailure: (res, err) => {
+                            const reTab = findAliveTab();
+                            if (reTab) failRestoreRegistration(reTab, res, err);
+                        },
                     });
                 }
             });
@@ -4871,16 +4902,37 @@ const TabManager = {
             p._bgUnreadPendingVisit = true;
             if (p.type === 'ssh' && p._sshHost) {
                 const prof = (this.sshProfiles || []).find(x => x.id === p._sshProfileId);
+                const isPaneAlive = () => this.tabs.includes(tab)
+                    && !this._closingTabs.has(tab.id)
+                    && !p._closing
+                    && !!tab.splitRoot
+                    && getAllPanes(tab).includes(p);
+                const failPaneRestore = (res, err) => {
+                    p.connected = false;
+                    if (_isTabsCredentialDecryptFailure(res, err)) {
+                        p._sshErrored = true;
+                        if (typeof showToast === 'function') {
+                            showToast(_getTabsCredDecryptFailMsg(), true);
+                        }
+                    }
+                    if (typeof _updatePaneDot === 'function') _updatePaneDot(p, false);
+                    else if (typeof _refreshPaneHeaderState === 'function') _refreshPaneHeaderState(p);
+                    if (typeof _aggregateSplitConnected === 'function') _aggregateSplitConnected(tab);
+                    this.render();
+                };
                 // Credential registration is async; spawn the backend when it completes
                 const doSpawn = (credId) => {
                     if (credId) p._sshCredId = credId;
                     this._spawnBackendForPane(p, tab);
                 };
-                if (prof && (prof.encryptedPassword !== undefined || prof.privateKeyPath)) {
-                    ipcRenderer.invoke('register-credential', {
+                if (prof && (prof.encryptedPassword || prof.privateKeyPath)) {
+                    _registerRestoreCredential({
                         encryptedPassword: prof.encryptedPassword,
                         privateKeyPath: prof.privateKeyPath,
-                    }).then(({ credId }) => doSpawn(credId)).catch(() => doSpawn(null));
+                        isAlive: () => isPaneAlive() && !p.connected && !p._pendingAttempt,
+                        onRegistered: doSpawn,
+                        onFailure: failPaneRestore,
+                    });
                 } else {
                     doSpawn(null);
                 }

@@ -1105,6 +1105,7 @@ function createRealXtermSftpEnv({ mainW = 1076, mainH = 600, cellW = 8, cellH = 
         GAP_PX: 8,
         Icons: { iconSvg: () => 'svg' },
         escHtml: (s) => String(s),
+        escAttr: (s) => String(s),
         showToast() {},
         formatSize: (n) => `${n}B`,
         formatDate: () => 'D',
@@ -1136,7 +1137,7 @@ function createRealXtermSftpEnv({ mainW = 1076, mainH = 600, cellW = 8, cellH = 
 
     for (const f of [
         'split-layout.js', 'pane-fields.js', 'ssh-attempts.js', 'tab-title-utils.js',
-        'font-governance.js', 'terminal.js', 'tabstrip-layout.js', 'tabs.js', 'ipc.js', 'split.js', 'sftp.js',
+        'font-governance.js', 'terminal.js', 'tabstrip-layout.js', 'sftp-transfer-guard.js', 'tabs.js', 'ipc.js', 'split.js', 'sftp.js',
     ]) {
         vm.runInContext(src(f), ctx, { filename: f });
     }

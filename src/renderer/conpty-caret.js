@@ -83,7 +83,7 @@
     if (typeof process !== 'undefined' && process && typeof process.platform === 'string') {
       return process.platform === 'win32';
     }
-    return true;
+    return false;
   }
 
   // Transport + platform policy: the visibility repair addresses Windows ConPTY

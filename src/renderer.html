@@ -1136,7 +1136,7 @@
     const _navPlatform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '';
     const _shimPlatform = /^win/i.test(_navPlatform) || /\bwindows\b|\bwin32\b|\bwin64\b/i.test(_navPlatform)
       ? 'win32'
-      : (/mac|darwin/i.test(_navPlatform) ? 'darwin' : (/linux/i.test(_navPlatform) ? 'linux' : 'win32'));
+      : (/mac|darwin/i.test(_navPlatform) ? 'darwin' : (/linux/i.test(_navPlatform) ? 'linux' : 'unknown'));
     window.process = { env: { APPDATA: '', HOME: '', USERPROFILE: '', LOCALAPPDATA: '', TEMP: '' }, platform: _shimPlatform };
 
     // The addon UMD factory returns { FitAddon: class } and is assigned to window.FitAddon directly, so unwrap it
@@ -1164,6 +1164,7 @@
   <script src="renderer/split-layout.js"></script>
   <script src="renderer/tab-title-utils.js"></script>
   <script src="renderer/shortcut-utils.js"></script>
+  <script src="renderer/sftp-transfer-guard.js"></script>
   <script src="renderer/update-utils.js"></script>
   <script src="renderer/tabstrip-layout.js"></script>
   <script src="renderer/qc-utils.js"></script>
@@ -1183,7 +1184,6 @@
   <script src="renderer/ssh-display.js"></script>
   <script src="renderer/link-open.js"></script>
   <script src="renderer/execution-trust.js"></script>
-  <script src="renderer/sftp-transfer-guard.js"></script>
   <script src="renderer/tabs.js"></script>
   <script src="renderer/split.js"></script>
   <script src="renderer/terminal.js"></script>

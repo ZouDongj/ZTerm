@@ -25,6 +25,20 @@ import { webcrypto } from 'node:crypto';
 const src = f => readFileSync(new URL(`../../src/renderer/${f}`, import.meta.url), 'utf8');
 const vendor = f => readFileSync(new URL(`../../src/vendor/${f}`, import.meta.url), 'utf8');
 
+// Extract the real escHtml/escAttr pair from utils.js once so VM harnesses
+// expose production attribute escaping without altering existing escHtml stubs.
+const realEscAttr = (() => {
+    const utilsSrc = src('utils.js');
+    const escHtmlDecl = utilsSrc.match(/^function escHtml\([^)]*\)\s*\{[^}]*\}/m)?.[0];
+    const escAttrDecl = utilsSrc.match(/^function escAttr\([^)]*\)\s*\{[^}]*\}/m)?.[0];
+    if (!escHtmlDecl || !escAttrDecl) {
+        throw new Error('failed to extract escHtml/escAttr from src/renderer/utils.js');
+    }
+    const scope = vm.createContext({});
+    vm.runInContext(`${escHtmlDecl}\n${escAttrDecl}`, scope, { filename: 'utils.js' });
+    return scope.escAttr;
+})();
+
 // ── Fake DOM ────────────────────────────────────────────────────────────────
 // The document whose activeElement tracks focus() calls (one per loadVm).
 let activeDoc = null;
@@ -418,6 +432,7 @@ export function loadVm({ wireSmoothCursorStub = true } = {}) {
         GAP_PX: 8,
         Icons: { iconSvg: () => 'svg' },
         escHtml: (s) => String(s),
+        escAttr: realEscAttr,
         showToast() {},
         LinkOpen: { handleLinkActivate() {}, showLinkTip() {}, hideLinkTip() {} },
         _createWebLinksAddon: () => ({}),

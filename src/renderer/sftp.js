@@ -1166,19 +1166,13 @@ const SFTP = {
         body.appendChild(box);
     },
 
-    // Count in-flight SFTP transfers currently bound to backend sessionId.
-    // Delegates to SftpTransferGuard when loaded so active-transfer semantics
-    // stay single-sourced across close and reconnect guards.
+    // Count in-flight SFTP transfers currently bound to backend sessionId via
+    // SftpTransferGuard (single source of truth across close/reconnect guards).
     _countActiveTransfers(sessionId) {
         if (!sessionId || typeof sessionId !== 'string' || typeof TransferManager === 'undefined' || !Array.isArray(TransferManager._transfers)) {
             return 0;
         }
-        if (typeof SftpTransferGuard !== 'undefined' && SftpTransferGuard.countActiveTransfers) {
-            return SftpTransferGuard.countActiveTransfers(TransferManager._transfers, [sessionId]);
-        }
-        return TransferManager._transfers.filter(
-            t => t && typeof t === 'object' && t.tabId === sessionId && !t.done && !t.cancelled && !t.failed && !t.error
-        ).length;
+        return SftpTransferGuard.countActiveTransfers(TransferManager._transfers, [sessionId]);
     },
 
     // Reusable confirmation prompt before reconnecting an SSH session. Explains
@@ -2112,18 +2106,18 @@ const TransferManager = {
             || null;
     },
 
-    _isActiveEntry(t) {
-        const api = this._ringApi();
-        if (api && typeof api.isActiveTransfer === 'function') {
-            return api.isActiveTransfer(t);
-        }
-        return Boolean(t && !t.done && !t.cancelled && !t.failed && !t.error);
+    _isActive(t) {
+        return SftpTransferGuard.isActiveTransfer(t);
+    },
+
+    _escAttr(s) {
+        return escAttr(s == null ? '' : String(s));
     },
 
     _activeCount() {
         let count = 0;
         for (const t of this._transfers) {
-            if (this._isActiveEntry(t)) count++;
+            if (this._isActive(t)) count++;
         }
         return count;
     },
@@ -2260,15 +2254,35 @@ const TransferManager = {
     // aliases of one target ('/srv/app//f', '/srv/./app/f') still collide.
     hasPendingUploadTo(tabId, remotePath) {
         const target = normalizeRemotePath(remotePath);
-        return this._transfers.some(t => t.type === 'upload' && !t.done && !t.cancelled
+        return this._transfers.some(t => t.type === 'upload' && this._isActive(t)
             && t.tabId === tabId && normalizeRemotePath(t.remotePath) === target);
     },
 
     update(id, transferred, total) {
-        const t = this._transfers.find(t => t.id === id);
+        const t = this._transfers.find(x => x.id === id);
         if (!t) return;
         t.transferred = transferred;
         t.total = total;
+        // Speed is smoothed with a continuous-time EMA (0.6s time constant)
+        // inside update() rather than render, so _renderPanel() stays pure,
+        // smoothing stays invariant across 50ms progress ticks, and group rates
+        // reflect the current tick immediately without distorting dt on UI toggles.
+        if (this._isActive(t)) {
+            const now = Date.now();
+            if (!Number.isFinite(t._lastUpdate)) {
+                t._lastUpdate = now;
+                t._lastBytes = Number(t.transferred) || 0;
+            } else {
+                const dt = (now - t._lastUpdate) / 1000;
+                if (dt > 0.05) {
+                    const inst = Math.max(0, (Number(t.transferred) || 0) - (Number(t._lastBytes) || 0)) / dt;
+                    const alpha = 1 - Math.exp(-dt / 0.6);
+                    t._speed = t._speed > 0 ? t._speed * (1 - alpha) + inst * alpha : inst;
+                    t._lastUpdate = now;
+                    t._lastBytes = Number(t.transferred) || 0;
+                }
+            }
+        }
         // Throttled rendering: sftp-progress events arrive far faster than the eye can perceive,
         // and rebuilding the whole panel per event makes the speed/progress text flicker;
         // coalescing to one render per 300ms keeps speed and progress visually stable
@@ -2313,7 +2327,7 @@ const TransferManager = {
     cancel(id) {
         const t = this._transfers.find(x => x.id === id);
         if (!t) return;
-        const wasActive = this._isActiveEntry(t);
+        const wasActive = this._isActive(t);
         t.cancelled = true;
         if (wasActive && this._activeCount() === 0) {
             this._batchCompletedBytes = 0;
@@ -2326,7 +2340,7 @@ const TransferManager = {
 
     remove(id) {
         const removed = this._transfers.find(x => x.id === id);
-        const wasActive = this._isActiveEntry(removed);
+        const wasActive = this._isActive(removed);
         this._transfers = this._transfers.filter(x => x.id !== id);
         if (this._activeCount() === 0) {
             this._batchCompletedBytes = 0;
@@ -2424,7 +2438,7 @@ const TransferManager = {
     // done/cancelled in-flight entries and the whole history go, active
     // transfers stay.
     clearDone() {
-        this._transfers = this._transfers.filter(t => !t.done && !t.cancelled);
+        this._transfers = this._transfers.filter(t => this._isActive(t));
         this._history = [];
         if (this._activeCount() === 0) {
             this._batchCompletedBytes = 0;
@@ -2453,9 +2467,9 @@ const TransferManager = {
         for (const h of this._history) { owner(h.tabId || 'history'); historyBy.get(h.tabId || 'history').push(h); }
         return order.map(tabId => {
             const active = activeBy.get(tabId);
-            const rate = active.reduce((sum, t) => sum + (t.done || t.cancelled ? 0 : (t._speed || 0)), 0);
-            const uploads = active.filter(t => t.type === 'upload' && !t.done && !t.cancelled).length;
-            const running = active.filter(t => !t.done && !t.cancelled).length;
+            const rate = active.reduce((sum, t) => sum + (this._isActive(t) ? (t._speed || 0) : 0), 0);
+            const uploads = active.filter(t => t.type === 'upload' && this._isActive(t)).length;
+            const running = active.filter(t => this._isActive(t)).length;
             // Transfer direction indicator (download / upload / mixed) as inline SVG
             const dirIcon = running === 0 ? '' : uploads === 0 ? '<span class="ic-green">' + Icons.iconSvg('arrow-down', 12) + '</span>' : uploads === running ? '<span class="ic-accent">' + Icons.iconSvg('arrow-up', 12) + '</span>' : '<span class="ic-accent">' + Icons.iconSvg('arrow-up-down', 12) + '</span>';
             return {
@@ -2466,10 +2480,108 @@ const TransferManager = {
         });
     },
 
+    _findActionTarget(target, boundary) {
+        let cur = target;
+        while (cur && cur !== boundary) {
+            if (typeof cur.getAttribute === 'function') {
+                const action = cur.getAttribute('data-action');
+                if (action) return { el: cur, action };
+            } else if (cur.dataset && cur.dataset.action) {
+                return { el: cur, action: cur.dataset.action };
+            }
+            cur = cur.parentElement || cur.parentNode || null;
+        }
+        return null;
+    },
+
+    _readAttr(el, attrName, datasetKey) {
+        if (!el) return null;
+        if (typeof el.getAttribute === 'function') {
+            const val = el.getAttribute(attrName);
+            if (val !== null && val !== undefined) return val;
+        }
+        if (el.dataset && Object.prototype.hasOwnProperty.call(el.dataset, datasetKey)) {
+            return el.dataset[datasetKey];
+        }
+        return null;
+    },
+
+    _readNonNegativeIntAttr(el, attrName, datasetKey) {
+        const raw = this._readAttr(el, attrName, datasetKey);
+        if (raw === null || raw === undefined) return null;
+        const trimmed = String(raw).trim();
+        if (!trimmed) return null;
+        const num = Number(trimmed);
+        return Number.isInteger(num) && num >= 0 ? num : null;
+    },
+
+    _HEADER_ACTION_HANDLERS: {
+        'clear-done'(mgr) { mgr.clearDone(); },
+        'expand-all'(mgr) { mgr.expandAll(); },
+        'collapse-all'(mgr) { mgr.collapseAll(); },
+    },
+
+    _BODY_ACTION_HANDLERS: {
+        'toggle-group'(mgr, el) {
+            const groupId = mgr._readAttr(el, 'data-group-id', 'groupId');
+            if (groupId !== null && groupId !== undefined) mgr.toggleGroup(groupId);
+        },
+        'remove'(mgr, el) {
+            const id = mgr._readNonNegativeIntAttr(el, 'data-transfer-id', 'transferId');
+            if (id !== null) mgr.remove(id);
+        },
+        'cancel'(mgr, el) {
+            const id = mgr._readNonNegativeIntAttr(el, 'data-transfer-id', 'transferId');
+            if (id !== null) mgr.cancel(id);
+        },
+        'open-in-explorer'(mgr, el) {
+            const idx = mgr._readNonNegativeIntAttr(el, 'data-history-index', 'historyIndex');
+            if (idx !== null) mgr.openInExplorer(idx);
+        },
+        'remove-history'(mgr, el) {
+            const idx = mgr._readNonNegativeIntAttr(el, 'data-history-index', 'historyIndex');
+            if (idx !== null) mgr.removeHistory(idx);
+        },
+    },
+
+    _dispatchDelegatedAction(handlers, hit) {
+        if (!hit || !Object.prototype.hasOwnProperty.call(handlers, hit.action)) return;
+        handlers[hit.action](this, hit.el);
+    },
+
+    _bindPanelDelegation(body, actionsEl) {
+        if (actionsEl && !actionsEl._transferActionsBound && typeof actionsEl.addEventListener === 'function') {
+            actionsEl._transferActionsBound = true;
+            actionsEl.addEventListener('mousedown', (e) => {
+                if (this._findActionTarget(e && e.target, actionsEl)) {
+                    e.preventDefault?.();
+                }
+            });
+            actionsEl.addEventListener('click', (e) => {
+                const hit = this._findActionTarget(e && e.target, actionsEl);
+                this._dispatchDelegatedAction(this._HEADER_ACTION_HANDLERS, hit);
+            });
+        }
+        if (body && !body._transferBodyBound && typeof body.addEventListener === 'function') {
+            body._transferBodyBound = true;
+            body.addEventListener('mousedown', (e) => {
+                const hit = this._findActionTarget(e && e.target, body);
+                if (hit && hit.el && (hit.el.tagName === 'BUTTON' || hit.el.classList?.contains('transfer-item-btn'))) {
+                    e.preventDefault?.();
+                }
+            });
+            body.addEventListener('click', (e) => {
+                const hit = this._findActionTarget(e && e.target, body);
+                this._dispatchDelegatedAction(this._BODY_ACTION_HANDLERS, hit);
+            });
+        }
+    },
+
     _renderPanel() {
         const body = document.getElementById('transfer-panel-body');
         const countEl = document.getElementById('transfer-header-count');
         const actionsEl = document.getElementById('transfer-header-actions');
+        this._bindPanelDelegation(body, actionsEl);
         const groups = this._groups();
         const activeTotal = groups.reduce((s, g) => s + g.running, 0);
         if (countEl) {
@@ -2478,17 +2590,17 @@ const TransferManager = {
         }
         if (actionsEl) {
             // The clear-done affordance appears only when something finished
-            // is actually listed (done/cancelled entries or history); the
+            // is actually listed (done/cancelled/failed entries or history); the
             // expand/collapse pair only when more than one group exists.
             // Assign innerHTML only when the markup CHANGED: _render runs on
             // the 300ms progress throttle, and rebuilding the action row each
             // tick swallows clicks mid-press and kills hover feedback.
-            const hasDone = this._transfers.some(t => t.done || t.cancelled) || this._history.length > 0;
+            const hasDone = this._transfers.some(t => !this._isActive(t)) || this._history.length > 0;
             const html =
-                (hasDone ? '<button class="transfer-group-btn" onmousedown="event.preventDefault()" onclick="TransferManager.clearDone()">清除已完成</button>' : '') +
+                (hasDone ? '<button class="transfer-group-btn" data-action="clear-done">清除已完成</button>' : '') +
                 (groups.length > 1
-                    ? '<button class="transfer-group-btn" onmousedown="event.preventDefault()" onclick="TransferManager.expandAll()">全部展开</button>' +
-                      '<button class="transfer-group-btn" onmousedown="event.preventDefault()" onclick="TransferManager.collapseAll()">全部折叠</button>'
+                    ? '<button class="transfer-group-btn" data-action="expand-all">全部展开</button>' +
+                      '<button class="transfer-group-btn" data-action="collapse-all">全部折叠</button>'
                     : '');
             if (actionsEl._lastActionsHtml !== html) {
                 actionsEl._lastActionsHtml = html;
@@ -2500,7 +2612,7 @@ const TransferManager = {
             const collapsed = this._collapsedGroups.has(g.tabId);
             const rateText = g.running > 0 && g.rate > 0 ? g.dirIcon + ' ' + formatSize(g.rate) + '/s' : '';
             html += '<div class="transfer-group">' +
-                '<div class="transfer-group-header" onclick="TransferManager.toggleGroup(\'' + escHtml(g.tabId) + '\')">' +
+                '<div class="transfer-group-header" data-action="toggle-group" data-group-id="' + this._escAttr(g.tabId) + '">' +
                     '<span class="transfer-group-caret">' + (collapsed ? Icons.iconSvg('chevron-right', 12) : Icons.iconSvg('chevron-down', 12)) + '</span>' +
                     '<span class="transfer-group-name">' + escHtml(g.label) + '</span>' +
                     '<span class="transfer-group-count">' + (g.active.length + g.history.length) + '</span>' +
@@ -2525,26 +2637,15 @@ const TransferManager = {
         const pct = t.total > 0 ? Math.min(100, (t.transferred / t.total) * 100) : 0;
         const icon = t.type === 'download' ? Icons.iconSvg('download', 14) : Icons.iconSvg('upload', 14);
         const barClass = t.cancelled ? 'cancelled' : t.done ? 'done' : '';
-        // mousedown is swallowed (preventDefault) so the click acts without
-        // pulling the keyboard focus off the terminal (dock-button contract).
+        // Delegated mousedown on #transfer-panel-body suppresses focus shift so
+        // clicking item buttons never pulls keyboard focus off the terminal.
         const btn = t.done
-            ? '<button class="transfer-item-btn" onmousedown="event.preventDefault()" onclick="TransferManager.remove(' + t.id + ')">' + Icons.iconSvg('check', 12) + '</button>'
-            : '<button class="transfer-item-btn" onmousedown="event.preventDefault()" onclick="TransferManager.cancel(' + t.id + ')">' + Icons.iconSvg('x', 12) + '</button>';
-        // Speed is smoothed with an EMA (instantaneous rate over the recent window) instead of
-        // a whole-transfer average, which drifts monotonically and jumps on bursts — a main source of text jitter
-        const now = Date.now();
-        let speed = t._speed || 0;
-        if (!t.done && !t.cancelled) {
-            const dt = (now - t._lastUpdate) / 1000;
-            if (dt > 0.05) {
-                const inst = Math.max(0, t.transferred - t._lastBytes) / dt;
-                t._speed = t._speed > 0 ? t._speed * 0.6 + inst * 0.4 : inst;
-                t._lastUpdate = now;
-                t._lastBytes = t.transferred;
-                speed = t._speed;
-            }
-        }
-        const speedText = t.done ? '完成' : t.cancelled ? '已取消' : (speed > 0 ? formatSize(speed) + '/s' : '0 B/s');
+            ? '<button class="transfer-item-btn" data-action="remove" data-transfer-id="' + this._escAttr(t.id) + '">' + Icons.iconSvg('check', 12) + '</button>'
+            : !this._isActive(t)
+                ? '<button class="transfer-item-btn" data-action="remove" data-transfer-id="' + this._escAttr(t.id) + '">' + Icons.iconSvg('x', 12) + '</button>'
+                : '<button class="transfer-item-btn" data-action="cancel" data-transfer-id="' + this._escAttr(t.id) + '">' + Icons.iconSvg('x', 12) + '</button>';
+        const speed = this._isActive(t) ? (t._speed || 0) : 0;
+        const speedText = t.done ? '完成' : t.cancelled ? '已取消' : (t.failed || t.error ? '失败' : (speed > 0 ? formatSize(speed) + '/s' : '0 B/s'));
         // 4px bar with eased width transitions (Flutter TransferProgressBar:
         // 0.001-equivalent dead zone is covered by the 300ms render throttle)
         return '<div class="transfer-item">' +
@@ -2564,7 +2665,8 @@ const TransferManager = {
     _historyItemHtml(h, globalIdx) {
         const icon = h.type === 'download' ? Icons.iconSvg('download', 14) : Icons.iconSvg('upload', 14);
         const canOpen = h.type === 'download' && h.localPath;
-        return '<div class="transfer-item"' + (canOpen ? ' style="cursor:pointer" onclick="TransferManager.openInExplorer(' + globalIdx + ')"' : '') + '>' +
+        const idxAttr = this._escAttr(globalIdx);
+        return '<div class="transfer-item"' + (canOpen ? ' style="cursor:pointer" data-action="open-in-explorer" data-history-index="' + idxAttr + '"' : '') + '>' +
             '<span class="transfer-item-icon">' + icon + '</span>' +
             '<div class="transfer-item-main">' +
                 '<div class="transfer-item-name">' + escHtml(h.name) + '</div>' +
@@ -2573,8 +2675,8 @@ const TransferManager = {
                     '<span class="speed">' + formatDate(h.completedAt) + '</span>' +
                 '</div>' +
             '</div>' +
-            (canOpen ? '<button class="transfer-item-btn" onmousedown="event.preventDefault()" onclick="event.stopPropagation();TransferManager.openInExplorer(' + globalIdx + ')" title="打开所在文件夹">' + Icons.iconSvg('folder-open', 13) + '</button>' : '') +
-            '<button class="transfer-item-btn" onmousedown="event.preventDefault()" onclick="event.stopPropagation();TransferManager.removeHistory(' + globalIdx + ')" title="删除记录">' + Icons.iconSvg('x', 12) + '</button>' +
+            (canOpen ? '<button class="transfer-item-btn" data-action="open-in-explorer" data-history-index="' + idxAttr + '" title="打开所在文件夹">' + Icons.iconSvg('folder-open', 13) + '</button>' : '') +
+            '<button class="transfer-item-btn" data-action="remove-history" data-history-index="' + idxAttr + '" title="删除记录">' + Icons.iconSvg('x', 12) + '</button>' +
         '</div>';
     },
 
@@ -2605,8 +2707,9 @@ const TransferManager = {
         if (!e || !e.target) return;
         const win = document.getElementById('transfer-window');
         const btn = document.getElementById('transfer-btn');
-        if (win && win.contains(e.target)) return;
-        if (btn && btn.contains(e.target)) return;
+        const path = typeof e.composedPath === 'function' ? e.composedPath() : null;
+        if (win && (win.contains(e.target) || (path && path.includes(win)))) return;
+        if (btn && (btn.contains(e.target) || (path && path.includes(btn)))) return;
         this.closePanel();
     },
 };
