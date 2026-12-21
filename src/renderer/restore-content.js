@@ -1007,8 +1007,20 @@ function restoreTabCapture(tab, savedEntry) {
     const segments = normalizeColSegments(savedEntry.contentColSegments, content.length);
     let effectiveRows = rows;
     if (segments.length > 0) {
-        tab._contentColSegments = segments;
-        const lastSeg = segments[segments.length - 1];
+        let finalSegments = segments;
+        if (rows !== null) {
+            let updated = null;
+            for (let i = 0; i < segments.length; i++) {
+                const seg = segments[i];
+                if (seg.rows === undefined) {
+                    if (!updated) updated = segments.slice();
+                    updated[i] = _makeSegment(seg.offset, seg.cols, rows);
+                }
+            }
+            if (updated) finalSegments = normalizeColSegments(updated, content.length);
+        }
+        tab._contentColSegments = finalSegments;
+        const lastSeg = finalSegments[finalSegments.length - 1];
         tab._contentCols = cols !== null ? cols : lastSeg.cols;
         if (effectiveRows === null && lastSeg.rows !== undefined) effectiveRows = lastSeg.rows;
     } else if (cols !== null) {

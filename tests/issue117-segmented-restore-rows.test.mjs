@@ -650,3 +650,83 @@ test('150-seed randomized cols + rows stress test matches live post-clear screen
         `expected at least ${totalSeeds - 1}/${totalSeeds} exact full-scrollback matches (only zero-output shrink->expand edge may shift 1 scrollback row), got ${fullMatches}`,
     );
 });
+
+test('restoreTabCapture backfills contentRows into legacy segments without rows across restore -> resize -> save -> restore', async t => {
+    // 1. Legacy multi-segment save with outer contentRows=20 and segments omitting rows
+    let seg0 = '';
+    for (let i = 1; i <= 25; i++) seg0 += `leg90_${i}\r\n`;
+    const seg1 = '\x1b[H\x1b[2J' + Array.from({ length: 10 }, (_, k) => `leg70_${k + 1}`).join('\r\n') + '\r\n';
+    const legacyWithRows = {
+        name: 'LegacyBackfill',
+        type: 'local',
+        command: 'bash.exe',
+        args: [],
+        content: seg0 + seg1,
+        contentCols: 70,
+        contentRows: 20,
+        contentColSegments: [
+            { offset: 0, cols: 90 },
+            { offset: seg0.length, cols: 70 },
+        ],
+    };
+
+    // Hydrating stamps contentRows=20 onto missing segments; coalescing works on mixed legacy+new saves
+    const hydrated = {};
+    restoreTabCapture(hydrated, legacyWithRows);
+    assert.deepEqual(hydrated._contentColSegments, [
+        { offset: 0, cols: 90, rows: 20 },
+        { offset: seg0.length, cols: 70, rows: 20 },
+    ]);
+
+    const mixedTab = {};
+    restoreTabCapture(mixedTab, {
+        content: 'abcd1234',
+        contentCols: 80,
+        contentRows: 26,
+        contentColSegments: [
+            { offset: 0, cols: 80 },
+            { offset: 4, cols: 80, rows: 26 },
+        ],
+    });
+    assert.deepEqual(
+        mixedTab._contentColSegments,
+        [{ offset: 0, cols: 80, rows: 26 }],
+        'backfilled legacy segment coalesces with adjacent same-geometry segment',
+    );
+
+    // 2. Restore #1 -> resize to 32 rows -> continue output -> save -> Restore #2 keeps legacy segments at 20 rows
+    const h1 = createRestoreHarness({ viewportCols: 70, viewportRows: 20 });
+    t.after(() => h1.disposeAll());
+    await h1.restoreLastTabs([legacyWithRows]);
+    const tab1 = h1.ctx.TabManager.tabs[0];
+    h1.ctx.wireTerminal(tab1, 'local_r1');
+    await settleReplay(tab1.term);
+    h1.ctx.__tq.advance(50);
+    await settleReplay(tab1.term);
+
+    h1.resizeViewport(85, 32, tab1);
+    const liveFollow = Array.from({ length: 12 }, (_, k) => `new85_${k + 1}`).join('\r\n') + '\r\n';
+    h1.ctx.__emit('pty-output', { tabId: 'local_r1', data: liveFollow });
+    await settleReplay(tab1.term);
+    const liveAfterUse = nonEmptyLines(bufferLines(tab1.term));
+
+    await h1.ctx.saveConfig();
+    const persisted = clone(h1.savedPayloads[h1.savedPayloads.length - 1]);
+    assert.equal(persisted[0].contentRows, 32);
+    assert.deepEqual(persisted[0].contentColSegments, [
+        { offset: 0, cols: 90, rows: 20 },
+        { offset: seg0.length, cols: 70, rows: 20 },
+        { offset: seg0.length + seg1.length, cols: 85, rows: 32 },
+    ]);
+
+    const h2 = createRestoreHarness({ viewportCols: 85, viewportRows: 32 });
+    t.after(() => h2.disposeAll());
+    await h2.restoreLastTabs(persisted);
+    const tab2 = h2.ctx.TabManager.tabs[0];
+    h2.ctx.wireTerminal(tab2, 'local_r2');
+    await settleReplay(tab2.term);
+    h2.ctx.__tq.advance(50);
+    await settleReplay(tab2.term);
+    const restoredRound2 = nonEmptyLines(bufferLines(tab2.term));
+    assert.deepEqual(restoredRound2, liveAfterUse, 'round-2 restore reproduces exact live scrollback after legacy height backfill');
+});
