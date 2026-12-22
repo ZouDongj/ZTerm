@@ -716,7 +716,7 @@ test('restoreTabCapture backfills contentRows into legacy segments without rows 
     assert.deepEqual(persisted[0].contentColSegments, [
         { offset: 0, cols: 90, rows: 20 },
         { offset: seg0.length, cols: 70, rows: 20 },
-        { offset: seg0.length + seg1.length, cols: 85, rows: 32 },
+        { offset: seg0.length + seg1.length + 2, cols: 85, rows: 32 },
     ]);
 
     const h2 = createRestoreHarness({ viewportCols: 85, viewportRows: 32 });

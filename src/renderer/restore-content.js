@@ -633,22 +633,8 @@ function appendContentWithCols(state, chunk, liveCols, liveRows, maxTail = MAX_C
     );
 }
 
-// Hot-path tab capture updater for `ipc.js`: delegates directly to the shared
-// core without allocating a per-chunk state wrapper object or cloning/sorting
-// segments on steady-state same-width output.
-function appendTabCapture(tab, chunk, liveCols, liveRows, maxTail = MAX_CONTENT_TAIL) {
-    if (!tab || typeof tab !== 'object') return;
-    const next = _appendContentCore(
-        tab._contentBuffer,
-        tab._contentColSegments,
-        tab._contentCols,
-        tab._contentRows,
-        chunk,
-        liveCols,
-        liveRows,
-        maxTail,
-        true,
-    );
+// Apply `_appendContentCore` output to a tab's capture fields in place.
+function _applyCaptureResult(tab, next) {
     tab._contentBuffer = next.buffer;
     if (next.segments.length > 0) tab._contentColSegments = next.segments;
     else delete tab._contentColSegments;
@@ -656,6 +642,58 @@ function appendTabCapture(tab, chunk, liveCols, liveRows, maxTail = MAX_CONTENT_
     else delete tab._contentCols;
     if (next.rows !== null) tab._contentRows = next.rows;
     else delete tab._contentRows;
+}
+
+// Mark a tab whose restored history replay ran so the first subsequent
+// captured live output chunk lazily records REPLAY_EPILOGUE's trailing CRLF,
+// keeping multi-round restore offsets accurate without growing idle restarts.
+function markTabReplaySeparator(tab) {
+    if (!tab || typeof tab !== 'object') return;
+    if (typeof tab._contentBuffer === 'string' && tab._contentBuffer.length > 0) {
+        tab._replaySeparatorPending = true;
+    } else {
+        delete tab._replaySeparatorPending;
+    }
+}
+
+// Hot-path tab capture updater for `ipc.js`: delegates directly to the shared
+// core without allocating a per-chunk state wrapper object or cloning/sorting
+// segments on steady-state same-width output.
+function appendTabCapture(tab, chunk, liveCols, liveRows, maxTail = MAX_CONTENT_TAIL) {
+    if (!tab || typeof tab !== 'object') return;
+    if (tab._replaySeparatorPending && typeof chunk === 'string' && chunk.length > 0) {
+        delete tab._replaySeparatorPending;
+        if (typeof tab._contentBuffer === 'string' && tab._contentBuffer.length > 0) {
+            _applyCaptureResult(
+                tab,
+                _appendContentCore(
+                    tab._contentBuffer,
+                    tab._contentColSegments,
+                    tab._contentCols,
+                    tab._contentRows,
+                    '\r\n',
+                    null,
+                    null,
+                    maxTail,
+                    true,
+                ),
+            );
+        }
+    }
+    _applyCaptureResult(
+        tab,
+        _appendContentCore(
+            tab._contentBuffer,
+            tab._contentColSegments,
+            tab._contentCols,
+            tab._contentRows,
+            chunk,
+            liveCols,
+            liveRows,
+            maxTail,
+            true,
+        ),
+    );
 }
 
 // Legacy configs (pre-fix) stored content as an ARRAY of lines; join them
@@ -989,11 +1027,14 @@ function clearTabCapture(tab) {
     delete tab._contentCols;
     delete tab._contentRows;
     delete tab._contentColSegments;
+    delete tab._replaySeparatorPending;
 }
 
 // Hydrate restart-restore capture fields on a tab from a persisted lastTabs entry.
 function restoreTabCapture(tab, savedEntry) {
-    if (!tab || typeof tab !== 'object' || !savedEntry || !savedEntry.content) return;
+    if (!tab || typeof tab !== 'object') return;
+    delete tab._replaySeparatorPending;
+    if (!savedEntry || !savedEntry.content) return;
     const content = normalizeRestoredContent(savedEntry.content);
     tab._contentBuffer = content;
     if (!content) {
@@ -1098,6 +1139,7 @@ if (typeof module !== 'undefined' && module.exports) {
         normalizeRestoredContent, truncateAtLastAltBalance,
         displayOnlyReplay, replayPayload, buildReplayPlan,
         clearTabCapture, restoreTabCapture, captureTabFallbackDims, serializeTabCapture,
+        markTabReplaySeparator,
         REPLAY_EPILOGUE, MAX_CONTENT_TAIL, MAX_CONTENT_COL_SEGMENTS,
         MIN_REPLAY_COLS, MAX_REPLAY_COLS, MIN_REPLAY_ROWS, MAX_REPLAY_ROWS, DEFAULT_REPLAY_COLS,
         normalizeReplayCols, normalizeReplayRows, inferReplayCols, resolveReplayDimensions,

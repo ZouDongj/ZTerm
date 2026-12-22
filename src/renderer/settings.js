@@ -1070,6 +1070,7 @@ function saveTerminal() {
                 delete t._contentCols;
                 delete t._contentRows;
                 delete t._contentColSegments;
+                delete t._replaySeparatorPending;
             }
         }
         if (t.term) {
