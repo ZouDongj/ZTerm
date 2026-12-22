@@ -6634,11 +6634,17 @@ pub(crate) fn reg_get_string(
     value: &str,
 ) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
-    use winapi::um::winreg::{RegGetValueW, RRF_RT_REG_SZ};
-    let subkey_wide: Vec<u16> = std::ffi::OsStr::new(subkey)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    use winapi::um::winreg::{RegGetValueW, RRF_NOEXPAND, RRF_RT_REG_SZ};
+    let subkey_wide: Option<Vec<u16>> = if subkey.is_empty() {
+        None
+    } else {
+        Some(
+            std::ffi::OsStr::new(subkey)
+                .encode_wide()
+                .chain(Some(0))
+                .collect(),
+        )
+    };
     let value_wide: Vec<u16> = std::ffi::OsStr::new(value)
         .encode_wide()
         .chain(Some(0))
@@ -6648,15 +6654,17 @@ pub(crate) fn reg_get_string(
     let ret = unsafe {
         RegGetValueW(
             hive,
-            subkey_wide.as_ptr(),
+            subkey_wide
+                .as_ref()
+                .map_or(std::ptr::null(), |w| w.as_ptr()),
             value_wide.as_ptr(),
-            RRF_RT_REG_SZ,
+            RRF_RT_REG_SZ | RRF_NOEXPAND,
             std::ptr::null_mut(),
             buf.as_mut_ptr() as *mut _,
             &mut buf_size,
         )
     };
-    if ret != 0 || buf_size < 2 {
+    if ret != 0 || buf_size < 2 || buf_size as usize > buf.len() * 2 || buf_size % 2 != 0 {
         return None;
     }
     let len = (buf_size as usize / 2).saturating_sub(1); // drop the trailing NUL
