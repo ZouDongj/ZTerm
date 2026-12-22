@@ -949,6 +949,53 @@ where
     }
 }
 
+struct KeyDecisionGuard {
+    decisions: KeyDecisionMap,
+    tab_id: String,
+    user_waiting: Arc<std::sync::atomic::AtomicBool>,
+    rx: Option<oneshot::Receiver<HostKeyDecision>>,
+}
+
+impl KeyDecisionGuard {
+    fn register(
+        decisions: KeyDecisionMap,
+        tab_id: String,
+        user_waiting: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let (tx, rx) = oneshot::channel::<HostKeyDecision>();
+        decisions.lock().insert(tab_id.clone(), tx);
+        user_waiting.store(true, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            decisions,
+            tab_id,
+            user_waiting,
+            rx: Some(rx),
+        }
+    }
+
+    async fn wait(mut self) -> Option<HostKeyDecision> {
+        match self.rx.as_mut() {
+            Some(rx) => rx.await.ok(),
+            None => None,
+        }
+    }
+}
+
+impl Drop for KeyDecisionGuard {
+    fn drop(&mut self) {
+        // Drop our receiver first so if no caller removed our sender from
+        // `decisions`, its `is_closed()` becomes true and we clean up only our
+        // own stale slot without disturbing any replacement entry.
+        drop(self.rx.take());
+        self.user_waiting
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut map = self.decisions.lock();
+        if map.get(&self.tab_id).is_some_and(|tx| tx.is_closed()) {
+            map.remove(&self.tab_id);
+        }
+    }
+}
+
 impl russh::client::Handler for SshHandler {
     type Error = russh::Error;
 
@@ -978,8 +1025,7 @@ impl russh::client::Handler for SshHandler {
             &self.hostkey_error,
             move |old_algorithm, old_fingerprint| async move {
                 // Fingerprint changed, possible MITM: suspend the connection until the user decides (parity with the Electron version's onHostKey)
-                let (tx, rx) = oneshot::channel::<HostKeyDecision>();
-                decisions.lock().insert(tab_id.clone(), tx);
+                let guard = KeyDecisionGuard::register(decisions, tab_id.clone(), user_waiting);
                 let _ = app.emit(
                     "ssh-hostkey-mismatch",
                     json!({
@@ -994,11 +1040,9 @@ impl russh::client::Handler for SshHandler {
                     }),
                 );
                 // The dialog's wait is user time, not a stuck server: pause the
-                // connect deadline while it is outstanding (P3-08).
-                user_waiting.store(true, std::sync::atomic::Ordering::Relaxed);
-                let decision = rx.await.ok();
-                user_waiting.store(false, std::sync::atomic::Ordering::Relaxed);
-                decision
+                // connect deadline while it is outstanding (P3-08). `KeyDecisionGuard`
+                // cleans up `decisions` and `user_waiting` on every exit (including cancellation drop).
+                guard.wait().await
             },
         )
         .await;
@@ -3313,10 +3357,10 @@ enum SftpOpOutcome<T> {
     NoChannel(String),
 }
 
-/// Run `op` on the cached channel; when its failure proves the channel died
-/// mid-session (a server restarting its SFTP subsystem kills an ESTABLISHED
-/// channel — issue #29's lazy rebuild covered only a channel that never
-/// established), evict it, rebuild once via `reopen` and retry the op once
+/// Run a panel op on the cached channel; when its failure proves the
+/// channel died mid-session (a server restarting its SFTP subsystem kills an
+/// ESTABLISHED channel — issue #29's lazy rebuild covered only a channel that
+/// never established), evict it, rebuild once via `reopen`, and retry once
 /// on the fresh channel.
 async fn run_sftp_op_with_rebuild<T, F, Fut, R, RFut>(
     cached: Arc<russh_sftp::client::SftpSession>,
@@ -3369,9 +3413,10 @@ fn forget_dead_sftp_channel(
     }
 }
 
-/// Panel-channel ops (sftp_open / sftp_readdir / sftp_mkdir) with the
-/// mid-session rebuild: the ensure failure keeps its invoke-error surface
-/// and the op failure keeps its json `error` surface.
+/// Panel-channel ops (`sftp_open` / `sftp_readdir` / `sftp_mkdir` /
+/// `sftp_rename` / `sftp_remove`) with mid-session rebuild and one-time
+/// retry on the fresh channel: the ensure failure keeps its invoke-error
+/// surface and the op failure keeps its json `error` surface.
 async fn panel_sftp_op<T, F, Fut>(state: &SessionMap, tab_id: &str, op: F) -> SftpOpOutcome<T>
 where
     F: Fn(Arc<russh_sftp::client::SftpSession>) -> Fut,
@@ -4618,6 +4663,48 @@ pub(crate) fn parse_ssh_port(profile: &Value) -> Result<u16, String> {
     Ok(raw as u16)
 }
 
+fn ssh_cancelled_payload(tab_id: &str, renderer_id: &str, attempt_id: &str) -> Value {
+    json!({
+        "cancelled": true,
+        "tabId": tab_id,
+        "rendererId": renderer_id,
+        "attemptId": attempt_id,
+    })
+}
+
+async fn disconnect_ssh_handle_bounded<H: russh::client::Handler + 'static>(
+    handle: &russh::client::Handle<H>,
+    reason: &str,
+) {
+    let _ = tokio::time::timeout(
+        SSH_SHELL_CLEANUP_TIMEOUT,
+        handle.disconnect(russh::Disconnect::ByApplication, reason, ""),
+    )
+    .await;
+}
+
+async fn finish_post_handshake_failure<H: russh::client::Handler + 'static>(
+    app: &AppHandle,
+    handle: &russh::client::Handle<H>,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+    tab_id: &str,
+    renderer_id: &str,
+    attempt_id: &str,
+    disconnect_reason: &str,
+    msg: String,
+) -> Result<Value, String> {
+    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        disconnect_ssh_handle_bounded(handle, "ZTerm cancelled").await;
+        return Ok(ssh_cancelled_payload(tab_id, renderer_id, attempt_id));
+    }
+    disconnect_ssh_handle_bounded(handle, disconnect_reason).await;
+    let _ = app.emit(
+        "ssh-error",
+        json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": msg }),
+    );
+    Err(msg)
+}
+
 #[tauri::command]
 pub async fn ssh_connect(
     app: AppHandle,
@@ -4772,10 +4859,8 @@ pub async fn ssh_connect(
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 // After shell start the writer/reader tasks are running and hold
                 // handle clones: disconnect explicitly or this task never exits (leak)
-                let _ = $h
-                    .disconnect(russh::Disconnect::ByApplication, "ZTerm cancelled", "")
-                    .await;
-                return Ok(json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }));
+                disconnect_ssh_handle_bounded(&$h, "ZTerm cancelled").await;
+                return Ok(ssh_cancelled_payload(&tab_id, &renderer_id, &attempt_id));
             }
         };
         ($h:expr, $settled:expr) => {
@@ -4783,10 +4868,8 @@ pub async fn ssh_connect(
                 if let Some(paths) = $settled.take() {
                     cleanup_cwd_wrapper(paths).await;
                 }
-                let _ = $h
-                    .disconnect(russh::Disconnect::ByApplication, "ZTerm cancelled", "")
-                    .await;
-                return Ok(json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }));
+                disconnect_ssh_handle_bounded(&$h, "ZTerm cancelled").await;
+                return Ok(ssh_cancelled_payload(&tab_id, &renderer_id, &attempt_id));
             }
         };
     }
@@ -4839,9 +4922,10 @@ pub async fn ssh_connect(
     )
     .await
     {
-        EstablishOutcome::Done(res) => res.map_err(|e| {
+        EstablishOutcome::Done(Ok(handle)) => handle,
+        EstablishOutcome::Done(Err(e)) => {
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                return "cancelled".to_string();
+                return Ok(ssh_cancelled_payload(&tab_id, &renderer_id, &attempt_id));
             }
             // Phase tag: russh's bare Error::Disconnect ("Disconnected") is
             // indistinguishable between TCP drops, handshake failures and
@@ -4854,12 +4938,14 @@ pub async fn ssh_connect(
                 "ssh-error",
                 json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": msg, "retryable": retryable }),
             );
-            msg
-        })?,
+            return Err(msg);
+        }
         EstablishOutcome::Cancelled => {
-            return Ok(json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }));
+            reject_pending_hostkey_decision(decision_state.inner(), &tab_id);
+            return Ok(ssh_cancelled_payload(&tab_id, &renderer_id, &attempt_id));
         }
         EstablishOutcome::TimedOut => {
+            reject_pending_hostkey_decision(decision_state.inner(), &tab_id);
             let msg = format!(
                 "SSH connect (tcp/handshake {addr}): timed out after {}s (no response)",
                 SSH_CONNECT_TIMEOUT.as_secs()
@@ -4889,10 +4975,8 @@ pub async fn ssh_connect(
             {
                 EstablishOutcome::Done(v) => v,
                 EstablishOutcome::Cancelled => {
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "ZTerm cancelled", "")
-                        .await;
-                    return Ok(json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }));
+                    disconnect_ssh_handle_bounded(&handle, "ZTerm cancelled").await;
+                    return Ok(ssh_cancelled_payload(&tab_id, &renderer_id, &attempt_id));
                 }
                 EstablishOutcome::TimedOut => {
                     let msg = format!(
@@ -4900,13 +4984,7 @@ pub async fn ssh_connect(
                         $stage,
                         SSH_ESTABLISH_TIMEOUT.as_secs()
                     );
-                    let _ = handle
-                        .disconnect(
-                            russh::Disconnect::ByApplication,
-                            "ZTerm establishment timeout",
-                            "",
-                        )
-                        .await;
+                    disconnect_ssh_handle_bounded(&handle, "ZTerm establishment timeout").await;
                     let _ = app.emit(
                         "ssh-error",
                         json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": msg }),
@@ -4918,90 +4996,150 @@ pub async fn ssh_connect(
     }
 
     // Authenticate (needs &mut self) — password or public key
-    let auth_result = if let Some(ref key_path) = key_path {
-        // Private-key auth: read an OpenSSH/PKCS8 key file (passphrase-encrypted keys not supported yet)
-        let contents = std::fs::read_to_string(key_path).map_err(|e| {
-            let _ = app.emit(
-                "ssh-error",
-                json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": format!("SSH key read: {e}") }),
-            );
-            format!("SSH key read: {e}")
-        })?;
-        let key = russh::keys::PrivateKey::from_openssh(contents.as_bytes()).map_err(|e| {
-            let _ = app.emit(
-                "ssh-error",
-                json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": format!("SSH key parse: {e}") }),
-            );
-            format!("SSH key parse: {e}")
-        })?;
-        let kp = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None);
-        established!(handle.authenticate_publickey(&username, kp), "auth").map_err(|e| {
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                return "cancelled".to_string();
+    let auth_result = if let Some(key_path_owned) = key_path {
+        // Private-key auth: read an OpenSSH/PKCS8 key file off the async runtime
+        // (passphrase-encrypted keys not supported yet)
+        let key_read = match established!(
+            tokio::task::spawn_blocking(move || std::fs::read_to_string(&key_path_owned)),
+            "key read"
+        ) {
+            Ok(Ok(c)) => Ok(c),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let contents = match key_read {
+            Ok(c) => c,
+            Err(e) => {
+                return finish_post_handshake_failure(
+                    &app,
+                    &handle,
+                    &cancel_flag,
+                    &tab_id,
+                    &renderer_id,
+                    &attempt_id,
+                    "ZTerm key read failed",
+                    format!("SSH key read: {e}"),
+                )
+                .await;
             }
-            let _ = app.emit(
-                "ssh-error",
-                json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": format!("SSH auth: {e}") }),
-            );
-            format!("SSH auth: {e}")
-        })?
+        };
+        let key = match russh::keys::PrivateKey::from_openssh(contents.as_bytes()) {
+            Ok(k) => k,
+            Err(e) => {
+                return finish_post_handshake_failure(
+                    &app,
+                    &handle,
+                    &cancel_flag,
+                    &tab_id,
+                    &renderer_id,
+                    &attempt_id,
+                    "ZTerm key parse failed",
+                    format!("SSH key parse: {e}"),
+                )
+                .await;
+            }
+        };
+        let kp = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None);
+        match established!(handle.authenticate_publickey(&username, kp), "auth") {
+            Ok(r) => r,
+            Err(e) => {
+                return finish_post_handshake_failure(
+                    &app,
+                    &handle,
+                    &cancel_flag,
+                    &tab_id,
+                    &renderer_id,
+                    &attempt_id,
+                    "ZTerm auth failed",
+                    format!("SSH auth: {e}"),
+                )
+                .await;
+            }
+        }
     } else {
-        established!(
+        match established!(
             handle.authenticate_password(&username, &password.unwrap_or_default()),
             "auth"
-        )
-        .map_err(|e| {
-            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                return "cancelled".to_string();
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return finish_post_handshake_failure(
+                    &app,
+                    &handle,
+                    &cancel_flag,
+                    &tab_id,
+                    &renderer_id,
+                    &attempt_id,
+                    "ZTerm auth failed",
+                    format!("SSH auth: {e}"),
+                )
+                .await;
             }
-            let _ = app.emit(
-                "ssh-error",
-                json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": format!("SSH auth: {e}") }),
-            );
-            format!("SSH auth: {e}")
-        })?
+        }
     };
     cancelled!(handle);
 
     if !auth_result.success() {
-        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id }));
-        }
-        let _ = app.emit(
-            "ssh-error",
-            json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": "Authentication failed" }),
-        );
-        return Err("Authentication failed".into());
+        return finish_post_handshake_failure(
+            &app,
+            &handle,
+            &cancel_flag,
+            &tab_id,
+            &renderer_id,
+            &attempt_id,
+            "ZTerm auth failed",
+            "Authentication failed".to_string(),
+        )
+        .await;
     }
 
     // Open session channel
-    let mut channel = established!(handle.channel_open_session(), "channel").map_err(|e| {
-        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            return "cancelled".to_string();
+    let mut channel = match established!(handle.channel_open_session(), "channel") {
+        Ok(ch) => ch,
+        Err(e) => {
+            return finish_post_handshake_failure(
+                &app,
+                &handle,
+                &cancel_flag,
+                &tab_id,
+                &renderer_id,
+                &attempt_id,
+                "ZTerm channel failed",
+                format!("SSH channel: {e}"),
+            )
+            .await;
         }
-        let _ = app.emit(
-            "ssh-error",
-            json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": format!("SSH channel: {e}") }),
-        );
-        format!("SSH channel: {e}")
-    })?;
+    };
     cancelled!(handle);
 
     // Request PTY at the size the renderer reported while the handshake was in
     // flight (cached on this attempt by pty_resize); default 80x24 when none arrived.
     let (pty_cols, pty_rows) =
         pending_size_for(&pending_state.lock(), &attempt_id).unwrap_or((80, 24));
-    established!(
-        channel.request_pty(false, "xterm-256color", pty_cols as u32, pty_rows as u32, 0, 0, &[]),
+    if let Err(e) = established!(
+        channel.request_pty(
+            false,
+            "xterm-256color",
+            pty_cols as u32,
+            pty_rows as u32,
+            0,
+            0,
+            &[]
+        ),
         "PTY"
-    )
-    .map_err(|e| {
-        let _ = app.emit(
-            "ssh-error",
-            json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": format!("SSH PTY: {e}") }),
-        );
-        format!("SSH PTY: {e}")
-    })?;
+    ) {
+        return finish_post_handshake_failure(
+            &app,
+            &handle,
+            &cancel_flag,
+            &tab_id,
+            &renderer_id,
+            &attempt_id,
+            "ZTerm PTY failed",
+            format!("SSH PTY: {e}"),
+        )
+        .await;
+    }
 
     let channel_id = channel.id();
 
@@ -5028,13 +5166,14 @@ pub async fn ssh_connect(
             {
                 EstablishOutcome::Done(v) => v,
                 EstablishOutcome::Cancelled => {
-                    let _ = handle
-                        .disconnect(russh::Disconnect::ByApplication, "ZTerm cancelled", "")
-                        .await;
-                    return Ok(json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }));
+                    disconnect_ssh_handle_bounded(&handle, "ZTerm cancelled").await;
+                    return Ok(ssh_cancelled_payload(&tab_id, &renderer_id, &attempt_id));
                 }
                 EstablishOutcome::TimedOut => {
-                    eprintln!("[zterm] SSH {}: SFTP step timed out; continuing without it", $stage);
+                    eprintln!(
+                        "[zterm] SSH {}: SFTP step timed out; continuing without it",
+                        $stage
+                    );
                     None
                 }
             }
@@ -5125,12 +5264,8 @@ pub async fn ssh_connect(
                 if let Some(task) = pending {
                     let _ = task.await;
                 }
-                let _ = handle
-                    .disconnect(russh::Disconnect::ByApplication, "ZTerm cancelled", "")
-                    .await;
-                return Ok(
-                    json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }),
-                );
+                disconnect_ssh_handle_bounded(&handle, "ZTerm cancelled").await;
+                return Ok(ssh_cancelled_payload(&tab_id, &renderer_id, &attempt_id));
             }
         }
         // Any detached timeout cleanup owns itself from here on.
@@ -5175,21 +5310,11 @@ pub async fn ssh_connect(
             // the same awaited path here because no shell survives to wait on a
             // detached removal.
             let _ = settle_cwd_wrapper(&mut wrapper, confirmed_wrapper_rejection, false).await;
-            let _ = tokio::time::timeout(
-                SSH_SHELL_CLEANUP_TIMEOUT,
-                handle.disconnect(
-                    russh::Disconnect::ByApplication,
-                    "ZTerm shell start ended",
-                    "",
-                ),
-            )
-            .await;
+            disconnect_ssh_handle_bounded(&handle, "ZTerm shell start ended").await;
             if matches!(error, ShellStartError::Cancelled)
                 || cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
             {
-                return Ok(
-                    json!({ "cancelled": true, "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }),
-                );
+                return Ok(ssh_cancelled_payload(&tab_id, &renderer_id, &attempt_id));
             }
             let message = match error {
                 ShellStartError::TimedOut => {
@@ -5570,6 +5695,43 @@ fn take_ssh_for_disconnect(
     }
 }
 
+fn reject_pending_hostkey_decision(decision_state: &KeyDecisionMap, key: &str) {
+    if key.is_empty() {
+        return;
+    }
+    if let Some(tx) = decision_state.lock().remove(key) {
+        let _ = tx.send(HostKeyDecision {
+            accept: false,
+            trust: false,
+        });
+    }
+}
+
+/// Cancel an in-flight SSH attempt (identity-scoped by `tab_id` or fallback
+/// `attempt_id`) and reject any pending hostkey decision holding `check_server_key`
+/// open so the attempt unblocks and exits promptly.
+fn cancel_pending_and_reject_hostkey(
+    pending_state: &PendingMap,
+    decision_state: &KeyDecisionMap,
+    tab_id: &str,
+    attempt_id: &str,
+) {
+    if !tab_id.is_empty() || !attempt_id.is_empty() {
+        let selector = if !tab_id.is_empty() {
+            PendingSelector::Backend(tab_id)
+        } else {
+            PendingSelector::Attempt(attempt_id)
+        };
+        if let Some(cancelled_backend) = cancel_pending(&mut *pending_state.lock(), selector) {
+            reject_pending_hostkey_decision(decision_state, &cancelled_backend);
+            if cancelled_backend == tab_id {
+                return;
+            }
+        }
+    }
+    reject_pending_hostkey_decision(decision_state, tab_id);
+}
+
 #[tauri::command]
 pub async fn ssh_disconnect(
     app: AppHandle,
@@ -5590,36 +5752,8 @@ pub async fn ssh_disconnect(
         .unwrap_or("")
         .to_string();
     // Cancel the in-flight attempt (on a mid-connect reconnect the old task
-    // exits here, so no duplicate session). Identity-scoped, never
-    // address-scoped: a known backend id locates exactly that pending
-    // generation anywhere in the registry (migrations move display
-    // addresses, not attempts); otherwise the attempt token selects it. An
-    // unknown target cancels nothing and never falls through.
-    if !tab_id.is_empty() || !attempt_id.is_empty() {
-        let selector = if !tab_id.is_empty() {
-            PendingSelector::Backend(&tab_id)
-        } else {
-            PendingSelector::Attempt(&attempt_id)
-        };
-        let cancelled_backend = cancel_pending(&mut *pending_state.lock(), selector);
-        // A cancelled attempt suspended in a hostkey decision must unblock:
-        // its dialog can never be answered (the owner is gone/replaced).
-        if let Some(b) = cancelled_backend {
-            if let Some(tx) = decision_state.lock().remove(&b) {
-                let _ = tx.send(HostKeyDecision {
-                    accept: false,
-                    trust: false,
-                });
-            }
-        }
-    }
-    // If the tab closes while a hostkey decision is pending, reject it to unblock check_server_key (parity with the Electron version)
-    if let Some(tx) = decision_state.lock().remove(&tab_id) {
-        let _ = tx.send(HostKeyDecision {
-            accept: false,
-            trust: false,
-        });
-    }
+    // exits here, so no duplicate session) and reject any suspended hostkey decision.
+    cancel_pending_and_reject_hostkey(&pending_state, &decision_state, &tab_id, &attempt_id);
     // Take the session out under the lock, then tear it down after the guard is
     // gone: dropping it stops the writer task and must never run while every
     // other session's input waits on this map.
@@ -5888,10 +6022,26 @@ fn take_session_for_close<V, T>(
     Some(close(removed))
 }
 
+async fn teardown_ssh_session<H: russh::client::Handler + 'static>(
+    handle: &russh::client::Handle<H>,
+    cancels: TransferCancels,
+    wrapper_verifier: Option<CwdWrapperVerifier>,
+    close_reason: &str,
+) {
+    if let Some(verifier) = wrapper_verifier {
+        verifier.finish().await;
+    }
+    // Cancel in-flight SFTP transfers first so their tasks drop temp files and
+    // release the handle before the channel goes away; the helper waits briefly
+    // for the registry to drain.
+    cancel_sftp_transfers(&cancels).await;
+    disconnect_ssh_handle_bounded(handle, close_reason).await;
+}
+
 /// Finish tearing down an SSH session closed by the user (`ssh_disconnect` or
 /// `pty_destroy`): finish any pending followCwd wrapper cleanup while the
-/// transport is still open, drain active SFTP transfers, disconnect the SSH
-/// handle, and emit the single ssh-disconnected event.
+/// transport is still open, drain active SFTP transfers, send a bounded
+/// transport disconnect, and emit the single ssh-disconnected event.
 async fn finish_user_closed_ssh_session(
     app: &AppHandle,
     tab_id: &str,
@@ -5901,18 +6051,7 @@ async fn finish_user_closed_ssh_session(
     reason: &Arc<Mutex<Option<String>>>,
     announced: &AtomicBool,
 ) {
-    if let Some(verifier) = wrapper_verifier {
-        verifier.finish().await;
-    }
-    // Cancel in-flight SFTP transfers first so their tasks drop temp files and
-    // release the handle before the channel goes away; the helper waits briefly
-    // for the registry to drain.
-    cancel_sftp_transfers(&cancels).await;
-    // Disconnect explicitly so the remote session ends at once (Drop refcounting alone is not enough)
-    let _ = handle
-        .disconnect(russh::Disconnect::ByApplication, "ZTerm closed", "")
-        .await
-        .ok();
+    teardown_ssh_session(handle, cancels, wrapper_verifier, "ZTerm closed").await;
     emit_ssh_disconnected(app, tab_id, None, None, reason, announced);
 }
 
@@ -5925,15 +6064,7 @@ async fn finish_reaped_ssh_session<H: russh::client::Handler + 'static>(
     cancels: TransferCancels,
     wrapper_verifier: Option<CwdWrapperVerifier>,
 ) {
-    if let Some(verifier) = wrapper_verifier {
-        verifier.finish().await;
-    }
-    cancel_sftp_transfers(&cancels).await;
-    let _ = tokio::time::timeout(
-        SSH_SHELL_CLEANUP_TIMEOUT,
-        handle.disconnect(russh::Disconnect::ByApplication, "ZTerm shell ended", ""),
-    )
-    .await;
+    teardown_ssh_session(handle, cancels, wrapper_verifier, "ZTerm shell ended").await;
 }
 
 /// Remove the map entry this reader served, if it is still the same SSH
@@ -5986,33 +6117,8 @@ pub async fn pty_destroy(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    // Cancel the in-flight SSH attempt (closing the tab before the handshake
-    // completes means the session is not in the map yet; only the pending cancel makes the task exit at its next checkpoint).
-    // Identity-scoped — see the identical block in ssh_disconnect.
-    if !tab_id.is_empty() || !attempt_id.is_empty() {
-        let selector = if !tab_id.is_empty() {
-            PendingSelector::Backend(&tab_id)
-        } else {
-            PendingSelector::Attempt(&attempt_id)
-        };
-        let cancelled_backend = cancel_pending(&mut *pending_state.lock(), selector);
-        // Unblock a hostkey decision suspended for the cancelled attempt.
-        if let Some(b) = cancelled_backend {
-            if let Some(tx) = decision_state.lock().remove(&b) {
-                let _ = tx.send(HostKeyDecision {
-                    accept: false,
-                    trust: false,
-                });
-            }
-        }
-    }
-    // Reject any pending hostkey decision to unblock check_server_key's await (otherwise the connection task hangs forever)
-    if let Some(tx) = decision_state.lock().remove(&tab_id) {
-        let _ = tx.send(HostKeyDecision {
-            accept: false,
-            trust: false,
-        });
-    }
+    // Cancel any in-flight SSH attempt and reject its pending hostkey decision.
+    cancel_pending_and_reject_hostkey(&pending_state, &decision_state, &tab_id, &attempt_id);
     // Take the session out under the lock, then close it after the guard is
     // gone: ClosePseudoConsole (Local) and the russh disconnect (Ssh) can block
     // or await, and must not stall every other session's input (issue #55).
@@ -6561,13 +6667,7 @@ pub(crate) fn reg_get_string(
 // - pwsh: PATH detection
 // - Git Bash: registry GitForWindows InstallPath -> common install paths -> derive from git.exe in PATH
 // - WSL: PATH detection
-// Local shell auto-detection (parity with the Electron version's detectLocalShells):
-// - pwsh: PATH detection
-// - Git Bash: registry GitForWindows InstallPath -> common install paths -> derive from git.exe in PATH
-// - WSL: PATH detection
-#[tauri::command]
-pub fn get_local_shells(args: Vec<Value>) -> Result<Value, String> {
-    let _ = args;
+fn detect_local_shells() -> Value {
     let mut shells_arr = vec![
         json!({ "id": "powershell", "name": "Windows PowerShell", "type": "local", "command": "powershell.exe", "icon": "local" }),
         json!({ "id": "cmd", "name": "Command Prompt", "type": "local", "command": "cmd.exe", "icon": "local" }),
@@ -6635,7 +6735,15 @@ pub fn get_local_shells(args: Vec<Value>) -> Result<Value, String> {
         shells_arr.push(json!({ "id": "wsl", "name": "WSL", "type": "local", "command": "wsl.exe", "icon": "term" }));
     }
 
-    Ok(Value::Array(shells_arr))
+    Value::Array(shells_arr)
+}
+
+#[tauri::command]
+pub async fn get_local_shells(args: Vec<Value>) -> Result<Value, String> {
+    let _ = args;
+    tokio::task::spawn_blocking(detect_local_shells)
+        .await
+        .map_err(|e| format!("local shell detection task failed: {e}"))
 }
 
 #[tauri::command]
@@ -7098,6 +7206,15 @@ impl UpdateDlState {
             "total": self.total,
             "error": self.error,
         })
+    }
+
+    fn begin_attempt(&mut self, want_tag: &str) -> u64 {
+        let next_attempt = self.attempt.wrapping_add(1);
+        *self = Self::idle();
+        self.attempt = next_attempt;
+        self.phase = UpdateDlPhase::Downloading;
+        self.tag = want_tag.to_string();
+        next_attempt
     }
 }
 
@@ -7571,6 +7688,58 @@ where
     }
 }
 
+enum DownloadStart {
+    AlreadyReady(Value),
+    Started(u64),
+}
+
+/// Start or short-circuit an update download on `state`.
+/// Verification of any on-disk `Ready` installer (`verify_ready`) runs while
+/// `state` is unlocked so UI state polls never stall behind SHA-256 hashing;
+/// state transitions happen atomically under the lock on entry and commit.
+async fn begin_download_update_on<F, Fut>(
+    state: &parking_lot::Mutex<UpdateDlState>,
+    want_tag: &str,
+    verify_ready: F,
+) -> Result<DownloadStart, String>
+where
+    F: FnOnce(PathBuf, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let (ready_attempt, ready_file_name, ready_sha256, ready_path) = {
+        let mut st = state.lock();
+        match st.phase {
+            UpdateDlPhase::Downloading => {
+                return Err("update download already in progress".to_string());
+            }
+            UpdateDlPhase::Ready if st.tag == want_tag => {
+                let path = update_download_dir().join(&st.file_name);
+                (st.attempt, st.file_name.clone(), st.sha256.clone(), path)
+            }
+            _ => {
+                return Ok(DownloadStart::Started(st.begin_attempt(want_tag)));
+            }
+        }
+    };
+
+    let verified = verify_ready(ready_path, ready_sha256.clone()).await;
+
+    let mut st = state.lock();
+    if st.phase == UpdateDlPhase::Downloading {
+        return Err("update download already in progress".to_string());
+    }
+    if verified
+        && st.phase == UpdateDlPhase::Ready
+        && st.attempt == ready_attempt
+        && st.tag == want_tag
+        && st.file_name == ready_file_name
+        && st.sha256 == ready_sha256
+    {
+        return Ok(DownloadStart::AlreadyReady(st.snapshot_json()));
+    }
+    Ok(DownloadStart::Started(st.begin_attempt(want_tag)))
+}
+
 #[tauri::command]
 pub async fn download_update(args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
@@ -7583,36 +7752,19 @@ pub async fn download_update(args: Vec<Value>) -> Result<Value, String> {
     if !want_tag.is_empty() {
         validate_upgrade_tag(current, &want_tag)?;
     }
-    let attempt = {
-        let mut st = UPDATE_DL.lock();
-        let short_circuit = match st.phase {
-            UpdateDlPhase::Downloading => {
-                return Err("update download already in progress".to_string())
-            }
-            // Same-tag installer already verified: nothing to do — but only
-            // while the file is actually still there and intact. A vanished
-            // or tampered file falls through and is downloaded again,
-            // otherwise the card would deadlock on a phantom Ready.
-            UpdateDlPhase::Ready if st.tag == want_tag => {
-                let path = update_download_dir().join(&st.file_name);
-                file_sha256_hex(&path)
-                    .map(|h| h.eq_ignore_ascii_case(&st.sha256))
-                    .unwrap_or(false)
-            }
-            _ => false,
-        };
-        if short_circuit {
-            return Ok(st.snapshot_json());
-        }
-        // Transition to Downloading while still holding the lock: a
-        // concurrent call must be rejected before we release it —
-        // otherwise both pass the check and double-download.
-        let next_attempt = st.attempt.wrapping_add(1);
-        *st = UpdateDlState::idle();
-        st.attempt = next_attempt;
-        st.phase = UpdateDlPhase::Downloading;
-        st.tag = want_tag.clone();
-        next_attempt
+    let attempt = match begin_download_update_on(&UPDATE_DL, &want_tag, |path, sha| async move {
+        tokio::task::spawn_blocking(move || {
+            file_sha256_hex(&path)
+                .map(|h| h.eq_ignore_ascii_case(&sha))
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    })
+    .await?
+    {
+        DownloadStart::AlreadyReady(snapshot) => return Ok(snapshot),
+        DownloadStart::Started(attempt) => attempt,
     };
     run_download_update_task_on(&UPDATE_DL, attempt, move || {
         // Resolve the asset for the exact tag selected by the check instead of
@@ -7814,6 +7966,7 @@ fn launch_elevated(path: &std::path::Path, args: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use winapi::um::shellapi::{ShellExecuteExW, SHELLEXECUTEINFOW};
     use winapi::um::winuser::SW_SHOWNORMAL;
+    let _com = ComStaGuard::enter();
     let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
     let verb = wide(std::ffi::OsStr::new("runas"));
     let file = wide(path.as_os_str());
@@ -7861,16 +8014,20 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
             st.tag.clone(),
         )
     };
-    if !path.is_file() {
-        return Err("apply-update: installer file missing, download again".to_string());
-    }
-    // Re-verify and keep the verified handle open through launch and exit.
-    // Launching the handle's canonical local path (resolved via
-    // GetFinalPathNameByHandleW) plus the read-only share lock prevents a
-    // same-account process from swapping the file or retargeting an NTFS
-    // junction between verification and an elevated launch.
-    let (_handle, launch_path) = open_verified_installer(&path, &sha)?;
-    let elevated = is_per_machine_install();
+    // Re-verify, resolve the canonical local drive path, and inspect the
+    // install scope off the async runtime / UI thread, keeping `_handle` open
+    // through launch and exit so a same-account process cannot swap the file or
+    // retarget an NTFS junction before an elevated launch.
+    let (_handle, launch_path, elevated) = tokio::task::spawn_blocking(move || {
+        if !path.is_file() {
+            return Err("apply-update: installer file missing, download again".to_string());
+        }
+        let (handle, launch_path) = open_verified_installer(&path, &sha)?;
+        let elevated = is_per_machine_install();
+        Ok((handle, launch_path, elevated))
+    })
+    .await
+    .map_err(|e| format!("apply-update: verification task: {e}"))??;
     let cmdline = format!("\"{}\" /P /UPDATE /R", launch_path.display());
     if dry_run {
         drop(_handle);
@@ -7955,10 +8112,40 @@ fn validate_open_url(raw: &str) -> Result<tauri::Url, &'static str> {
 }
 
 #[cfg(windows)]
+struct ComStaGuard {
+    should_uninit: bool,
+}
+
+#[cfg(windows)]
+impl ComStaGuard {
+    fn enter() -> Self {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn shell_execute_open(target: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use winapi::um::shellapi::ShellExecuteW;
     use winapi::um::winuser::SW_SHOWNORMAL;
+    let _com = ComStaGuard::enter();
     let wide = |s: &str| -> Vec<u16> {
         std::ffi::OsStr::new(s)
             .encode_wide()
@@ -8005,14 +8192,16 @@ fn validate_then_dispatch(
 }
 
 #[tauri::command]
-pub fn open_url(args: Vec<Value>) -> Result<Value, String> {
+pub async fn open_url(args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let raw = params
         .get("url")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    validate_then_dispatch(&raw, shell_execute_open)?;
+    tokio::task::spawn_blocking(move || validate_then_dispatch(&raw, shell_execute_open))
+        .await
+        .map_err(|e| format!("open-url: task failed: {e}"))??;
     Ok(json!({ "ok": true }))
 }
 
@@ -8311,17 +8500,20 @@ fn decrypt_password_value(value: &str) -> Option<String> {
 }
 
 #[tauri::command]
-pub fn encrypt_password(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn encrypt_password(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let plaintext = params
         .get("plaintext")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     // DPAPI-encrypt (parity with Electron safeStorage), output "dpapi:<base64>"
-    let encrypted = match dpapi_encrypt(plaintext) {
-        Ok(cipher) => format!("dpapi:{}", base64_encode_bytes(&cipher)),
-        Err(e) => return Err(format!("Password encryption failed: {e}")),
-    };
+    let encrypted = tokio::task::spawn_blocking(move || {
+        dpapi_encrypt(&plaintext).map(|cipher| format!("dpapi:{}", base64_encode_bytes(&cipher)))
+    })
+    .await
+    .map_err(|e| format!("Password encryption failed: {e}"))?
+    .map_err(|e| format!("Password encryption failed: {e}"))?;
     // Emit the event (ssh.js's saveSSHEdit listens for it with once)
     let _ = app.emit("encrypt-password-result", json!({ "encrypted": encrypted }));
     // Also return the value so the invoke caller can read it directly
@@ -8397,7 +8589,7 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
 }
 
 #[tauri::command]
-pub fn register_credential(
+pub async fn register_credential(
     cred_state: State<'_, CredentialStore>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -8405,13 +8597,20 @@ pub fn register_credential(
     let encrypted_pwd = params
         .get("encryptedPassword")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let key_path = params
         .get("privateKeyPath")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
 
-    let credential = match credential_from_encrypted(encrypted_pwd, key_path) {
+    let cred_res =
+        tokio::task::spawn_blocking(move || credential_from_encrypted(&encrypted_pwd, &key_path))
+            .await
+            .map_err(|e| format!("credential task failed: {e}"))?;
+
+    let credential = match cred_res {
         Ok(c) => c,
         // Decrypt failure: nothing is registered (payload-level error, the
         // shape the existing { credId, error } callers already read).
@@ -8886,7 +9085,7 @@ pub async fn sftp_remove(
             Err(m) => return Ok(json!({ "error": m })),
         };
     match panel_sftp_op(&state, tab_id, move |sftp| {
-        let (path, is_dir) = (path.clone(), is_dir);
+        let path = path.clone();
         async move { panel_remove_op(sftp, path, is_dir).await }
     })
     .await
@@ -9365,7 +9564,7 @@ pub fn sftp_cancel_transfer(
 }
 
 #[tauri::command]
-pub fn open_in_explorer(args: Vec<Value>) -> Result<Value, String> {
+pub async fn open_in_explorer(args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let path = params
         .get("path")
@@ -9376,13 +9575,14 @@ pub fn open_in_explorer(args: Vec<Value>) -> Result<Value, String> {
     if path.is_empty() {
         return Ok(json!({ "error": "missing path" }));
     }
-    // Windows: open explorer and select the file
-    if !path.is_empty() {
+    // Windows: open explorer and select the file off the UI thread.
+    let _ = tokio::task::spawn_blocking(move || {
         let _ = std::process::Command::new("explorer")
             .arg("/select,")
             .arg(path)
             .spawn();
-    }
+    })
+    .await;
     Ok(json!({ "ok": true }))
 }
 
@@ -22220,5 +22420,338 @@ mod tests {
             *actions.borrow(),
             vec!["unminimize", "is_visible", "show", "set_focus"]
         );
+    }
+
+    #[test]
+    fn begin_download_update_unlocks_state_during_verification_and_prevents_concurrent_toctou() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let state = Arc::new(parking_lot::Mutex::new(UpdateDlState {
+                attempt: 3,
+                phase: UpdateDlPhase::Ready,
+                tag: "v1.2.6".to_string(),
+                file_name: "ZTerm_1.2.6_x64-setup.exe".to_string(),
+                sha256: "abc123".to_string(),
+                downloaded: 100,
+                total: 100,
+                error: String::new(),
+            }));
+
+            // 1. Lock is NOT held while verify_ready runs; valid file returns AlreadyReady.
+            let state_during = Arc::clone(&state);
+            let res = begin_download_update_on(&state, "v1.2.6", |path, sha| async move {
+                assert!(
+                    path.ends_with("ZTerm_1.2.6_x64-setup.exe") && sha == "abc123",
+                    "verify closure receives snapshotted path and digest"
+                );
+                assert!(
+                    state_during.try_lock().is_some(),
+                    "UpdateDlState mutex must remain unlocked while hashing installer"
+                );
+                true
+            })
+            .await
+            .unwrap();
+            assert!(matches!(res, DownloadStart::AlreadyReady(v) if v["phase"] == "ready"));
+
+            // 2. Failed verification re-enters Downloading with bumped attempt.
+            let res2 = begin_download_update_on(&state, "v1.2.6", |_, _| async { false })
+                .await
+                .unwrap();
+            assert!(matches!(res2, DownloadStart::Started(4)));
+            {
+                let mut st = state.lock();
+                assert_eq!(st.phase, UpdateDlPhase::Downloading);
+                assert_eq!(st.attempt, 4);
+                // Reset back to Ready for concurrency check.
+                st.phase = UpdateDlPhase::Ready;
+                st.file_name = "ZTerm_1.2.6_x64-setup.exe".to_string();
+                st.sha256 = "abc123".to_string();
+            }
+
+            // 3. Concurrent transition to Downloading while verify_ready runs rejects double-download.
+            let state_race = Arc::clone(&state);
+            let err = begin_download_update_on(&state, "v1.2.6", |_, _| async move {
+                let mut st = state_race.lock();
+                st.phase = UpdateDlPhase::Downloading;
+                st.attempt = 5;
+                true
+            })
+            .await
+            .err()
+            .expect("concurrent Downloading transition must be rejected");
+            assert_eq!(err, "update download already in progress");
+
+            // 4. Concurrent Ready state with bumped attempt during verification starts fresh download instead of returning stale Ready.
+            {
+                let mut st = state.lock();
+                st.attempt = 6;
+                st.phase = UpdateDlPhase::Ready;
+                st.tag = "v1.2.6".to_string();
+                st.file_name = "ZTerm_1.2.6_x64-setup.exe".to_string();
+                st.sha256 = "abc123".to_string();
+            }
+            let state_bumped = Arc::clone(&state);
+            let res4 = begin_download_update_on(&state, "v1.2.6", |_, _| async move {
+                state_bumped.lock().attempt = 7;
+                true
+            })
+            .await
+            .unwrap();
+            assert!(matches!(res4, DownloadStart::Started(8)));
+        });
+    }
+
+    #[test]
+    fn key_decision_guard_cleans_up_on_early_drop_and_preserves_newer_live_entries() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let decisions: KeyDecisionMap = Arc::new(Mutex::new(HashMap::new()));
+            let waiting = Arc::new(AtomicBool::new(false));
+
+            // 0. Dropping guard directly before wait() cleans up both decisions and user_waiting.
+            let guard0 = KeyDecisionGuard::register(
+                Arc::clone(&decisions),
+                "ssh_0".to_string(),
+                Arc::clone(&waiting),
+            );
+            assert!(waiting.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(decisions.lock().contains_key("ssh_0"));
+            drop(guard0);
+            assert!(!waiting.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(!decisions.lock().contains_key("ssh_0"));
+
+            // 1. Dropping wait() mid-await removes our closed sender and clears user_waiting.
+            let guard1 = KeyDecisionGuard::register(
+                Arc::clone(&decisions),
+                "ssh_1".to_string(),
+                Arc::clone(&waiting),
+            );
+            assert!(decisions.lock().contains_key("ssh_1"));
+            {
+                let mut fut = std::pin::pin!(guard1.wait());
+                tokio::select! {
+                    biased;
+                    _ = &mut fut => panic!("should still be waiting"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                assert!(waiting.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            assert!(!waiting.load(std::sync::atomic::Ordering::Relaxed));
+            assert!(!decisions.lock().contains_key("ssh_1"));
+
+            // 2. Normal delivery clears user_waiting and returns decision.
+            let guard2 = KeyDecisionGuard::register(
+                Arc::clone(&decisions),
+                "ssh_2".to_string(),
+                Arc::clone(&waiting),
+            );
+            let decisions2 = Arc::clone(&decisions);
+            tokio::spawn(async move {
+                let tx = decisions2.lock().remove("ssh_2").unwrap();
+                let _ = tx.send(HostKeyDecision {
+                    accept: true,
+                    trust: true,
+                });
+            });
+            let dec = guard2.wait().await.expect("decision delivered");
+            assert!(dec.accept && dec.trust);
+            assert!(!waiting.load(std::sync::atomic::Ordering::Relaxed));
+
+            // 3. Dropping guard after another live sender replaced the key leaves the newer entry intact.
+            let guard3 = KeyDecisionGuard::register(
+                Arc::clone(&decisions),
+                "ssh_dup".to_string(),
+                Arc::clone(&waiting),
+            );
+            let (tx_newer, _rx_newer) = oneshot::channel::<HostKeyDecision>();
+            decisions.lock().insert("ssh_dup".to_string(), tx_newer);
+            drop(guard3);
+            assert!(
+                decisions
+                    .lock()
+                    .get("ssh_dup")
+                    .is_some_and(|tx| !tx.is_closed()),
+                "stale guard drop must not evict a newer live sender"
+            );
+        });
+    }
+
+    #[test]
+    fn cancel_pending_and_reject_hostkey_unblocks_by_attempt_or_backend() {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let decisions: KeyDecisionMap = Arc::new(Mutex::new(HashMap::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        pending.lock().insert(
+            "att_1".to_string(),
+            PendingConnection {
+                cancel: Arc::clone(&cancel),
+                backend: "ssh_10".to_string(),
+                size: None,
+            },
+        );
+        let (tx1, mut rx1) = oneshot::channel();
+        decisions.lock().insert("ssh_10".to_string(), tx1);
+
+        // Cancel by empty tabId + attemptId locates backend ssh_10 and rejects its decision.
+        cancel_pending_and_reject_hostkey(&pending, &decisions, "", "att_1");
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(pending.lock().is_empty());
+        assert!(decisions.lock().is_empty());
+        let dec1 = rx1.try_recv().unwrap();
+        assert!(!dec1.accept && !dec1.trust);
+
+        // Cancel by backend when pending entry was already completed still rejects decision.
+        let (tx2, mut rx2) = oneshot::channel();
+        decisions.lock().insert("ssh_11".to_string(), tx2);
+        cancel_pending_and_reject_hostkey(&pending, &decisions, "ssh_11", "");
+        assert!(decisions.lock().is_empty());
+        let dec2 = rx2.try_recv().unwrap();
+        assert!(!dec2.accept && !dec2.trust);
+
+        // Simultaneous non-empty tab_id + attempt_id cancels via Backend once and clears decision cleanly.
+        let cancel_both = Arc::new(AtomicBool::new(false));
+        pending.lock().insert(
+            "att_both".to_string(),
+            PendingConnection {
+                cancel: Arc::clone(&cancel_both),
+                backend: "ssh_12".to_string(),
+                size: None,
+            },
+        );
+        let (tx3, mut rx3) = oneshot::channel();
+        decisions.lock().insert("ssh_12".to_string(), tx3);
+        cancel_pending_and_reject_hostkey(&pending, &decisions, "ssh_12", "att_both");
+        assert!(cancel_both.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(pending.lock().is_empty());
+        assert!(decisions.lock().is_empty());
+        let dec3 = rx3.try_recv().unwrap();
+        assert!(!dec3.accept && !dec3.trust);
+
+        // Empty ids are a no-op.
+        cancel_pending_and_reject_hostkey(&pending, &decisions, "", "");
+
+        // Unified cancel payload includes attemptId alongside tabId & rendererId.
+        let payload = ssh_cancelled_payload("ssh_10", "r_1", "att_1");
+        assert_eq!(payload["cancelled"], true);
+        assert_eq!(payload["tabId"], "ssh_10");
+        assert_eq!(payload["rendererId"], "r_1");
+        assert_eq!(payload["attemptId"], "att_1");
+    }
+
+    #[tokio::test]
+    async fn sftp_panel_op_retries_mutations_once_on_rebuilt_channel() {
+        let dir = config_test_dir("sftp-panel-op-retry");
+        std::fs::write(dir.join("probe.txt"), b"ok").unwrap();
+        let dead = Arc::new(dead_sftp_session(dir.clone()).await);
+        let cached_slot: Arc<Mutex<Option<Arc<russh_sftp::client::SftpSession>>>> =
+            Arc::new(Mutex::new(Some(Arc::clone(&dead))));
+        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reopens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let outcome = run_sftp_op_with_rebuild(
+            Arc::clone(&dead),
+            || {
+                evicted.store(true, std::sync::atomic::Ordering::Relaxed);
+                *cached_slot.lock() = None;
+            },
+            || {
+                let reopens = reopens.clone();
+                let root = dir.clone();
+                let cached_slot = Arc::clone(&cached_slot);
+                async move {
+                    reopens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (s, _failures) = test_sftp_session(root).await;
+                    let s = Arc::new(s);
+                    *cached_slot.lock() = Some(Arc::clone(&s));
+                    Ok::<_, String>(s)
+                }
+            },
+            |sftp| async move { panel_mkdir_op(sftp, "created_after_rebuild".to_string()).await },
+        )
+        .await;
+        assert!(matches!(outcome, SftpOpOutcome::Done((), true)));
+        assert!(evicted.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(reopens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(dir.join("created_after_rebuild").is_dir());
+
+        // Subsequent rename/remove reuse the rebuilt cached channel cleanly without another rebuild.
+        let rebuilt = cached_slot.lock().clone().expect("rebuilt session cached");
+        assert!(!Arc::ptr_eq(&rebuilt, &dead));
+        let renamed = run_sftp_op_with_rebuild(
+            Arc::clone(&rebuilt),
+            || panic!("rebuilt channel must not be evicted"),
+            || async { panic!("rebuilt channel must not reopen again") },
+            |sftp| async move {
+                panel_rename_op(
+                    sftp,
+                    "created_after_rebuild".to_string(),
+                    "renamed_dir".to_string(),
+                )
+                .await
+            },
+        )
+        .await;
+        assert!(matches!(renamed, SftpOpOutcome::Done((), false)));
+        assert!(dir.join("renamed_dir").is_dir());
+
+        let removed = run_sftp_op_with_rebuild(
+            rebuilt,
+            || panic!("rebuilt channel must not be evicted"),
+            || async { panic!("rebuilt channel must not reopen again") },
+            |sftp| async move { panel_remove_op(sftp, "renamed_dir".to_string(), true).await },
+        )
+        .await;
+        assert!(matches!(removed, SftpOpOutcome::Done((), false)));
+        assert!(!dir.join("renamed_dir").exists());
+        assert!(dir.join("probe.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sftp_panel_op_status_failure_never_evicts_or_rebuilds() {
+        let dir = config_test_dir("sftp-panel-op-status-fail");
+        let (sftp, _failures) = test_sftp_session(dir.clone()).await;
+        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reopens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let outcome = run_sftp_op_with_rebuild(
+            Arc::new(sftp),
+            || evicted.store(true, std::sync::atomic::Ordering::Relaxed),
+            || {
+                let reopens = reopens.clone();
+                async move {
+                    reopens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err("must not be called".to_string())
+                }
+            },
+            |s| async move { panel_remove_op(s, "missing.txt".to_string(), false).await },
+        )
+        .await;
+        match outcome {
+            SftpOpOutcome::Failed(msg) => assert!(!msg.is_empty()),
+            _ => panic!("status refusal must surface as Failed"),
+        }
+        assert!(!evicted.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(reopens.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sftp_panel_op_reports_no_channel_when_rebuild_fails() {
+        let dir = config_test_dir("sftp-panel-op-rebuild-fail");
+        let dead = Arc::new(dead_sftp_session(dir.clone()).await);
+        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let outcome = run_sftp_op_with_rebuild(
+            dead,
+            || evicted.store(true, std::sync::atomic::Ordering::Relaxed),
+            || async { Err("SFTP subsystem not enabled on the server".to_string()) },
+            |sftp| async move { panel_remove_op(sftp, "any".to_string(), true).await },
+        )
+        .await;
+        match outcome {
+            SftpOpOutcome::NoChannel(msg) => assert!(msg.contains("subsystem")),
+            _ => panic!("failed rebuild must surface as NoChannel"),
+        }
+        assert!(evicted.load(std::sync::atomic::Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
