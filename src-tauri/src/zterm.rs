@@ -1468,29 +1468,6 @@ pub async fn prepare_execution(
 }
 
 #[tauri::command]
-pub async fn decide_execution(args: Vec<Value>) -> Result<Value, String> {
-    let request = args.first().cloned().unwrap_or(json!({}));
-    let challenge_id = request
-        .get("challengeId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let allow = request
-        .get("allow")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let remember = request
-        .get("remember")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    tokio::task::spawn_blocking(move || {
-        crate::execution_trust::decide(&challenge_id, allow, remember)
-    })
-    .await
-    .unwrap_or_else(|e| Err(format!("execution decide task failed: {e}")))
-}
-
-#[tauri::command]
 pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), String> {
     let request = args.first().cloned().unwrap_or(json!({}));
     let owner = request
@@ -1508,7 +1485,7 @@ pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), St
         .unwrap_or_else(|e| Err(format!("execution cancel task failed: {e}")))?;
     if owner.starts_with("local:") {
         if let Some(request_id) = request_id {
-            let _ = app.emit("pty-created", json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":"启动已取消或授权已失效" }));
+            let _ = app.emit("pty-created", json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":"启动已取消" }));
         }
     }
     Ok(())
@@ -1528,9 +1505,6 @@ pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), St
 // Every path is derived from AccountDirs, which fails closed when neither
 // APPDATA nor HOME names an account profile: the current working directory
 // or a shared temporary location must never become a configuration path.
-
-#[cfg_attr(not(windows), allow(dead_code))]
-const LEGACY_SEED_REVIEW_MARKER: &str = "legacy-seed-review.flag";
 
 /// The per-account directory roots every configuration path is derived from.
 #[derive(Clone, Debug)]
@@ -1634,109 +1608,6 @@ fn anchor_data_dir_pointer(anchor: &std::path::Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Parse the `%APPDATA%\ZTerm\config.json` anchor strictly without mutating it.
-/// Returns `(anchor_json_object, optional_non_empty_data_dir)`. Used both by
-/// `classify_config_trust_from` and `set_data_dir_from_anchor` so strict
-/// pointer validation stays single-sourced.
-fn read_strict_anchor(anchor: &std::path::Path) -> Result<(Value, Option<String>), String> {
-    let anchor_value = match std::fs::read_to_string(anchor) {
-        Ok(content) => match serde_json::from_str::<Value>(&content) {
-            Ok(value) if value.is_object() => value,
-            _ => {
-                return Err(
-                    "the data directory pointer could not be parsed; data directory unchanged"
-                        .into(),
-                )
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
-        Err(error) => {
-            return Err(format!(
-                "the data directory pointer could not be read; data directory unchanged: {error}"
-            ))
-        }
-    };
-    let pointer = match anchor_value.get("dataDir") {
-        None => None,
-        Some(Value::String(path)) if path.is_empty() => None,
-        Some(Value::String(path)) => Some(path.clone()),
-        Some(_) => {
-            return Err(
-                "the data directory pointer is not a path string; data directory unchanged".into(),
-            )
-        }
-    };
-    Ok((anchor_value, pointer))
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn classify_config_trust_from(
-    dirs: Result<&AccountDirs, &str>,
-    known_roaming: Option<&std::path::Path>,
-    known_local: Option<&std::path::Path>,
-    is_debug: bool,
-) -> crate::execution_trust::ConfigTrust {
-    use crate::execution_trust::{path_key, ConfigTrust, ExternalReason};
-    let Ok(dirs) = dirs else {
-        return ConfigTrust::External(ExternalReason::UnverifiedConfig);
-    };
-    let Some(known_roaming) = known_roaming else {
-        return ConfigTrust::External(ExternalReason::UnverifiedConfig);
-    };
-    let anchor = dirs.anchor_config_path();
-    if path_key(&anchor) != path_key(&known_roaming.join("ZTerm").join("config.json")) {
-        return ConfigTrust::External(ExternalReason::CustomDataDir);
-    }
-    let expected_private_dir = if is_debug {
-        known_roaming.join("ZTerm")
-    } else {
-        let Some(known_local) = known_local else {
-            return ConfigTrust::External(ExternalReason::UnverifiedConfig);
-        };
-        if dirs.local_root.as_deref().map(path_key).as_deref()
-            != Some(path_key(known_local).as_str())
-        {
-            return ConfigTrust::External(ExternalReason::UnverifiedConfig);
-        }
-        known_local.join("ZTerm")
-    };
-    let Ok((_, pointer)) = read_strict_anchor(&anchor) else {
-        return ConfigTrust::External(ExternalReason::UnverifiedConfig);
-    };
-    let effective_dir = pointer
-        .map(PathBuf::from)
-        .unwrap_or_else(|| expected_private_dir.clone());
-    if path_key(&effective_dir) != path_key(&expected_private_dir) {
-        return ConfigTrust::External(ExternalReason::CustomDataDir);
-    }
-    match std::fs::symlink_metadata(effective_dir.join(LEGACY_SEED_REVIEW_MARKER)) {
-        Ok(_) => ConfigTrust::External(ExternalReason::LegacySeed),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ConfigTrust::AccountOwned,
-        Err(_) => ConfigTrust::External(ExternalReason::UnverifiedConfig),
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn config_trust_mode() -> crate::execution_trust::ConfigTrust {
-    use winapi::um::knownfolders::{FOLDERID_LocalAppData, FOLDERID_RoamingAppData};
-    let dirs = account_dirs();
-    let known_roaming = crate::execution_trust::known_folder(&FOLDERID_RoamingAppData).ok();
-    let known_local = crate::execution_trust::known_folder(&FOLDERID_LocalAppData).ok();
-    classify_config_trust_from(
-        dirs.as_ref().map_err(String::as_str),
-        known_roaming.as_deref(),
-        known_local.as_deref(),
-        cfg!(debug_assertions),
-    )
-}
-
-#[cfg(not(windows))]
-pub(crate) fn config_trust_mode() -> crate::execution_trust::ConfigTrust {
-    crate::execution_trust::ConfigTrust::External(
-        crate::execution_trust::ExternalReason::UnverifiedConfig,
-    )
-}
-
 /// What the one-time account seed did. `Failed` means nothing was published:
 /// no file was overwritten and config saves stay suppressed until the next
 /// launch retries the seed.
@@ -1828,43 +1699,6 @@ fn seed_account_config(
     outcome
 }
 
-fn open_legacy_seed_marker(marker: &std::path::Path) -> std::io::Result<(std::fs::File, bool)> {
-    #[cfg(windows)]
-    use std::os::windows::fs::OpenOptionsExt;
-    #[cfg(windows)]
-    const SHARE_MODE: u32 =
-        winapi::um::winnt::FILE_SHARE_READ | winapi::um::winnt::FILE_SHARE_WRITE;
-
-    // Hold the marker without FILE_SHARE_DELETE across publish_account_seed so
-    // one failing process can never unlink legacy-seed-review.flag underneath
-    // a concurrent peer publishing the same legacy <exe>/data seed.
-    for _ in 0..8 {
-        let mut create = std::fs::OpenOptions::new();
-        create.write(true).create_new(true);
-        #[cfg(windows)]
-        create.share_mode(SHARE_MODE);
-        match create.open(marker) {
-            Ok(file) => return Ok((file, true)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let mut open = std::fs::OpenOptions::new();
-                open.read(true);
-                #[cfg(windows)]
-                open.share_mode(SHARE_MODE);
-                match open.open(marker) {
-                    Ok(file) => return Ok((file, false)),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(err) => return Err(err),
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        "legacy seed review marker contention exhausted retries",
-    ))
-}
-
 fn seed_account_config_inner(
     anchor: &std::path::Path,
     target_dir: &std::path::Path,
@@ -1886,52 +1720,16 @@ fn seed_account_config_inner(
             return AccountSeed::Failed;
         }
     }
-    let from_legacy = legacy.filter(|path| config_has_content(path));
-    let seed =
-        from_legacy.or_else(|| (anchor != target && config_has_content(anchor)).then_some(anchor));
+    let seed = legacy
+        .filter(|path| config_has_content(path))
+        .or_else(|| (anchor != target && config_has_content(anchor)).then_some(anchor));
     let Some(seed) = seed else {
         return AccountSeed::Skipped;
     };
-    let marker_guard = if from_legacy.is_some() {
-        let marker = target_dir.join(LEGACY_SEED_REVIEW_MARKER);
-        if let Err(error) = std::fs::create_dir_all(target_dir) {
-            eprintln!(
-                "[zterm] create legacy review marker dir {} failed: {error}",
-                target_dir.display()
-            );
-            return AccountSeed::Failed;
-        }
-        match open_legacy_seed_marker(&marker) {
-            Ok((file, created_by_us)) => Some((file, marker, created_by_us)),
-            Err(error) => {
-                eprintln!(
-                    "[zterm] create legacy review marker {} failed: {error}",
-                    marker.display()
-                );
-                return AccountSeed::Failed;
-            }
-        }
-    } else {
-        None
-    };
     match publish_account_seed(seed, target_dir, &target) {
-        Ok(true) => {
-            drop(marker_guard);
-            AccountSeed::Seeded
-        }
-        Ok(false) => {
-            drop(marker_guard);
-            AccountSeed::Skipped
-        }
-        Err(()) => {
-            if let Some((file, marker_path, created_by_us)) = marker_guard {
-                drop(file);
-                if created_by_us && !config_has_content(&target) {
-                    let _ = std::fs::remove_file(marker_path);
-                }
-            }
-            AccountSeed::Failed
-        }
+        Ok(true) => AccountSeed::Seeded,
+        Ok(false) => AccountSeed::Skipped,
+        Err(()) => AccountSeed::Failed,
     }
 }
 
@@ -6806,8 +6604,7 @@ fn path_which(exe: &str) -> Option<String> {
 }
 
 // Read a registry string value (Win32 API, avoids spawning a reg.exe console subprocess that would slow startup)
-// Crate-visible: execution_trust reuses it for the machine-level Git registration lookup.
-pub(crate) fn reg_get_string(
+fn reg_get_string(
     hive: winapi::shared::minwindef::HKEY,
     subkey: &str,
     value: &str,
@@ -6995,13 +6792,34 @@ fn set_data_dir_from_anchor(
 ) -> Value {
     // A migration cannot use startup's tolerant resolver: losing an unreadable
     // custom pointer would authorize copying an unrelated default configuration.
-    let (_anchor_value, pointer) = match read_strict_anchor(anchor) {
-        Ok(parsed) => parsed,
-        Err(error) => return json!({ "error": error, "code": "config-unreadable" }),
+    let anchor_value = match std::fs::read_to_string(anchor) {
+        Ok(content) => match serde_json::from_str::<Value>(&content) {
+            Ok(value) if value.is_object() => value,
+            _ => {
+                return json!({
+                    "error": "the data directory pointer could not be parsed; data directory unchanged",
+                    "code": "config-unreadable"
+                })
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => {
+            return json!({
+                "error": format!("the data directory pointer could not be read; data directory unchanged: {error}"),
+                "code": "config-unreadable"
+            })
+        }
     };
-    let current_path = match pointer {
-        Some(path) => PathBuf::from(path).join("config.json"),
+    let current_path = match anchor_value.get("dataDir") {
         None => default_config_path.to_path_buf(),
+        Some(Value::String(path)) if path.is_empty() => default_config_path.to_path_buf(),
+        Some(Value::String(path)) => PathBuf::from(path).join("config.json"),
+        Some(_) => {
+            return json!({
+                "error": "the data directory pointer is not a path string; data directory unchanged",
+                "code": "config-unreadable"
+            })
+        }
     };
     set_data_dir_from(&current_path, anchor, default_config_path, dir, force)
 }
@@ -8716,7 +8534,6 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
             private_key_path: Some(key_path.to_string()),
             authorization: crate::execution_trust::AuthSource {
                 identity: json!({ "keyPath":key_path, "keyBase":key_base }),
-                rememberable: true,
             },
         });
     }
@@ -8736,10 +8553,7 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
         None
     };
     // Provenance identifies the encrypted source, never the decrypted password.
-    // Legacy plaintext-compatible encodings remain usable but cannot create a
-    // reusable startup grant.
-    let rememberable = encrypted_pwd.is_empty() || encrypted_pwd.starts_with("dpapi:");
-    let source = if rememberable {
+    let source = if encrypted_pwd.is_empty() || encrypted_pwd.starts_with("dpapi:") {
         json!({ "encryptedSource":encrypted_pwd, "keyPath":key_path, "keyBase":String::new() })
     } else {
         json!({ "ephemeral":crate::execution_trust::nonce().map_err(|_| json!({"error":"credential provenance could not be generated"}))?, "keyPath":key_path })
@@ -8747,10 +8561,7 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
     Ok(Credential {
         password,
         private_key_path: None,
-        authorization: crate::execution_trust::AuthSource {
-            identity: source,
-            rememberable,
-        },
+        authorization: crate::execution_trust::AuthSource { identity: source },
     })
 }
 
@@ -20253,7 +20064,7 @@ mod tests {
         let legacy = base64_encode_bytes(plaintext.as_bytes());
         let first = credential_from_encrypted(&legacy, "").unwrap();
         let second = credential_from_encrypted(&legacy, "").unwrap();
-        assert!(!first.authorization.rememberable);
+        assert!(first.authorization.identity.get("ephemeral").is_some());
         assert_ne!(first.authorization.identity, second.authorization.identity);
         let identity = first.authorization.identity.to_string();
         assert!(!identity.contains(plaintext));
@@ -20263,7 +20074,7 @@ mod tests {
             base64_encode_bytes(&dpapi_encrypt(plaintext).unwrap())
         );
         let current = credential_from_encrypted(&encrypted, "").unwrap();
-        assert!(current.authorization.rememberable);
+        assert!(current.authorization.identity.get("ephemeral").is_none());
         assert_eq!(current.authorization.identity["encryptedSource"], encrypted);
         assert!(!current
             .authorization
@@ -20312,7 +20123,6 @@ mod tests {
             .expect("key authentication must not depend on the stored password");
         assert!(cred.password.is_none());
         assert_eq!(cred.private_key_path.as_deref(), Some("C:/keys/id_ed25519"));
-        assert!(cred.authorization.rememberable);
         assert_eq!(
             cred.authorization.identity["keyPath"],
             json!("C:/keys/id_ed25519")
@@ -20329,9 +20139,7 @@ mod tests {
         let legacy_pwd = base64_encode_bytes(b"synthetic-legacy-secret");
         let first = credential_from_encrypted(&legacy_pwd, "C:/keys/id_ed25519").unwrap();
         let second = credential_from_encrypted(&legacy_pwd, "C:/keys/id_ed25519").unwrap();
-        // A remembered grant needs a stable fingerprint: the old ephemeral
-        // identity made every key profile with a legacy password unrememberable.
-        assert!(first.authorization.rememberable);
+        // Key identity stays stable regardless of any stale password blob.
         assert_eq!(first.authorization.identity, second.authorization.identity);
         let identity = first.authorization.identity.to_string();
         assert!(!identity.contains("synthetic-legacy-secret"));
@@ -21355,241 +21163,13 @@ mod tests {
             seed_account_config(&anchor, &target_dir, Some(&legacy_dir.join("config.json"))),
             AccountSeed::Seeded
         );
-        let mut entries: Vec<String> = std::fs::read_dir(&target_dir)
+        let entries: Vec<String> = std::fs::read_dir(&target_dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        entries.sort();
-        // Legacy <exe>/data seeds carry a review marker so execution_trust keeps
-        // cross-boundary confirmation active, while anchor seeds do not. Sibling
-        // credentials and host files never travel.
-        assert_eq!(
-            entries,
-            vec![
-                "config.json".to_string(),
-                LEGACY_SEED_REVIEW_MARKER.to_string(),
-            ]
-        );
+        assert_eq!(entries, vec!["config.json".to_string()]);
         assert!(std::fs::read_to_string(legacy_dir.join("id_ed25519"))
             .is_ok_and(|content| content == "private key fixture"));
-
-        let anchor_only_dir = root.join("users/b/AppData/Local/ZTerm");
-        write_json(&anchor, &json!({ "appearance": { "fontSize": 19 } }));
-        assert_eq!(
-            seed_account_config(&anchor, &anchor_only_dir, None),
-            AccountSeed::Seeded
-        );
-        let anchor_entries: Vec<String> = std::fs::read_dir(&anchor_only_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(anchor_entries, vec!["config.json".to_string()]);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn classify_config_trust_separates_private_account_dir_from_external_and_legacy_dirs() {
-        use crate::execution_trust::{ConfigTrust, ExternalReason};
-        let root = config_test_dir("trust-classify");
-        let known_roaming = root.join("AppData/Roaming");
-        let known_local = root.join("AppData/Local");
-        let private_local = known_local.join("ZTerm");
-        let private_roaming = known_roaming.join("ZTerm");
-        let custom_dir = root.join("External/ZTermData");
-        std::fs::create_dir_all(&private_local).unwrap();
-        std::fs::create_dir_all(&private_roaming).unwrap();
-        std::fs::create_dir_all(&custom_dir).unwrap();
-
-        let real_dirs = account_dirs_from(
-            Some(known_roaming.as_os_str().to_os_string()),
-            Some(known_local.clone()),
-        )
-        .unwrap();
-
-        // Missing anchor or empty dataDir -> AccountOwned (release & debug).
-        assert_eq!(
-            classify_config_trust_from(
-                Ok(&real_dirs),
-                Some(&known_roaming),
-                Some(&known_local),
-                false,
-            ),
-            ConfigTrust::AccountOwned
-        );
-        assert_eq!(
-            classify_config_trust_from(
-                Ok(&real_dirs),
-                Some(&known_roaming),
-                Some(&known_local),
-                true,
-            ),
-            ConfigTrust::AccountOwned
-        );
-
-        // Anchor with empty string or matching private directory -> AccountOwned.
-        write_json(&real_dirs.anchor_config_path(), &json!({ "dataDir": "" }));
-        assert_eq!(
-            classify_config_trust_from(
-                Ok(&real_dirs),
-                Some(&known_roaming),
-                Some(&known_local),
-                false,
-            ),
-            ConfigTrust::AccountOwned
-        );
-        write_json(
-            &real_dirs.anchor_config_path(),
-            &json!({ "dataDir": private_local.to_string_lossy() }),
-        );
-        assert_eq!(
-            classify_config_trust_from(
-                Ok(&real_dirs),
-                Some(&known_roaming),
-                Some(&known_local),
-                false,
-            ),
-            ConfigTrust::AccountOwned
-        );
-
-        // Legacy seed review marker -> External(LegacySeed).
-        std::fs::write(private_local.join(LEGACY_SEED_REVIEW_MARKER), b"").unwrap();
-        assert_eq!(
-            classify_config_trust_from(
-                Ok(&real_dirs),
-                Some(&known_roaming),
-                Some(&known_local),
-                false,
-            ),
-            ConfigTrust::External(ExternalReason::LegacySeed)
-        );
-        std::fs::remove_file(private_local.join(LEGACY_SEED_REVIEW_MARKER)).unwrap();
-
-        // Custom dataDir -> External(CustomDataDir).
-        write_json(
-            &real_dirs.anchor_config_path(),
-            &json!({ "dataDir": custom_dir.to_string_lossy() }),
-        );
-        assert_eq!(
-            classify_config_trust_from(
-                Ok(&real_dirs),
-                Some(&known_roaming),
-                Some(&known_local),
-                false,
-            ),
-            ConfigTrust::External(ExternalReason::CustomDataDir)
-        );
-
-        // Non-string dataDir or corrupt JSON anchor -> External(UnverifiedConfig).
-        write_json(&real_dirs.anchor_config_path(), &json!({ "dataDir": 123 }));
-        assert_eq!(
-            classify_config_trust_from(
-                Ok(&real_dirs),
-                Some(&known_roaming),
-                Some(&known_local),
-                false,
-            ),
-            ConfigTrust::External(ExternalReason::UnverifiedConfig)
-        );
-        std::fs::write(real_dirs.anchor_config_path(), "{corrupt json").unwrap();
-        assert_eq!(
-            classify_config_trust_from(
-                Ok(&real_dirs),
-                Some(&known_roaming),
-                Some(&known_local),
-                false,
-            ),
-            ConfigTrust::External(ExternalReason::UnverifiedConfig)
-        );
-        std::fs::remove_file(real_dirs.anchor_config_path()).unwrap();
-
-        // Spoofed/redirected APPDATA mismatching Known Folder Roaming -> External(CustomDataDir).
-        let spoofed_dirs = account_dirs_from(
-            Some(root.join("SpoofedRoaming").as_os_str().to_os_string()),
-            Some(known_local.clone()),
-        )
-        .unwrap();
-        assert_eq!(
-            classify_config_trust_from(
-                Ok(&spoofed_dirs),
-                Some(&known_roaming),
-                Some(&known_local),
-                false,
-            ),
-            ConfigTrust::External(ExternalReason::CustomDataDir)
-        );
-
-        // Unavailable account dirs or missing Known Folders -> fail closed (UnverifiedConfig).
-        assert_eq!(
-            classify_config_trust_from(
-                Err("no account"),
-                Some(&known_roaming),
-                Some(&known_local),
-                false
-            ),
-            ConfigTrust::External(ExternalReason::UnverifiedConfig)
-        );
-        assert_eq!(
-            classify_config_trust_from(Ok(&real_dirs), None, Some(&known_local), false),
-            ConfigTrust::External(ExternalReason::UnverifiedConfig)
-        );
-        assert_eq!(
-            classify_config_trust_from(Ok(&real_dirs), Some(&known_roaming), None, false),
-            ConfigTrust::External(ExternalReason::UnverifiedConfig)
-        );
-        // Mismatched local_root vs FOLDERID_LocalAppData in release -> fail closed;
-        // debug mode ignores local_root and uses known_roaming even if known_local is absent.
-        let mismatched_local_dirs = account_dirs_from(
-            Some(known_roaming.as_os_str().to_os_string()),
-            Some(root.join("OtherLocal")),
-        )
-        .unwrap();
-        assert_eq!(
-            classify_config_trust_from(
-                Ok(&mismatched_local_dirs),
-                Some(&known_roaming),
-                Some(&known_local),
-                false,
-            ),
-            ConfigTrust::External(ExternalReason::UnverifiedConfig)
-        );
-        assert_eq!(
-            classify_config_trust_from(Ok(&real_dirs), Some(&known_roaming), None, true),
-            ConfigTrust::AccountOwned
-        );
-
-        // Concurrent legacy seed race protection: when a peer holds legacy-seed-review.flag
-        // without FILE_SHARE_DELETE, another process's failing publish cannot unlink it.
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
-        let race_root = root.join("concurrent-legacy-marker");
-        let race_anchor = race_root.join("anchor/config.json");
-        let race_target_dir = race_root.join("target/ZTerm");
-        let race_legacy = race_root.join("install/data/config.json");
-        std::fs::create_dir_all(&race_target_dir).unwrap();
-        write_json(&race_legacy, &json!({ "appearance": { "fontSize": 22 } }));
-        let (peer_handle, peer_created) =
-            open_legacy_seed_marker(&race_target_dir.join(LEGACY_SEED_REVIEW_MARKER)).unwrap();
-        assert!(peer_created);
-        // Simulate a failing sibling publish (target/config.json is a directory) while peer holds marker.
-        std::fs::create_dir(race_target_dir.join("config.json")).unwrap();
-        assert_eq!(
-            seed_account_config(&race_anchor, &race_target_dir, Some(&race_legacy)),
-            AccountSeed::Failed
-        );
-        assert!(
-            race_target_dir.join(LEGACY_SEED_REVIEW_MARKER).exists(),
-            "concurrent peer holding marker prevents another process from unlinking it"
-        );
-        drop(peer_handle);
-        // Single-process failure when marker was created and config.json already landed by a peer keeps marker too.
-        std::fs::remove_dir(race_target_dir.join("config.json")).unwrap();
-        write_json(
-            &race_target_dir.join("config.json"),
-            &json!({ "appearance": { "fontSize": 22 } }),
-        );
-        assert!(config_has_content(&race_target_dir.join("config.json")));
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
-
         std::fs::remove_dir_all(root).unwrap();
     }
 

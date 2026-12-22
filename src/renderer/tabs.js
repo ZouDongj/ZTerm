@@ -268,7 +268,7 @@ function _enqueueSshConnect(profile, token, startDir) {
         );
     }));
     };
-    // Human confirmation precedes the serialized handshake slot and its budget.
+    // Execution-ticket preparation precedes the serialized handshake slot and its budget.
     if (typeof ZTermExecutionTrust !== 'undefined') {
         ZTermExecutionTrust.authorizeSsh(profile, token).then(schedule, error => {
             sshAttempts.onRpcTerminal(token, 'failed', null, String(error?.message || error));
