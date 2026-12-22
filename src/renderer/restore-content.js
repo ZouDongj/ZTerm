@@ -645,8 +645,10 @@ function _applyCaptureResult(tab, next) {
 }
 
 // Mark a tab whose restored history replay ran so the first subsequent
-// captured live output chunk lazily records REPLAY_EPILOGUE's trailing CRLF,
-// keeping multi-round restore offsets accurate without growing idle restarts.
+// captured live output chunk lazily records REPLAY_EPILOGUE (resetting SGR,
+// charsets, scroll region, cursor visibility, and ending with CRLF), keeping
+// multi-round restore offsets and terminal state aligned without growing idle
+// restarts.
 function markTabReplaySeparator(tab) {
     if (!tab || typeof tab !== 'object') return;
     if (typeof tab._contentBuffer === 'string' && tab._contentBuffer.length > 0) {
@@ -671,7 +673,7 @@ function appendTabCapture(tab, chunk, liveCols, liveRows, maxTail = MAX_CONTENT_
                     tab._contentColSegments,
                     tab._contentCols,
                     tab._contentRows,
-                    '\r\n',
+                    REPLAY_EPILOGUE,
                     null,
                     null,
                     maxTail,

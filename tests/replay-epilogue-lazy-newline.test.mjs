@@ -1,8 +1,10 @@
-// Regression tests for lazy REPLAY_EPILOGUE CRLF capture:
-// `REPLAY_EPILOGUE` ends with `\r\n`, which moves the cursor onto a new line
-// visually without previously entering `_contentBuffer`. Capturing `\r\n`
+// Regression tests for lazy REPLAY_EPILOGUE capture:
+// `REPLAY_EPILOGUE` resets SGR, character sets, scroll region, cursor
+// visibility, and ends with `\r\n`, affecting subsequent terminal output
+// without previously entering `_contentBuffer`. Capturing `REPLAY_EPILOGUE`
 // lazily only when the first post-replay live chunk arrives keeps multi-round
-// restores line-aligned (80/80) while idle restarts accumulate zero blank lines.
+// restores line-aligned (80/80) and prevents SGR/charset bleed while idle
+// restarts accumulate zero extra bytes.
 //
 // Exercises REAL vendored src/vendor/xterm.js + REAL restore-content.js,
 // unicode-width.js, tab-serialize.js, terminal.js, tabs.js, ipc.js, settings.js, and main.js.
@@ -21,6 +23,7 @@ const {
     buildReplayPlan,
     clearTabCapture,
     markTabReplaySeparator,
+    REPLAY_EPILOGUE,
     restoreTabCapture,
     serializeTabCapture,
 } = require('../src/renderer/restore-content.js');
@@ -445,10 +448,10 @@ test('80-seed real-xterm multi-round restore (new + legacy saves) matches 80/80 
         const live2Lines = trimTrailingEmpty(bufferLines(tab2.term));
         await h2.ctx.saveConfig();
         const saved2 = clone(h2.savedPayloads[h2.savedPayloads.length - 1]);
-        assert.equal(saved2[0].content, head + '\r\n' + after1 + afterClr);
+        assert.equal(saved2[0].content, head + REPLAY_EPILOGUE + after1 + afterClr);
         assert.deepEqual(saved2[0].contentColSegments, [
             { offset: 0, cols: initCols, rows: initRows },
-            { offset: head.length + 2 + after1.length, cols: 92, rows: 24 },
+            { offset: head.length + REPLAY_EPILOGUE.length + after1.length, cols: 92, rows: 24 },
         ]);
         h2.disposeAll();
 
@@ -485,7 +488,7 @@ test('alt-screen output preserves pending separator, lifecycle clears reset it, 
 
     hAlt.ctx.__emit('pty-output', { tabId: 'local_alt', data: '\x1b[?1049lAFTER_ALT\r\n' });
     assert.equal(tabAlt._replaySeparatorPending, undefined, 'first captured exit chunk flushes separator and disarms flag');
-    assert.equal(tabAlt._contentBuffer, 'prompt$\r\n\x1b[?1049lAFTER_ALT\r\n');
+    assert.equal(tabAlt._contentBuffer, 'prompt$' + REPLAY_EPILOGUE + '\x1b[?1049lAFTER_ALT\r\n');
 
     // 2. Lifecycle clears (clearTabCapture, restoreTabCapture, split entry, saveTerminal restore=false) wipe pending flag
     const directTab = { _contentBuffer: 'old', _contentCols: 80, _contentRows: 24 };
@@ -508,7 +511,7 @@ test('alt-screen output preserves pending separator, lifecycle clears reset it, 
     restoreTabCapture(rehydratedNonEmpty, { content: 'non-empty\r\n', contentCols: 80, contentRows: 24 });
     assert.equal(rehydratedNonEmpty._replaySeparatorPending, undefined, 'restoreTabCapture resets stale flag even on non-empty saves');
 
-    // 3. Head-trim across flushed CRLF (single-geometry and multi-segment) preserves valid segment offsets
+    // 3. Head-trim across flushed REPLAY_EPILOGUE (single-geometry and multi-segment) preserves valid segment offsets
     const trimTab = {};
     restoreTabCapture(trimTab, {
         content: 'AAAAAA\r\nBBBBBB',
@@ -516,9 +519,10 @@ test('alt-screen output preserves pending separator, lifecycle clears reset it, 
         contentRows: 24,
     });
     markTabReplaySeparator(trimTab);
-    appendTabCapture(trimTab, 'CCCCCC', 80, 24, 15);
+    const singleMaxTail = ('BBBBBB' + REPLAY_EPILOGUE + 'CCCCCC').length + 2;
+    appendTabCapture(trimTab, 'CCCCCC', 80, 24, singleMaxTail);
     assert.equal(trimTab._replaySeparatorPending, undefined);
-    assert.equal(trimTab._contentBuffer, 'BBBBBB\r\nCCCCCC');
+    assert.equal(trimTab._contentBuffer, 'BBBBBB' + REPLAY_EPILOGUE + 'CCCCCC');
     assert.deepEqual(trimTab._contentColSegments, [{ offset: 0, cols: 80, rows: 24 }]);
     const ser = serializeTabCapture(trimTab, { restoreEnabled: true });
     assert.equal('contentColSegments' in ser, false, 'single-geometry remains compact after separator flush');
@@ -534,12 +538,13 @@ test('alt-screen output preserves pending separator, lifecycle clears reset it, 
         ],
     });
     markTabReplaySeparator(multiTrimTab);
-    appendTabCapture(multiTrimTab, 'NEW_90', 90, 26, 22);
+    const multiMaxTail = ('ABCDEF\r\nGHIJKL' + REPLAY_EPILOGUE + 'NEW_90').length + 2;
+    appendTabCapture(multiTrimTab, 'NEW_90', 90, 26, multiMaxTail);
     assert.equal(multiTrimTab._replaySeparatorPending, undefined);
-    assert.equal(multiTrimTab._contentBuffer, 'ABCDEF\r\nGHIJKL\r\nNEW_90');
+    assert.equal(multiTrimTab._contentBuffer, 'ABCDEF\r\nGHIJKL' + REPLAY_EPILOGUE + 'NEW_90');
     assert.deepEqual(multiTrimTab._contentColSegments, [
         { offset: 0, cols: 100, rows: 30 },
-        { offset: 'ABCDEF\r\nGHIJKL\r\n'.length, cols: 90, rows: 26 },
+        { offset: ('ABCDEF\r\nGHIJKL' + REPLAY_EPILOGUE).length, cols: 90, rows: 26 },
     ]);
 
     // 4. Split entry and saveTerminal(restoreLocalContent=false) symmetry in real VM
@@ -563,4 +568,113 @@ test('alt-screen output preserves pending separator, lifecycle clears reset it, 
     symTab._replaySeparatorPending = true;
     hSym.ctx.TabManager.addPaneRelativeTo(symTab, 'r');
     assert.equal(symTab._replaySeparatorPending, undefined, 'split entry clears _replaySeparatorPending');
+});
+
+test('multi-round restore prevents SGR color/bold bleed and DEC Special Graphics charset corruption across restarts', async t => {
+    const inspectRow = (term, prefix) => {
+        const buf = term.buffer.active;
+        for (let y = 0; y < buf.length; y++) {
+            const line = buf.getLine(y);
+            if (!line) continue;
+            const text = line.translateToString(true);
+            if (text.startsWith(prefix)) {
+                const cell = line.getCell(0);
+                return {
+                    found: true,
+                    text,
+                    bold: cell.isBold() !== 0,
+                    fgDefault: cell.isFgDefault(),
+                };
+            }
+        }
+        return { found: false };
+    };
+
+    // 1. Unclosed SGR (\x1b[1;31m) in Round 1 must not bleed onto Round 2 post-restore output after Restore #2
+    {
+        const sgrHead = 'ok_line\r\n\x1b[1;31mRED_UNCLOSED';
+        const h1 = createRestoreHarness({ viewportCols: 80, viewportRows: 24 });
+        const h2 = createRestoreHarness({ viewportCols: 80, viewportRows: 24 });
+        t.after(() => { h1.disposeAll(); h2.disposeAll(); });
+
+        await h1.restoreLastTabs([{
+            name: 'SGR', type: 'local', command: 'bash.exe', args: [],
+            content: sgrHead, contentCols: 80, contentRows: 24,
+        }]);
+        const t1 = h1.ctx.TabManager.tabs[0];
+        h1.ctx.wireTerminal(t1, 'local_sgr_1');
+        await settleReplay(t1.term);
+        h1.ctx.__tq.advance(50);
+        await settleReplay(t1.term);
+        h1.ctx.__emit('pty-output', { tabId: 'local_sgr_1', data: 'PLAIN_AFTER_SGR\r\n' });
+        await settleReplay(t1.term);
+        const liveSgr = inspectRow(t1.term, 'PLAIN_AFTER_SGR');
+        assert.deepEqual(liveSgr, { found: true, text: 'PLAIN_AFTER_SGR', bold: false, fgDefault: true });
+        await h1.ctx.saveConfig();
+        const saved = clone(h1.savedPayloads[h1.savedPayloads.length - 1]);
+        h1.disposeAll();
+
+        await h2.restoreLastTabs(saved);
+        const t2 = h2.ctx.TabManager.tabs[0];
+        h2.ctx.wireTerminal(t2, 'local_sgr_2');
+        await settleReplay(t2.term);
+        h2.ctx.__tq.advance(50);
+        await settleReplay(t2.term);
+        const restSgr = inspectRow(t2.term, 'PLAIN_AFTER_SGR');
+        assert.deepEqual(restSgr, { found: true, text: 'PLAIN_AFTER_SGR', bold: false, fgDefault: true }, 'full REPLAY_EPILOGUE resets SGR so Round 2 text is unstyled after Restore #2');
+        h2.disposeAll();
+
+        // RED control: saving only '\r\n' instead of REPLAY_EPILOGUE bleeds bold/red SGR into Restore #2
+        const staleTerm = new BundledTerminal({ cols: 80, rows: 24, allowProposedApi: true });
+        await writeAsync(staleTerm, buildReplayPlan({
+            content: sgrHead + '\r\nPLAIN_AFTER_SGR\r\n', savedCols: 80, savedRows: 24, viewportCols: 80, viewportRows: 24,
+        }).segments[0].text);
+        const bled = inspectRow(staleTerm, 'PLAIN_AFTER_SGR');
+        staleTerm.dispose();
+        assert.equal(bled.found && bled.bold && !bled.fgDefault, true, 'RED control confirms plain CRLF separator bleeds SGR');
+    }
+
+    // 2. Unclosed DEC Special Graphics charset (\x1b(0) in Round 1 must not garble Round 2 ASCII into box-drawing glyphs
+    {
+        const decHead = 'head_line\r\n\x1b(0lqqk';
+        const h1 = createRestoreHarness({ viewportCols: 80, viewportRows: 24 });
+        const h2 = createRestoreHarness({ viewportCols: 80, viewportRows: 24 });
+        t.after(() => { h1.disposeAll(); h2.disposeAll(); });
+
+        await h1.restoreLastTabs([{
+            name: 'Charset', type: 'local', command: 'bash.exe', args: [],
+            content: decHead, contentCols: 80, contentRows: 24,
+        }]);
+        const t1 = h1.ctx.TabManager.tabs[0];
+        h1.ctx.wireTerminal(t1, 'local_dec_1');
+        await settleReplay(t1.term);
+        h1.ctx.__tq.advance(50);
+        await settleReplay(t1.term);
+        h1.ctx.__emit('pty-output', { tabId: 'local_dec_1', data: 'new 1 qxk\r\n' });
+        await settleReplay(t1.term);
+        const liveDec = inspectRow(t1.term, 'new 1 qxk');
+        assert.equal(liveDec.found, true, 'live Round 2 prints uncorrupted ASCII after REPLAY_EPILOGUE');
+        await h1.ctx.saveConfig();
+        const saved = clone(h1.savedPayloads[h1.savedPayloads.length - 1]);
+        h1.disposeAll();
+
+        await h2.restoreLastTabs(saved);
+        const t2 = h2.ctx.TabManager.tabs[0];
+        h2.ctx.wireTerminal(t2, 'local_dec_2');
+        await settleReplay(t2.term);
+        h2.ctx.__tq.advance(50);
+        await settleReplay(t2.term);
+        const restDec = trimTrailingEmpty(bufferLines(t2.term));
+        assert.equal(restDec.includes('new 1 qxk'), true, `full REPLAY_EPILOGUE resets G0 charset so Round 2 ASCII survives Restore #2, got: ${JSON.stringify(restDec)}`);
+        h2.disposeAll();
+
+        // RED control: saving only '\r\n' instead of REPLAY_EPILOGUE turns 'new 1 qxk' into box-drawing glyphs
+        const brokenTerm = new BundledTerminal({ cols: 80, rows: 24, allowProposedApi: true });
+        await writeAsync(brokenTerm, buildReplayPlan({
+            content: decHead + '\r\nnew 1 qxk\r\n', savedCols: 80, savedRows: 24, viewportCols: 80, viewportRows: 24,
+        }).segments[0].text);
+        const brokenLines = trimTrailingEmpty(bufferLines(brokenTerm));
+        brokenTerm.dispose();
+        assert.equal(brokenLines.includes('new 1 qxk'), false, 'RED control confirms plain CRLF separator garbles Round 2 ASCII under G0 DEC charset');
+    }
 });
