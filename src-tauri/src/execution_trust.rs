@@ -35,13 +35,29 @@ impl AuthSource {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalReason {
+    CustomDataDir,
+    LegacySeed,
+    UnverifiedConfig,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigTrust {
+    AccountOwned,
+    External(ExternalReason),
+}
+
 #[derive(Clone)]
 struct Context {
+    trust: ConfigTrust,
     store: PathBuf,
     default_cwd: PathBuf,
     system: PathBuf,
     git_bash: Vec<PathBuf>,
     git_registered: Vec<PathBuf>,
+    pwsh_builtin: Vec<PathBuf>,
+    pwsh_registered: Vec<PathBuf>,
     current: PathBuf,
     search: Vec<PathBuf>,
     elevated: bool,
@@ -78,7 +94,9 @@ struct Record {
     descriptor: Value,
     description: String,
     auth: AuthSource,
-    safe_builtin: bool,
+    auto_trusted: bool,
+    pin_before_launch: bool,
+    account_owned: bool,
     rememberable: bool,
     expires: Instant,
 }
@@ -280,27 +298,206 @@ pub(crate) fn known_folder(id: &winapi::shared::guiddef::GUID) -> Result<PathBuf
     Ok(path)
 }
 
-fn git_bash_paths() -> Vec<PathBuf> {
+#[cfg_attr(not(windows), allow(dead_code))]
+fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths
+        .iter()
+        .any(|existing| path_key(existing) == path_key(&path))
+    {
+        paths.push(path);
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn program_files_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for variable in ["ProgramFiles", "ProgramW6432"] {
         if let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
-            roots.push(PathBuf::from(value));
+            push_unique_path(&mut roots, PathBuf::from(value));
         }
     }
     if roots.is_empty() {
         roots.push(PathBuf::from(r"C:\Program Files"));
     }
     if let Some(value) = std::env::var_os("ProgramFiles(x86)").filter(|value| !value.is_empty()) {
-        roots.push(PathBuf::from(value));
+        push_unique_path(&mut roots, PathBuf::from(value));
     }
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for root in roots {
-        let path = root.join("Git/bin/bash.exe");
-        if !paths
-            .iter()
-            .any(|existing| path_key(existing) == path_key(&path))
+    roots
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn git_bash_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for root in program_files_roots() {
+        push_unique_path(&mut paths, root.join("Git/bin/bash.exe"));
+    }
+    paths
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn pwsh_builtin_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for root in program_files_roots() {
+        push_unique_path(&mut paths, root.join("PowerShell/7/pwsh.exe"));
+    }
+    paths
+}
+
+#[cfg(any(windows, test))]
+fn parse_pwsh_drive_path(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    if unquoted.is_empty() || unquoted.contains('\0') || unquoted.contains('"') {
+        return None;
+    }
+    let clean = dos_path(unquoted).ok()?;
+    let bytes = clean.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return None;
+    }
+    Some(clean)
+}
+
+#[cfg(any(windows, test))]
+fn parse_pwsh_install_root(raw: &str) -> Option<PathBuf> {
+    let clean = parse_pwsh_drive_path(raw)?.trim_end_matches(['\\', '/']);
+    if clean.len() < 3 {
+        return None;
+    }
+    Some(Path::new(clean).join("pwsh.exe"))
+}
+
+#[cfg(any(windows, test))]
+fn parse_app_paths_pwsh(raw: &str) -> Option<PathBuf> {
+    let clean = parse_pwsh_drive_path(raw)?;
+    if clean.ends_with(['\\', '/']) {
+        return None;
+    }
+    if !clean
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("pwsh.exe"))
+    {
+        return None;
+    }
+    Some(PathBuf::from(clean))
+}
+
+#[cfg(windows)]
+struct RegKey(winapi::shared::minwindef::HKEY);
+
+#[cfg(windows)]
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        unsafe {
+            winapi::um::winreg::RegCloseKey(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn reg_open_hklm(subkey: &str, sam: winapi::um::winnt::ACCESS_MASK) -> Option<RegKey> {
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::winreg::{RegOpenKeyExW, HKEY_LOCAL_MACHINE};
+    let subkey_wide: Vec<u16> = std::ffi::OsStr::new(subkey)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut handle = std::ptr::null_mut();
+    let ret = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_wide.as_ptr(),
+            0,
+            sam,
+            &mut handle,
+        )
+    };
+    if ret == 0 && !handle.is_null() {
+        Some(RegKey(handle))
+    } else {
+        None
+    }
+}
+
+// Machine-level PowerShell 7 registrations (HKLM only, across 64-bit and 32-bit
+// views): official MSI/installer entries record InstalledVersions roots or
+// App Paths\pwsh.exe so custom-drive machine installs can be remembered under
+// v2 digest-pinned grants without granting HKCU or PATH copies.
+#[cfg(windows)]
+fn pwsh_registered_paths() -> Vec<PathBuf> {
+    use winapi::shared::winerror::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use winapi::um::winnt::{KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+    use winapi::um::winreg::RegEnumKeyExW;
+    let mut paths = Vec::new();
+    for sam in [KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY] {
+        if let Some(parent) =
+            reg_open_hklm(r"SOFTWARE\Microsoft\PowerShellCore\InstalledVersions", sam)
         {
-            paths.push(path);
+            let mut index = 0u32;
+            loop {
+                let mut name = [0u16; 260];
+                let mut name_len = name.len() as u32;
+                let ret = unsafe {
+                    RegEnumKeyExW(
+                        parent.0,
+                        index,
+                        name.as_mut_ptr(),
+                        &mut name_len,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                index = index.saturating_add(1);
+                if ret as i32 == ERROR_NO_MORE_ITEMS as i32 {
+                    break;
+                }
+                if ret as i32 == ERROR_MORE_DATA as i32 {
+                    continue;
+                }
+                if ret as i32 != ERROR_SUCCESS as i32
+                    || name_len == 0
+                    || name_len as usize >= name.len()
+                {
+                    break;
+                }
+                let Ok(subkey_name) = String::from_utf16(&name[..name_len as usize]) else {
+                    continue;
+                };
+                if subkey_name.contains('\0') {
+                    continue;
+                }
+                let resolved =
+                    crate::zterm::reg_get_string(parent.0, &subkey_name, "InstallLocation")
+                        .and_then(|val| parse_pwsh_install_root(&val))
+                        .or_else(|| {
+                            crate::zterm::reg_get_string(parent.0, &subkey_name, "InstallDir")
+                                .and_then(|val| parse_pwsh_install_root(&val))
+                        });
+                if let Some(candidate) = resolved {
+                    push_unique_path(&mut paths, candidate);
+                }
+            }
+        }
+        if let Some(app_key) = reg_open_hklm(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\pwsh.exe",
+            sam,
+        ) {
+            if let Some(candidate) = crate::zterm::reg_get_string(app_key.0, "", "")
+                .as_deref()
+                .and_then(parse_app_paths_pwsh)
+            {
+                push_unique_path(&mut paths, candidate);
+            }
         }
     }
     paths
@@ -321,13 +518,7 @@ fn git_registered_paths() -> Vec<PathBuf> {
     {
         let root = root.trim_end_matches('\\');
         if !root.is_empty() && !root.contains('\0') {
-            let path = PathBuf::from(format!("{root}\\bin\\bash.exe"));
-            if !paths
-                .iter()
-                .any(|existing| path_key(existing) == path_key(&path))
-            {
-                paths.push(path);
-            }
+            push_unique_path(&mut paths, PathBuf::from(format!("{root}\\bin\\bash.exe")));
         }
     }
     paths
@@ -372,6 +563,7 @@ fn context() -> Result<Context, String> {
         return Err("Windows system directory is unavailable".into());
     }
     Ok(Context {
+        trust: crate::zterm::config_trust_mode(),
         store: select_store(crate::background_e2e::execution_grant_store(), || {
             Ok(known_folder(&FOLDERID_LocalAppData)?
                 .join("ZTerm")
@@ -381,6 +573,8 @@ fn context() -> Result<Context, String> {
         system: PathBuf::from(String::from_utf16_lossy(&system[..len])),
         git_bash: git_bash_paths(),
         git_registered: git_registered_paths(),
+        pwsh_builtin: pwsh_builtin_paths(),
+        pwsh_registered: pwsh_registered_paths(),
         current: std::env::current_dir().map_err(|_| "current directory is unavailable")?,
         search: std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect(),
         elevated: elevation.TokenIsElevated != 0,
@@ -595,7 +789,7 @@ fn canonical_local(path: &Path, directory: bool) -> Result<PathBuf, String> {
     Ok(pin_local(path, directory, false, false)?.path)
 }
 
-fn path_key(path: &Path) -> String {
+pub(crate) fn path_key(path: &Path) -> String {
     path.to_string_lossy()
         .trim_start_matches(r"\\?\")
         .replace('/', "\\")
@@ -650,43 +844,201 @@ fn clean_original(payload: &Value) -> Value {
     value
 }
 
-fn make_record(
+fn parse_shell_args(original: &Value) -> Result<Vec<String>, String> {
+    let shell_args = match original.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(args)) => args
+            .iter()
+            .map(|arg| {
+                arg.as_str()
+                    .map(str::to_owned)
+                    .ok_or("startup arguments must be strings")
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err("startup arguments must be an array".into()),
+    };
+    if shell_args.iter().any(|arg| arg.contains('\0'))
+        || shell_args.iter().map(String::len).sum::<usize>() > 32768
+    {
+        return Err("startup arguments are invalid or too long".into());
+    }
+    Ok(shell_args)
+}
+
+fn parse_ssh_identity(original: &Value) -> Result<(String, String, u16, Value), String> {
+    let host = original
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let username = original
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if host.is_empty() || username.is_empty() || host.contains('\0') || username.contains('\0') {
+        return Err("SSH startup requires a host and username".into());
+    }
+    let port = crate::zterm::parse_ssh_port(original)?;
+    let scripts = original.get("loginScripts").cloned().unwrap_or(json!([]));
+    if !scripts.is_array() || scripts.as_array().unwrap().len() > 128 {
+        return Err("invalid SSH startup scripts".into());
+    }
+    Ok((host.into(), username.into(), port, scripts))
+}
+
+// Match full argument lists only: passing extra operands to `wsl.exe` executes
+// an arbitrary Linux command rather than just opening an interactive shell.
+fn harmless_wsl_args(args: &[String]) -> bool {
+    match args {
+        [] => true,
+        [single] => single == "~",
+        [flag, distro] => {
+            (flag == "-d" || flag == "--distribution")
+                && !distro.is_empty()
+                && !distro.starts_with('-')
+        }
+        _ => false,
+    }
+}
+
+fn external_header(trust: ConfigTrust, elevated: bool, ssh: bool) -> &'static str {
+    if elevated {
+        if ssh {
+            "管理员权限运行下的连接配置需要确认。"
+        } else {
+            "管理员权限运行下的启动配置需要确认。"
+        }
+    } else if trust == ConfigTrust::External(ExternalReason::LegacySeed) {
+        if ssh {
+            "从旧版共享目录迁移的连接配置需要本账户确认。"
+        } else {
+            "从旧版共享目录迁移的启动配置需要本账户确认。"
+        }
+    } else if ssh {
+        "外部或自定义目录中的连接配置需要本账户确认。"
+    } else {
+        "外部或自定义目录中的启动配置需要本账户确认。"
+    }
+}
+
+fn make_account_owned_record(
     kind: &str,
     owner: &str,
-    payload: &Value,
+    original: Value,
+    mut frozen: Value,
     auth: AuthSource,
     context: &Context,
 ) -> Result<Record, String> {
-    if !owner.starts_with(&format!("{kind}:"))
-        || owner.len() > 256
-        || payload.to_string().len() > 262144
-    {
-        return Err("invalid startup request".into());
-    }
-    let original = clean_original(payload);
-    let mut frozen = original.clone();
-    let (descriptor, description, safe_builtin, standard_git) = if kind == "local" {
+    let descriptor = if kind == "local" {
+        let shell = match original.get("shell") {
+            None | Some(Value::Null) => "powershell.exe",
+            Some(Value::String(value)) if !value.is_empty() && !value.contains('\0') => {
+                value.as_str()
+            }
+            _ => return Err("startup path is empty or invalid".into()),
+        };
+        let shell_args = parse_shell_args(&original)?;
+        let cwd_text = match original.get("cwd") {
+            None | Some(Value::Null) => context.default_cwd.to_string_lossy().into_owned(),
+            Some(Value::String(path)) if path.is_empty() => {
+                context.default_cwd.to_string_lossy().into_owned()
+            }
+            Some(Value::String(path)) => {
+                if path.contains('\0') {
+                    return Err("startup path contains a null character".into());
+                }
+                path.clone()
+            }
+            Some(_) => return Err("startup path is empty or invalid".into()),
+        };
+        let program_text = match shell.to_ascii_lowercase().as_str() {
+            "powershell" | "powershell.exe" => context
+                .system
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+                .to_string_lossy()
+                .into_owned(),
+            "cmd" | "cmd.exe" => context
+                .system
+                .join("cmd.exe")
+                .to_string_lossy()
+                .into_owned(),
+            _ => shell.to_owned(),
+        };
+        frozen["shell"] = json!(program_text);
+        frozen["args"] = json!(shell_args);
+        frozen["cwd"] = json!(cwd_text);
+        json!({
+            "version": 2,
+            "kind": "local",
+            "scope": "account",
+            "shell": program_text,
+            "args": shell_args,
+            "cwd": cwd_text,
+            "elevated": false,
+        })
+    } else if kind == "ssh" {
+        let (host, username, port, scripts) = parse_ssh_identity(&original)?;
+        if let Some(key) = auth
+            .identity
+            .get("keyPath")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+        {
+            if key.contains('\0') {
+                return Err("startup path contains a null character".into());
+            }
+        }
+        frozen["host"] = json!(host);
+        frozen["username"] = json!(username);
+        frozen["port"] = json!(port);
+        json!({
+            "version": 2,
+            "kind": "ssh",
+            "scope": "account",
+            "host": host.to_lowercase(),
+            "port": port,
+            "username": username,
+            "scripts": scripts,
+            "followCwd": original.get("followCwd").and_then(Value::as_bool).unwrap_or(false),
+            "auth": auth.identity,
+            "elevated": false,
+        })
+    } else {
+        return Err("unknown startup kind".into());
+    };
+    Ok(Record {
+        owner: owner.into(),
+        kind: kind.into(),
+        original,
+        frozen,
+        descriptor,
+        description: String::new(),
+        auth,
+        auto_trusted: true,
+        pin_before_launch: false,
+        account_owned: true,
+        rememberable: false,
+        expires: Instant::now() + LIFETIME,
+    })
+}
+
+fn make_external_record(
+    kind: &str,
+    owner: &str,
+    original: Value,
+    mut frozen: Value,
+    auth: AuthSource,
+    context: &Context,
+) -> Result<Record, String> {
+    let (descriptor, description, safe_builtin, rememberable_local) = if kind == "local" {
         let shell = original
             .get("shell")
             .and_then(Value::as_str)
             .unwrap_or("powershell.exe");
-        let shell_args = match original.get("args") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(args)) => args
-                .iter()
-                .map(|arg| {
-                    arg.as_str()
-                        .map(str::to_owned)
-                        .ok_or("startup arguments must be strings")
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            _ => return Err("startup arguments must be an array".into()),
-        };
-        if shell_args.iter().any(|arg| arg.contains('\0'))
-            || shell_args.iter().map(String::len).sum::<usize>() > 32768
-        {
-            return Err("startup arguments are invalid or too long".into());
-        }
+        let shell_args = parse_shell_args(&original)?;
         let cwd = match original
             .get("cwd")
             .and_then(Value::as_str)
@@ -716,37 +1068,53 @@ fn make_record(
         let is_powershell = path_key(&program)
             == path_key(&context.system.join("WindowsPowerShell/v1.0/powershell.exe"));
         let is_cmd = path_key(&program) == path_key(&context.system.join("cmd.exe"));
+        let is_system_wsl = path_key(&program) == path_key(&context.system.join("wsl.exe"));
+        let is_pwsh_builtin = context
+            .pwsh_builtin
+            .iter()
+            .any(|path| path_key(&program) == path_key(path));
         let is_git_bash = context
             .git_bash
             .iter()
             .any(|path| path_key(&program) == path_key(path));
-        let harmless_system_args = shell_args.iter().all(|arg| {
-            let arg = arg.to_ascii_lowercase();
-            (is_powershell && ["-noprofile", "-nologo", "-noexit"].contains(&arg.as_str()))
-                || (is_cmd && ["/d", "/q"].contains(&arg.as_str()))
-        });
-        let harmless_git_args = shell_args
+        let is_registered_pwsh = context
+            .pwsh_registered
             .iter()
-            .all(|arg| ["-i", "-l", "--login", "-il", "-li"].contains(&arg.as_str()));
-        let default_cwd = path_key(&cwd) == path_key(&context.default_cwd);
-        let safe = (((is_powershell || is_cmd) && harmless_system_args)
-            || (is_git_bash && harmless_git_args))
-            && default_cwd;
-        // A machine-registered Git bash (installer record under HKLM, whatever
-        // drive it installed to) with harmless arguments and the default cwd is
-        // a standard shell the account may consent to once. It is never a
-        // silent safe_builtin — the install root is not guaranteed to be
-        // admin-only writable — so the descriptor keeps the image digest and
-        // every remembered start re-runs the pre-launch hash check.
+            .any(|path| path_key(&program) == path_key(path));
         let is_registered_git = context
             .git_registered
             .iter()
             .any(|path| path_key(&program) == path_key(path));
-        let standard_git = !safe && is_registered_git && harmless_git_args && default_cwd;
-        // Descriptor version 2 is the standard-git consent domain only: it can
-        // never match a v1 local fingerprint an older build remembered, while
-        // safe_builtin and every other descriptor keep version 1.
-        let descriptor_version = if standard_git { 2 } else { 1 };
+        let harmless_ps_args = shell_args.iter().all(|arg| {
+            let arg = arg.to_ascii_lowercase();
+            ["-noprofile", "-nologo", "-noexit"].contains(&arg.as_str())
+        });
+        let harmless_cmd_args = shell_args
+            .iter()
+            .all(|arg| ["/d", "/q"].contains(&arg.to_ascii_lowercase().as_str()));
+        let harmless_git_args = shell_args
+            .iter()
+            .all(|arg| ["-i", "-l", "--login", "-il", "-li"].contains(&arg.as_str()));
+        let builtin_shell_harmless = ((is_powershell || is_pwsh_builtin) && harmless_ps_args)
+            || (is_cmd && harmless_cmd_args)
+            || (is_git_bash && harmless_git_args);
+        let registered_shell_harmless =
+            (is_registered_pwsh && harmless_ps_args) || (is_registered_git && harmless_git_args);
+        let default_cwd = path_key(&cwd) == path_key(&context.default_cwd);
+        // Only non-elevated built-in shells in their ProgramFiles/System32
+        // location AND starting in default_cwd bypass confirmation silently.
+        // Non-default cwd, HKLM-registered installs, and System32 wsl.exe
+        // prompt once and may be remembered under v2 digest- and cwd-bound
+        // grants. Elevated launches always prompt once without persistence.
+        let safe = builtin_shell_harmless && default_cwd && !context.elevated;
+        let standard_local = !safe
+            && (builtin_shell_harmless
+                || registered_shell_harmless
+                || (is_system_wsl && harmless_wsl_args(&shell_args)));
+        // Descriptor version 2 is the standard-local consent domain: custom
+        // cwd, HKLM-registered shells, and System32 wsl.exe pin exact SHA-256
+        // image + cwd, and can never match an older v1 local grant.
+        let descriptor_version = if standard_local { 2 } else { 1 };
         let digest = if safe {
             None
         } else {
@@ -760,8 +1128,9 @@ fn make_record(
         frozen["shell"] = json!(program.to_string_lossy());
         frozen["args"] = json!(shell_args);
         frozen["cwd"] = json!(cwd.to_string_lossy());
+        let header = external_header(context.trust, context.elevated, false);
         let mut description = format!(
-            "共享启动配置需要本账户确认。\n程序：{}\n参数：{}\n目录：{}{}",
+            "{header}\n程序：{}\n参数：{}\n目录：{}{}",
             quoted(&program.to_string_lossy()),
             shell_args
                 .iter()
@@ -771,37 +1140,23 @@ fn make_record(
             quoted(&cwd.to_string_lossy()),
             if context.elevated {
                 "\n将以管理员权限运行；授权仅限本次。"
-            } else if safe || standard_git {
+            } else if safe || standard_local {
                 "\n如需以后自动启动，可选择记住此配置；更改后会再次确认。"
             } else {
                 ""
             }
         );
-        if !safe && !standard_git {
-            description.push_str("\n自定义本地启动的授权仅限本次；标准 shell 可直接启动，Git Bash 首次确认后可记住，SSH 连接可记住授权。");
+        if !context.elevated && !safe && !standard_local {
+            description.push_str("\n自定义本地启动的授权仅限本次；外部或共享配置中仅标准 shell、自定义目录或已注册的 PowerShell / Git Bash / WSL 首次确认后可记住，SSH 连接可记住授权。");
         }
         (
             json!({"version":descriptor_version,"kind":"local","program":path_key(&program),"image":digest,"args":shell_args,"cwd":path_key(&cwd),"elevated":context.elevated}),
             description,
             safe,
-            standard_git,
+            standard_local,
         )
     } else if kind == "ssh" {
-        let host = original
-            .get("host")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let username = original
-            .get("username")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if host.is_empty() || username.is_empty() || host.contains('\0') || username.contains('\0')
-        {
-            return Err("SSH startup requires a host and username".into());
-        }
-        let port = crate::zterm::parse_ssh_port(&original)?;
+        let (host, username, port, scripts) = parse_ssh_identity(&original)?;
         if let Some(key) = auth
             .identity
             .get("keyPath")
@@ -809,10 +1164,6 @@ fn make_record(
             .filter(|key| !key.is_empty())
         {
             local_path(key, &context.current)?;
-        }
-        let scripts = original.get("loginScripts").cloned().unwrap_or(json!([]));
-        if !scripts.is_array() || scripts.as_array().unwrap().len() > 128 {
-            return Err("invalid SSH startup scripts".into());
         }
         let script_text = scripts
             .as_array()
@@ -850,11 +1201,39 @@ fn make_record(
         frozen["host"] = json!(host);
         frozen["username"] = json!(username);
         frozen["port"] = json!(port);
-        let description = format!("共享连接配置需要本账户确认。\n地址：{}:{}\n用户：{}\n密钥路径：{}\n目录跟随：{}\n登录脚本：{}{}{}",
-            quoted(host), port, quoted(username), quoted(auth.identity.get("keyPath").and_then(Value::as_str).unwrap_or("无")),
-            if original.get("followCwd").and_then(Value::as_bool).unwrap_or(false) { "开启" } else { "关闭" }, scripts.as_array().unwrap().len(),
-            if script_text.is_empty() { String::new() } else { format!("\n{script_text}") },
-            if context.elevated || !auth.rememberable { "\n此授权仅限本次；密码和私钥内容不会显示或保存到授权记录。" } else { "\n可选择记住此连接及启动脚本；更改后会再次确认。" });
+        let header = external_header(context.trust, context.elevated, true);
+        let description = format!(
+            "{header}\n地址：{}:{}\n用户：{}\n密钥路径：{}\n目录跟随：{}\n登录脚本：{}{}{}",
+            quoted(&host),
+            port,
+            quoted(&username),
+            quoted(
+                auth.identity
+                    .get("keyPath")
+                    .and_then(Value::as_str)
+                    .unwrap_or("无")
+            ),
+            if original
+                .get("followCwd")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "开启"
+            } else {
+                "关闭"
+            },
+            scripts.as_array().unwrap().len(),
+            if script_text.is_empty() {
+                String::new()
+            } else {
+                format!("\n{script_text}")
+            },
+            if context.elevated || !auth.rememberable {
+                "\n此授权仅限本次；密码和私钥内容不会显示或保存到授权记录。"
+            } else {
+                "\n可选择记住此连接及启动脚本；更改后会再次确认。"
+            }
+        );
         (
             json!({"version":1,"kind":"ssh","host":host.to_lowercase(),"port":port,"username":username,
             "scripts":scripts,"followCwd":original.get("followCwd").and_then(Value::as_bool).unwrap_or(false),
@@ -877,12 +1256,37 @@ fn make_record(
         descriptor,
         description,
         auth: auth.clone(),
-        safe_builtin,
+        auto_trusted: safe_builtin,
+        pin_before_launch: true,
+        account_owned: false,
         rememberable: !context.elevated
             && auth.rememberable
-            && (kind != "local" || safe_builtin || standard_git),
+            && (kind != "local" || safe_builtin || rememberable_local),
         expires: Instant::now() + LIFETIME,
     })
+}
+
+fn make_record(
+    kind: &str,
+    owner: &str,
+    payload: &Value,
+    auth: AuthSource,
+    context: &Context,
+) -> Result<Record, String> {
+    if !owner.starts_with(&format!("{kind}:"))
+        || owner.len() > 256
+        || !payload.is_object()
+        || payload.to_string().len() > 262144
+    {
+        return Err("invalid startup request".into());
+    }
+    let original = clean_original(payload);
+    let frozen = original.clone();
+    if context.trust == ConfigTrust::AccountOwned && !context.elevated {
+        make_account_owned_record(kind, owner, original, frozen, auth, context)
+    } else {
+        make_external_record(kind, owner, original, frozen, auth, context)
+    }
 }
 
 fn load_database(path: &Path) -> Result<Option<Database>, String> {
@@ -956,8 +1360,9 @@ fn prepare_record(
     store: &Path,
     registry: &Mutex<Gate>,
 ) -> Result<Value, String> {
-    // Safe, code-defined bootstrap never reads or writes an account grant file.
-    let mut trusted = record.safe_builtin;
+    // Account-owned and safe built-in launches never probe or mutate the
+    // grant database.
+    let mut trusted = record.auto_trusted;
     if !trusted && record.rememberable {
         let _lock = store_lock().lock();
         match load_database(store) {
@@ -1083,6 +1488,7 @@ fn consume_from(
     payload: &Value,
     auth: &AuthSource,
     elevated: bool,
+    account_owned: bool,
 ) -> Result<ConsumedExecution, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let record = {
@@ -1090,6 +1496,9 @@ fn consume_from(
         let record = state.take(kind, owner, ticket, &clean_original(payload), auth)?;
         if record.descriptor["elevated"] != json!(elevated) {
             return Err("startup permission level changed".into());
+        }
+        if record.account_owned != account_owned {
+            return Err("startup trust scope changed".into());
         }
         if let Some(previous) = state.in_flight.insert(
             owner.into(),
@@ -1123,6 +1532,8 @@ fn consume(
     payload: &Value,
     auth: &AuthSource,
 ) -> Result<ConsumedExecution, String> {
+    let ctx = context()?;
+    let account_owned = ctx.trust == ConfigTrust::AccountOwned && !ctx.elevated;
     consume_from(
         Arc::clone(gate()),
         kind,
@@ -1130,16 +1541,18 @@ fn consume(
         ticket,
         payload,
         auth,
-        context()?.elevated,
+        ctx.elevated,
+        account_owned,
     )
 }
 
 pub struct LocalExecution {
     pub payload: Value,
     authorization: ExecutionGuard,
-    // Denying write/delete sharing pins the verified executable through spawn.
-    _image_guard: PinnedPath,
-    _directory_guard: PinnedPath,
+    // Denying write/delete sharing pins the verified executable through spawn in
+    // external/elevated confirmation scopes.
+    _image_guard: Option<PinnedPath>,
+    _directory_guard: Option<PinnedPath>,
 }
 
 impl LocalExecution {
@@ -1178,6 +1591,14 @@ fn verify_local_with_checkpoint(
         record,
         authorization,
     } = consumed;
+    if !record.pin_before_launch {
+        return Ok(LocalExecution {
+            payload: record.frozen,
+            authorization,
+            _image_guard: None,
+            _directory_guard: None,
+        });
+    }
     let program = record.frozen["shell"]
         .as_str()
         .ok_or("invalid approved executable")?;
@@ -1198,8 +1619,8 @@ fn verify_local_with_checkpoint(
     Ok(LocalExecution {
         payload: record.frozen,
         authorization,
-        _image_guard: image,
-        _directory_guard: directory,
+        _image_guard: Some(image),
+        _directory_guard: Some(directory),
     })
 }
 
@@ -1271,6 +1692,7 @@ mod tests {
                 b"inert system shell fixture",
             )
             .unwrap();
+            std::fs::write(system.join("wsl.exe"), b"inert system wsl fixture").unwrap();
             let program = root.join("custom shell.exe");
             std::fs::write(&program, b"inert executable fixture; never launched").unwrap();
             let git_bash = root.join("Program Files/Git/bin/bash.exe");
@@ -1286,12 +1708,28 @@ mod tests {
                 b"inert machine-registered Git Bash fixture",
             )
             .unwrap();
+            let pwsh_builtin = root.join("Program Files/PowerShell/7/pwsh.exe");
+            let pwsh_builtin_x86 = root.join("Program Files (x86)/PowerShell/7/pwsh.exe");
+            for path in [&pwsh_builtin, &pwsh_builtin_x86] {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"inert built-in PowerShell 7 fixture").unwrap();
+            }
+            let pwsh_registered = root.join("machine-pwsh/PowerShell/7/pwsh.exe");
+            std::fs::create_dir_all(pwsh_registered.parent().unwrap()).unwrap();
+            std::fs::write(
+                &pwsh_registered,
+                b"inert machine-registered PowerShell 7 fixture",
+            )
+            .unwrap();
             let context = Context {
+                trust: ConfigTrust::External(ExternalReason::CustomDataDir),
                 store: root.join("account/grants.bin"),
                 default_cwd: home,
                 system,
                 git_bash: vec![git_bash, git_bash_x86],
                 git_registered: vec![git_registered],
+                pwsh_builtin: vec![pwsh_builtin, pwsh_builtin_x86],
+                pwsh_registered: vec![pwsh_registered],
                 current: root.clone(),
                 search: vec![root.clone()],
                 elevated: false,
@@ -1340,11 +1778,22 @@ mod tests {
         let kind = record.kind.clone();
         let payload = record.original.clone();
         let auth = record.auth.clone();
+        let account_owned = record.account_owned;
         let ticket = registry.lock().insert(record, true).unwrap()["ticket"]
             .as_str()
             .unwrap()
             .to_owned();
-        consume_from(registry, &kind, &owner, &ticket, &payload, &auth, false).unwrap()
+        consume_from(
+            registry,
+            &kind,
+            &owner,
+            &ticket,
+            &payload,
+            &auth,
+            false,
+            account_owned,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1358,7 +1807,7 @@ mod tests {
             &fixture.context,
         )
         .unwrap();
-        assert!(record.safe_builtin);
+        assert!(record.auto_trusted && !record.account_owned);
         assert!(Path::new(record.frozen["shell"].as_str().unwrap()).is_absolute());
         assert!(!fixture.context.store.exists());
         for args in [
@@ -1373,7 +1822,7 @@ mod tests {
                 &fixture.context,
             )
             .unwrap();
-            assert!(!record.safe_builtin);
+            assert!(!record.auto_trusted);
         }
         let cwd = fixture.root.join("another");
         std::fs::create_dir(&cwd).unwrap();
@@ -1386,7 +1835,7 @@ mod tests {
                 &fixture.context
             )
             .unwrap()
-            .safe_builtin
+            .auto_trusted
         );
     }
 
@@ -1395,9 +1844,12 @@ mod tests {
         let fixture = Fixture::new();
         let registry = Mutex::new(Gate::default());
         let record = fixture.local("local:custom-decision");
-        assert!(!record.safe_builtin);
+        assert!(!record.auto_trusted);
         assert!(!record.rememberable);
-        assert!(record.description.contains("自定义本地启动的授权仅限本次；标准 shell 可直接启动，Git Bash 首次确认后可记住，SSH 连接可记住授权。"));
+        assert!(record
+            .description
+            .contains("外部或自定义目录中的启动配置需要本账户确认。"));
+        assert!(record.description.contains("自定义本地启动的授权仅限本次"));
         assert!(!record.description.contains("可选择记住此配置"));
         let original = record.original.clone();
         let challenge = prepare_record(record, &fixture.context.store, &registry).unwrap();
@@ -1448,7 +1900,7 @@ mod tests {
             &fixture.context,
         )
         .unwrap();
-        assert!(!record.safe_builtin);
+        assert!(!record.auto_trusted);
         assert!(!record.rememberable);
         assert!(record.description.contains("自定义本地启动的授权仅限本次"));
     }
@@ -1473,7 +1925,7 @@ mod tests {
                     &fixture.context,
                 )
                 .unwrap();
-                assert!(record.safe_builtin);
+                assert!(record.auto_trusted && !record.account_owned);
                 assert!(record.rememberable);
                 let response =
                     prepare_record(record, &fixture.context.store, &Mutex::new(Gate::default()))
@@ -1495,7 +1947,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            record.safe_builtin,
+            record.auto_trusted && !record.account_owned,
             "the established ProgramFiles safe list is unchanged by registry discovery"
         );
         assert!(record.descriptor["image"].is_null());
@@ -1507,7 +1959,7 @@ mod tests {
             &fixture.context,
         )
         .unwrap();
-        assert!(!record.safe_builtin);
+        assert!(!record.auto_trusted);
         assert!(!record.rememberable);
         let cwd = fixture.root.join("git-cwd");
         std::fs::create_dir(&cwd).unwrap();
@@ -1519,8 +1971,16 @@ mod tests {
             &fixture.context,
         )
         .unwrap();
-        assert!(!record.safe_builtin);
-        assert!(!record.rememberable);
+        assert!(
+            !record.auto_trusted,
+            "custom cwd never bypasses confirmation silently in external mode"
+        );
+        assert!(
+            record.rememberable,
+            "standard shell with custom cwd is v2 rememberable in external mode"
+        );
+        assert_eq!(record.descriptor["version"], json!(2));
+        assert!(record.descriptor["image"].is_string());
         let other_bash = fixture.root.join("bash.exe");
         std::fs::write(&other_bash, b"inert non-standard bash fixture").unwrap();
         let record = make_record(
@@ -1531,7 +1991,7 @@ mod tests {
             &fixture.context,
         )
         .unwrap();
-        assert!(!record.safe_builtin);
+        assert!(!record.auto_trusted);
         assert!(!record.rememberable);
     }
 
@@ -1549,8 +2009,8 @@ mod tests {
         )
         .unwrap();
         // A machine-registered install root is not guaranteed admin-only
-        // writable, so it is never a silent safe_builtin: first use still asks.
-        assert!(!record.safe_builtin);
+        // writable, so in external mode it is never a silent auto_trusted bypass.
+        assert!(!record.auto_trusted);
         assert!(record.rememberable);
         assert!(record.descriptor["image"]
             .as_str()
@@ -1660,8 +2120,11 @@ mod tests {
             &elevated,
         )
         .unwrap();
-        assert!(!record.safe_builtin);
+        assert!(!record.auto_trusted);
         assert!(!record.rememberable);
+        assert!(record
+            .description
+            .contains("管理员权限运行下的启动配置需要确认。"));
         assert!(record
             .description
             .contains("将以管理员权限运行；授权仅限本次。"));
@@ -1688,7 +2151,7 @@ mod tests {
             )
             .unwrap();
             assert!(
-                !record.safe_builtin,
+                !record.auto_trusted,
                 "dangerous Git arguments never become a standard launch"
             );
             assert!(!record.rememberable);
@@ -1704,7 +2167,13 @@ mod tests {
             &fixture.context,
         )
         .unwrap();
-        assert!(!record.rememberable, "only the default cwd qualifies");
+        assert!(!record.auto_trusted);
+        assert!(
+            record.rememberable,
+            "registered git bash in custom cwd is v2 rememberable with cwd+image binding"
+        );
+        assert_eq!(record.descriptor["version"], json!(2));
+        assert!(record.descriptor["image"].is_string());
         // A bash.exe outside the machine registration (HKCU, a PATH copy or any
         // custom pick) remains a per-launch custom launch.
         let user_bash = fixture.root.join("user-git/bin/bash.exe");
@@ -1718,7 +2187,7 @@ mod tests {
             &fixture.context,
         )
         .unwrap();
-        assert!(!record.safe_builtin);
+        assert!(!record.auto_trusted);
         assert!(!record.rememberable);
         let response =
             prepare_record(record, &fixture.context.store, &Mutex::new(Gate::default())).unwrap();
@@ -1833,7 +2302,7 @@ mod tests {
                 &fixture.context,
             )
             .unwrap();
-            assert!(record.safe_builtin);
+            assert!(record.auto_trusted && !record.account_owned);
             assert!(record.rememberable);
             let response =
                 prepare_record(record, &fixture.context.store, &Mutex::new(Gate::default()))
@@ -2380,5 +2849,902 @@ mod tests {
         let fixture = Fixture::new();
         assert!(local_path(r"\\untrusted\share\shell.exe", &fixture.root).is_err());
         assert!(local_path(r"\\.\device", &fixture.root).is_err());
+    }
+
+    #[test]
+    fn execution_trust_program_files_pwsh_harmless_args_are_safe_builtin() {
+        let fixture = Fixture::new();
+        for (path_index, program) in fixture.context.pwsh_builtin.clone().into_iter().enumerate() {
+            for (arg_index, args) in [
+                json!([]),
+                json!(["-NoProfile"]),
+                json!(["-NoLogo", "-NoExit"]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let record = make_record(
+                    "local",
+                    &format!("local:pwsh-builtin-{path_index}-{arg_index}"),
+                    &json!({"shell":program.clone(),"args":args}),
+                    AuthSource::none(),
+                    &fixture.context,
+                )
+                .unwrap();
+                assert!(record.auto_trusted && !record.account_owned);
+                assert!(record.rememberable);
+                assert_eq!(record.descriptor["version"], json!(1));
+                assert!(record.descriptor["image"].is_null());
+                let response =
+                    prepare_record(record, &fixture.context.store, &Mutex::new(Gate::default()))
+                        .unwrap();
+                assert!(response.get("ticket").is_some());
+                assert!(response.get("challengeId").is_none());
+            }
+        }
+        // Bare `pwsh.exe` resolved from verified PATH matches the Program Files tier cleanly.
+        let mut path_ctx = fixture.context.clone();
+        path_ctx.search = vec![fixture.root.join("Program Files/PowerShell/7")];
+        let bare = make_record(
+            "local",
+            "local:pwsh-bare-path",
+            &json!({"shell":"pwsh.exe","args":["-NoLogo"]}),
+            AuthSource::none(),
+            &path_ctx,
+        )
+        .unwrap();
+        assert!(bare.auto_trusted && !bare.account_owned);
+
+        // Dangerous pwsh arguments remain strict one-time local launches in external mode.
+        let program = fixture.context.pwsh_builtin[0].clone();
+        for args in [
+            json!(["-File", "x.ps1"]),
+            json!(["-Command", "whoami"]),
+            json!(["-EncodedCommand", "AA=="]),
+        ] {
+            let record = make_record(
+                "local",
+                "local:pwsh-danger",
+                &json!({"shell":program.clone(),"args":args}),
+                AuthSource::none(),
+                &fixture.context,
+            )
+            .unwrap();
+            assert!(!record.auto_trusted);
+            assert!(!record.rememberable);
+        }
+        assert!(!fixture.context.store.exists());
+    }
+
+    #[test]
+    fn execution_trust_machine_registered_pwsh_asks_once_then_persistent_grants_apply() {
+        let fixture = Fixture::new();
+        let program = fixture.context.pwsh_registered[0].clone();
+        let payload = json!({"shell":program.clone(),"args":["-NoLogo"]});
+        let record = make_record(
+            "local",
+            "local:pwsh-reg-1",
+            &payload,
+            AuthSource::none(),
+            &fixture.context,
+        )
+        .unwrap();
+        assert!(!record.auto_trusted);
+        assert!(record.rememberable);
+        assert_eq!(record.descriptor["version"], json!(2));
+        assert!(record.descriptor["image"].is_string());
+
+        let registry = Arc::new(Mutex::new(Gate::default()));
+        let challenge = prepare_record(record, &fixture.context.store, &registry).unwrap();
+        assert_eq!(challenge["canRemember"], json!(true));
+        assert!(challenge.get("ticket").is_none());
+        let approved = decide_record(
+            challenge["challengeId"].as_str().unwrap(),
+            true,
+            true,
+            &fixture.context,
+            &registry,
+        )
+        .unwrap();
+        let ticket1 = approved["ticket"].as_str().unwrap();
+        verify_local(
+            consume_from(
+                Arc::clone(&registry),
+                "local",
+                "local:pwsh-reg-1",
+                ticket1,
+                &payload,
+                &AuthSource::none(),
+                false,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(fixture.context.store.exists());
+
+        let fresh_gate = Arc::new(Mutex::new(Gate::default()));
+        let rec2 = make_record(
+            "local",
+            "local:pwsh-reg-2",
+            &payload,
+            AuthSource::none(),
+            &fixture.context,
+        )
+        .unwrap();
+        let resp2 = prepare_record(rec2, &fixture.context.store, &fresh_gate).unwrap();
+        let ticket2 = resp2["ticket"]
+            .as_str()
+            .expect("remembered HKLM pwsh issues ticket silently");
+        assert!(resp2.get("challengeId").is_none());
+        verify_local(
+            consume_from(
+                Arc::clone(&fresh_gate),
+                "local",
+                "local:pwsh-reg-2",
+                ticket2,
+                &payload,
+                &AuthSource::none(),
+                false,
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Changing args misses the stored fingerprint and asks again.
+        let other_args = json!({"shell":program.clone(),"args":["-NoProfile"]});
+        let args_resp = prepare_record(
+            make_record(
+                "local",
+                "local:pwsh-reg-args",
+                &other_args,
+                AuthSource::none(),
+                &fixture.context,
+            )
+            .unwrap(),
+            &fixture.context.store,
+            &Mutex::new(Gate::default()),
+        )
+        .unwrap();
+        assert!(args_resp.get("challengeId").is_some());
+
+        // Legacy v1 local grant must never unlock a v2 HKLM-registered pwsh entry.
+        let mut legacy_v1 = make_record(
+            "local",
+            "local:pwsh-v1-check",
+            &payload,
+            AuthSource::none(),
+            &fixture.context,
+        )
+        .unwrap();
+        legacy_v1.descriptor["version"] = json!(1);
+        let store2 = fixture.root.join("account/v1-only.bin");
+        let mut db = Database::new().unwrap();
+        db.grants
+            .push(db.fingerprint(&legacy_v1.descriptor).unwrap());
+        save_database(&store2, &db).unwrap();
+        let v2_rec = make_record(
+            "local",
+            "local:pwsh-v2-check",
+            &payload,
+            AuthSource::none(),
+            &fixture.context,
+        )
+        .unwrap();
+        let v2_resp = prepare_record(v2_rec, &store2, &Mutex::new(Gate::default())).unwrap();
+        assert!(v2_resp.get("challengeId").is_some());
+
+        // Mutating executable bytes invalidates the v2 image-bound grant.
+        std::fs::write(&program, b"tampered pwsh binary fixture").unwrap();
+        let after_change = make_record(
+            "local",
+            "local:pwsh-tampered",
+            &payload,
+            AuthSource::none(),
+            &fixture.context,
+        )
+        .unwrap();
+        let after_resp = prepare_record(
+            after_change,
+            &fixture.context.store,
+            &Mutex::new(Gate::default()),
+        )
+        .unwrap();
+        assert!(after_resp.get("challengeId").is_some());
+
+        // Elevated stays one-time; unregistered pwsh stays one-time.
+        let mut elevated_ctx = fixture.context.clone();
+        elevated_ctx.elevated = true;
+        let elev = make_record(
+            "local",
+            "local:pwsh-elev",
+            &payload,
+            AuthSource::none(),
+            &elevated_ctx,
+        )
+        .unwrap();
+        assert!(!elev.auto_trusted && !elev.rememberable);
+        let elev_resp =
+            prepare_record(elev, &fixture.context.store, &Mutex::new(Gate::default())).unwrap();
+        assert_eq!(elev_resp["canRemember"], json!(false));
+
+        let user_pwsh = fixture.root.join("user-pwsh/pwsh.exe");
+        std::fs::create_dir_all(user_pwsh.parent().unwrap()).unwrap();
+        std::fs::write(&user_pwsh, b"inert user copy pwsh fixture").unwrap();
+        let unreg = make_record(
+            "local",
+            "local:pwsh-unreg",
+            &json!({"shell":user_pwsh,"args":[]}),
+            AuthSource::none(),
+            &fixture.context,
+        )
+        .unwrap();
+        assert!(!unreg.auto_trusted && !unreg.rememberable);
+        let unreg_resp =
+            prepare_record(unreg, &fixture.context.store, &Mutex::new(Gate::default())).unwrap();
+        assert_eq!(unreg_resp["canRemember"], json!(false));
+    }
+
+    #[test]
+    fn execution_trust_standard_shell_custom_cwd_asks_once_then_remembers_exact_cwd() {
+        let fixture = Fixture::new();
+        let cwd_a = fixture.root.join("workspace-a");
+        let cwd_b = fixture.root.join("workspace-b");
+        std::fs::create_dir_all(&cwd_a).unwrap();
+        std::fs::create_dir_all(&cwd_b).unwrap();
+
+        for (idx, (shell, args, danger_args)) in [
+            (
+                "powershell.exe".to_string(),
+                json!(["-NoLogo"]),
+                json!(["-Command", "ls"]),
+            ),
+            (
+                fixture.context.pwsh_builtin[0]
+                    .to_string_lossy()
+                    .to_string(),
+                json!([]),
+                json!(["-File", "x.ps1"]),
+            ),
+            ("cmd.exe".to_string(), json!(["/q"]), json!(["/c", "dir"])),
+            (
+                fixture.context.git_bash[0].to_string_lossy().to_string(),
+                json!(["-l"]),
+                json!(["-c", "id"]),
+            ),
+            (
+                fixture.context.git_registered[0]
+                    .to_string_lossy()
+                    .to_string(),
+                json!(["--login", "-i"]),
+                json!(["--rcfile", "evil.rc"]),
+            ),
+            (
+                fixture.context.pwsh_registered[0]
+                    .to_string_lossy()
+                    .to_string(),
+                json!([]),
+                json!(["-Command", "id"]),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let store = fixture.root.join(format!("account/cwd-grants-{idx}.bin"));
+            let mut ctx = fixture.context.clone();
+            ctx.store = store.clone();
+
+            let payload_a = json!({"shell":shell,"args":args,"cwd":cwd_a});
+            let rec_a = make_record(
+                "local",
+                &format!("local:cwd-a-{idx}"),
+                &payload_a,
+                AuthSource::none(),
+                &ctx,
+            )
+            .unwrap();
+            assert!(
+                !rec_a.auto_trusted,
+                "custom cwd never bypasses confirmation silently in external mode"
+            );
+            assert!(
+                rec_a.rememberable,
+                "standard shell in custom cwd can be remembered in external mode"
+            );
+            assert_eq!(rec_a.descriptor["version"], json!(2));
+            assert!(rec_a.descriptor["image"].is_string());
+
+            let registry = Arc::new(Mutex::new(Gate::default()));
+            let ch = prepare_record(rec_a, &store, &registry).unwrap();
+            assert_eq!(ch["canRemember"], json!(true));
+            assert!(ch.get("ticket").is_none());
+            let approved = decide_record(
+                ch["challengeId"].as_str().unwrap(),
+                true,
+                true,
+                &ctx,
+                &registry,
+            )
+            .unwrap();
+            verify_local(
+                consume_from(
+                    Arc::clone(&registry),
+                    "local",
+                    &format!("local:cwd-a-{idx}"),
+                    approved["ticket"].as_str().unwrap(),
+                    &payload_a,
+                    &AuthSource::none(),
+                    false,
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            let fresh_gate = Arc::new(Mutex::new(Gate::default()));
+            let rec_a2 = make_record(
+                "local",
+                &format!("local:cwd-a2-{idx}"),
+                &payload_a,
+                AuthSource::none(),
+                &ctx,
+            )
+            .unwrap();
+            let resp_a2 = prepare_record(rec_a2, &store, &fresh_gate).unwrap();
+            let ticket_a2 = resp_a2["ticket"]
+                .as_str()
+                .expect("same custom cwd is remembered");
+            assert!(resp_a2.get("challengeId").is_none());
+            verify_local(
+                consume_from(
+                    Arc::clone(&fresh_gate),
+                    "local",
+                    &format!("local:cwd-a2-{idx}"),
+                    ticket_a2,
+                    &payload_a,
+                    &AuthSource::none(),
+                    false,
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            // Legacy v1 local grant never unlocks a v2 custom-cwd grant.
+            let mut v1_rec = make_record(
+                "local",
+                &format!("local:cwd-v1-{idx}"),
+                &payload_a,
+                AuthSource::none(),
+                &ctx,
+            )
+            .unwrap();
+            v1_rec.descriptor["version"] = json!(1);
+            let v1_store = fixture.root.join(format!("account/cwd-v1-{idx}.bin"));
+            let mut db = Database::new().unwrap();
+            db.grants.push(db.fingerprint(&v1_rec.descriptor).unwrap());
+            save_database(&v1_store, &db).unwrap();
+            let v2_resp = prepare_record(
+                make_record(
+                    "local",
+                    &format!("local:cwd-v2-{idx}"),
+                    &payload_a,
+                    AuthSource::none(),
+                    &ctx,
+                )
+                .unwrap(),
+                &v1_store,
+                &Mutex::new(Gate::default()),
+            )
+            .unwrap();
+            assert!(v2_resp.get("challengeId").is_some());
+
+            // Changing to cwd_b must prompt again cleanly.
+            let rec_b = make_record(
+                "local",
+                &format!("local:cwd-b-{idx}"),
+                &json!({"shell":shell,"args":args,"cwd":cwd_b}),
+                AuthSource::none(),
+                &ctx,
+            )
+            .unwrap();
+            let resp_b = prepare_record(rec_b, &store, &Mutex::new(Gate::default())).unwrap();
+            assert!(
+                resp_b.get("challengeId").is_some(),
+                "different cwd requires fresh confirmation"
+            );
+            assert!(resp_b.get("ticket").is_none());
+
+            // Elevated custom-cwd launches remain strictly one-time.
+            let mut elev_ctx = ctx.clone();
+            elev_ctx.elevated = true;
+            let elev = make_record(
+                "local",
+                &format!("local:cwd-elev-{idx}"),
+                &payload_a,
+                AuthSource::none(),
+                &elev_ctx,
+            )
+            .unwrap();
+            assert!(!elev.auto_trusted && !elev.rememberable);
+            let elev_resp = prepare_record(elev, &store, &Mutex::new(Gate::default())).unwrap();
+            assert_eq!(elev_resp["canRemember"], json!(false));
+
+            // Dangerous arguments stay strictly one-time even in custom cwd.
+            let danger = make_record(
+                "local",
+                &format!("local:cwd-danger-{idx}"),
+                &json!({"shell":shell,"args":danger_args,"cwd":cwd_a}),
+                AuthSource::none(),
+                &ctx,
+            )
+            .unwrap();
+            assert!(!danger.auto_trusted && !danger.rememberable);
+            let danger_resp = prepare_record(danger, &store, &Mutex::new(Gate::default())).unwrap();
+            assert_eq!(danger_resp["canRemember"], json!(false));
+        }
+
+        // Tampering with a built-in/custom-cwd executable invalidates the v2 custom-cwd grant.
+        let pwsh_copy = fixture.root.join("Program Files/PowerShell/7/pwsh.exe");
+        let tamper_payload = json!({"shell":pwsh_copy.clone(),"args":[],"cwd":cwd_a});
+        let tamper_store = fixture.root.join("account/cwd-grants-1.bin");
+        std::fs::write(&pwsh_copy, b"upgraded pwsh binary bytes").unwrap();
+        let after_tamper = prepare_record(
+            make_record(
+                "local",
+                "local:cwd-tamper",
+                &tamper_payload,
+                AuthSource::none(),
+                &fixture.context,
+            )
+            .unwrap(),
+            &tamper_store,
+            &Mutex::new(Gate::default()),
+        )
+        .unwrap();
+        assert!(after_tamper.get("challengeId").is_some());
+    }
+
+    #[test]
+    fn execution_trust_pwsh_registry_parsers_fail_closed() {
+        assert_eq!(
+            parse_pwsh_install_root(r#"  "D:\Program Files\PowerShell\7\"  "#),
+            Some(PathBuf::from(r"D:\Program Files\PowerShell\7\pwsh.exe"))
+        );
+        assert_eq!(
+            parse_pwsh_install_root(r"\\?\D:\Program Files\PowerShell\7\"),
+            Some(PathBuf::from(r"D:\Program Files\PowerShell\7\pwsh.exe"))
+        );
+        assert_eq!(parse_pwsh_install_root(""), None);
+        assert_eq!(parse_pwsh_install_root(r"PowerShell\7"), None);
+        assert_eq!(parse_pwsh_install_root(r"C:PowerShell\7"), None);
+        assert_eq!(parse_pwsh_install_root(r"C:\"), None);
+        assert_eq!(parse_pwsh_install_root(r"\\server\share\pwsh"), None);
+        assert_eq!(parse_pwsh_install_root(r"//server/share/pwsh"), None);
+        assert_eq!(parse_pwsh_install_root(r"\\?\UNC\server\share\pwsh"), None);
+        assert_eq!(parse_pwsh_install_root(r"\\.\C:\pwsh"), None);
+        assert_eq!(parse_pwsh_install_root(r"\??\C:\pwsh"), None);
+        assert_eq!(parse_pwsh_install_root(r#""D:\PowerShell\7"#), None);
+        assert_eq!(parse_pwsh_install_root(r#""D:\PowerShell\7" --arg"#), None);
+        assert_eq!(parse_pwsh_install_root("C:\\pwsh\0root"), None);
+
+        assert_eq!(
+            parse_app_paths_pwsh(r#"  "C:\Tools\PowerShell\7\PWSH.EXE" "#),
+            Some(PathBuf::from(r"C:\Tools\PowerShell\7\PWSH.EXE"))
+        );
+        assert_eq!(
+            parse_app_paths_pwsh(r"C:/Tools/PowerShell/7/pwsh.exe"),
+            Some(PathBuf::from(r"C:/Tools/PowerShell/7/pwsh.exe"))
+        );
+        assert_eq!(parse_app_paths_pwsh(r"C:\Tools\pwsh.exe\"), None);
+        assert_eq!(parse_app_paths_pwsh(r"C:\Tools\evil.exe"), None);
+        assert_eq!(parse_app_paths_pwsh(r"pwsh.exe"), None);
+        assert_eq!(parse_app_paths_pwsh(r"C:pwsh.exe"), None);
+        assert_eq!(parse_app_paths_pwsh(r"\\server\share\pwsh.exe"), None);
+        assert_eq!(parse_app_paths_pwsh(r#""C:\Tools\pwsh.exe"#), None);
+        assert_eq!(parse_app_paths_pwsh(r#""C:\Tools\pwsh.exe" -NoLogo"#), None);
+        assert_eq!(parse_app_paths_pwsh("C:\\Tools\\pwsh.exe\0"), None);
+    }
+
+    #[test]
+    fn execution_trust_external_wsl_whole_argv_and_reason_headers() {
+        let fixture = Fixture::new();
+        let system_wsl = fixture.context.system.join("wsl.exe");
+        let custom_cwd = fixture.root.join("wsl-work");
+        std::fs::create_dir_all(&custom_cwd).unwrap();
+
+        // System32 wsl.exe in default_cwd or custom cwd with harmless whole-argv forms
+        // prompts once (never silent auto_trusted) and is rememberable under v2.
+        for (idx, (args, cwd)) in [
+            (json!([]), Value::Null),
+            (json!(["~"]), Value::Null),
+            (json!(["-d", "Ubuntu"]), Value::Null),
+            (json!(["--distribution", "Ubuntu-24.04"]), json!(custom_cwd)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let store = fixture.root.join(format!("account/wsl-grants-{idx}.bin"));
+            let mut ctx = fixture.context.clone();
+            ctx.store = store.clone();
+            ctx.search = vec![fixture.context.system.clone(), fixture.root.clone()];
+            let payload = json!({"shell": "wsl.exe", "args": args, "cwd": cwd});
+            let rec = make_record(
+                "local",
+                &format!("local:wsl-{idx}"),
+                &payload,
+                AuthSource::none(),
+                &ctx,
+            )
+            .unwrap();
+            assert!(!rec.auto_trusted, "external wsl.exe always prompts once");
+            assert!(rec.rememberable);
+            assert_eq!(rec.descriptor["version"], json!(2));
+
+            let registry = Arc::new(Mutex::new(Gate::default()));
+            let ch = prepare_record(rec, &store, &registry).unwrap();
+            assert_eq!(ch["canRemember"], json!(true));
+            assert!(ch.get("ticket").is_none());
+            let approved = decide_record(
+                ch["challengeId"].as_str().unwrap(),
+                true,
+                true,
+                &ctx,
+                &registry,
+            )
+            .unwrap();
+            verify_local(
+                consume_from(
+                    Arc::clone(&registry),
+                    "local",
+                    &format!("local:wsl-{idx}"),
+                    approved["ticket"].as_str().unwrap(),
+                    &payload,
+                    &AuthSource::none(),
+                    false,
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+            let fresh_gate = Arc::new(Mutex::new(Gate::default()));
+            let rec2 = make_record(
+                "local",
+                &format!("local:wsl2-{idx}"),
+                &payload,
+                AuthSource::none(),
+                &ctx,
+            )
+            .unwrap();
+            let resp2 = prepare_record(rec2, &store, &fresh_gate).unwrap();
+            assert!(resp2.get("ticket").is_some());
+            assert!(resp2.get("challengeId").is_none());
+        }
+
+        // Unsafe or malformed wsl.exe argument forms and non-System32 wsl.exe stay one-time.
+        for bad_args in [
+            json!(["-d", "Ubuntu", "ls"]),
+            json!(["-e", "bash"]),
+            json!(["--exec", "id"]),
+            json!(["--", "ls"]),
+            json!(["-d", "-e"]),
+            json!(["-d", ""]),
+            json!(["--user", "root"]),
+        ] {
+            let rec = make_record(
+                "local",
+                "local:wsl-bad-args",
+                &json!({"shell": system_wsl.clone(), "args": bad_args}),
+                AuthSource::none(),
+                &fixture.context,
+            )
+            .unwrap();
+            assert!(!rec.auto_trusted && !rec.rememberable);
+        }
+
+        let user_wsl = fixture.root.join("user-bin/wsl.exe");
+        std::fs::create_dir_all(user_wsl.parent().unwrap()).unwrap();
+        std::fs::write(&user_wsl, b"inert user wsl").unwrap();
+        let non_system = make_record(
+            "local",
+            "local:wsl-non-system",
+            &json!({"shell": user_wsl, "args": []}),
+            AuthSource::none(),
+            &fixture.context,
+        )
+        .unwrap();
+        assert!(!non_system.auto_trusted && !non_system.rememberable);
+
+        // Tampering with wsl.exe invalidates stored v2 grant.
+        std::fs::write(&system_wsl, b"tampered wsl binary").unwrap();
+        let mut wsl_ctx = fixture.context.clone();
+        wsl_ctx.search = vec![fixture.context.system.clone(), fixture.root.clone()];
+        let after_tamper = prepare_record(
+            make_record(
+                "local",
+                "local:wsl-tamper",
+                &json!({"shell": "wsl.exe", "args": []}),
+                AuthSource::none(),
+                &wsl_ctx,
+            )
+            .unwrap(),
+            &fixture.root.join("account/wsl-grants-0.bin"),
+            &Mutex::new(Gate::default()),
+        )
+        .unwrap();
+        assert!(after_tamper.get("challengeId").is_some());
+
+        // LegacySeed header mentions migration from shared legacy config.
+        let mut legacy_ctx = fixture.context.clone();
+        legacy_ctx.trust = ConfigTrust::External(ExternalReason::LegacySeed);
+        let legacy_local = make_record(
+            "local",
+            "local:legacy-header",
+            &json!({"shell": fixture.program.clone(), "args": []}),
+            AuthSource::none(),
+            &legacy_ctx,
+        )
+        .unwrap();
+        assert!(legacy_local
+            .description
+            .contains("从旧版共享目录迁移的启动配置需要本账户确认。"));
+        let legacy_ssh = make_record(
+            "ssh",
+            "ssh:legacy-header",
+            &json!({"host":"192.0.2.10","port":22,"username":"fixture"}),
+            AuthSource::none(),
+            &legacy_ctx,
+        )
+        .unwrap();
+        assert!(legacy_ssh
+            .description
+            .contains("从旧版共享目录迁移的连接配置需要本账户确认。"));
+    }
+
+    #[test]
+    fn execution_trust_account_owned_auto_trusts_locals_ssh_and_junctions_without_store() {
+        let fixture = Fixture::new();
+        let mut owned_ctx = fixture.context.clone();
+        owned_ctx.trust = ConfigTrust::AccountOwned;
+
+        let custom_cwd = fixture.root.join("owned-cwd");
+        std::fs::create_dir_all(&custom_cwd).unwrap();
+
+        for (idx, payload) in [
+            json!({"shell": "pwsh.exe", "args": ["-Command", "Get-Location"]}),
+            json!({"shell": "wsl.exe", "args": ["-d", "Ubuntu", "-e", "bash"], "cwd": custom_cwd}),
+            json!({"shell": fixture.program.clone(), "args": ["--any-flag"], "cwd": "relative-dir"}),
+            json!({"shell": "powershell.exe", "args": []}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let owner = format!("local:owned-{idx}");
+            let rec = make_record("local", &owner, &payload, AuthSource::none(), &owned_ctx).unwrap();
+            assert!(rec.auto_trusted);
+            assert!(rec.account_owned);
+            assert!(!rec.pin_before_launch);
+            assert!(!rec.rememberable);
+            assert_eq!(rec.description, "");
+
+            let registry = Arc::new(Mutex::new(Gate::default()));
+            let original = rec.original.clone();
+            let prep = prepare_record(rec, &owned_ctx.store, &registry).unwrap();
+            let ticket = prep["ticket"].as_str().expect("account-owned local needs no prompt");
+            assert!(prep.get("challengeId").is_none());
+
+            let consumed = consume_from(
+                Arc::clone(&registry),
+                "local",
+                &owner,
+                ticket,
+                &original,
+                &AuthSource::none(),
+                false,
+                true,
+            )
+            .unwrap();
+            let exec = verify_local(consumed).unwrap();
+            let started = Cell::new(0);
+            exec.start(|| {
+                started.set(started.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(started.get(), 1);
+            assert!(exec.start(|| Ok(())).is_err(), "ticket stays strictly one-use");
+        }
+
+        // Scope switch TOCTOU guard: an AccountOwned ticket cannot be consumed as External.
+        let rec_scope = make_record(
+            "local",
+            "local:scope-switch",
+            &json!({"shell": "pwsh.exe", "args": []}),
+            AuthSource::none(),
+            &owned_ctx,
+        )
+        .unwrap();
+        let orig_scope = rec_scope.original.clone();
+        let reg_scope = Arc::new(Mutex::new(Gate::default()));
+        let t_scope = prepare_record(rec_scope, &owned_ctx.store, &reg_scope).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let err = consume_from(
+            Arc::clone(&reg_scope),
+            "local",
+            "local:scope-switch",
+            &t_scope,
+            &orig_scope,
+            &AuthSource::none(),
+            false,
+            false,
+        )
+        .err()
+        .expect("trust scope change must fail closed");
+        assert!(err.contains("scope changed"), "{err}");
+
+        // Non-object payloads fail closed consistently across AccountOwned & External; bare powershell.exe uses '\'.
+        assert!(make_record(
+            "local",
+            "local:null-payload",
+            &Value::Null,
+            AuthSource::none(),
+            &owned_ctx
+        )
+        .is_err());
+        let ps_rec = make_record(
+            "local",
+            "local:owned-ps-path",
+            &json!({"shell": "powershell.exe"}),
+            AuthSource::none(),
+            &owned_ctx,
+        )
+        .unwrap();
+        assert!(!ps_rec.frozen["shell"].as_str().unwrap().contains('/'));
+
+        // SSH profile under AccountOwned also starts directly with one-use ExecutionGuard and no grant file.
+        let ssh_rec = make_record(
+            "ssh",
+            "ssh:owned-1",
+            &json!({"host":"192.0.2.10","port":22,"username":"fixture","loginScripts":[]}),
+            AuthSource::none(),
+            &owned_ctx,
+        )
+        .unwrap();
+        assert!(ssh_rec.auto_trusted && ssh_rec.account_owned && !ssh_rec.pin_before_launch);
+        let ssh_orig = ssh_rec.original.clone();
+        let ssh_reg = Arc::new(Mutex::new(Gate::default()));
+        let ssh_prep = prepare_record(ssh_rec, &owned_ctx.store, &ssh_reg).unwrap();
+        let ssh_ticket = ssh_prep["ticket"]
+            .as_str()
+            .expect("account-owned SSH starts directly");
+        let ssh_exec = SshExecution::from_consumed(
+            consume_from(
+                Arc::clone(&ssh_reg),
+                "ssh",
+                "ssh:owned-1",
+                ssh_ticket,
+                &ssh_orig,
+                &AuthSource::none(),
+                false,
+                true,
+            )
+            .unwrap(),
+        );
+        ssh_reg.lock().cancel("ssh:owned-1").unwrap();
+        assert!(
+            ssh_exec.start(|| Ok(())).is_err(),
+            "cancel still prevents account-owned launch"
+        );
+        assert!(!owned_ctx.store.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn execution_trust_account_owned_accepts_reparse_junction_while_external_rejects_it() {
+        let fixture = Fixture::new();
+        let real_dir = fixture.root.join("junction-target");
+        let link_dir = fixture.root.join("junction-link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_exe = real_dir.join("pwsh.exe");
+        std::fs::write(&real_exe, b"inert junction pwsh").unwrap();
+        let output = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink /J failed: {output:?}");
+
+        let junction_exe = link_dir.join("pwsh.exe");
+        let payload = json!({"shell": junction_exe, "args": [], "cwd": link_dir});
+
+        // External mode fails closed on junctions/reparse points.
+        assert!(make_record(
+            "local",
+            "local:ext-junction",
+            &payload,
+            AuthSource::none(),
+            &fixture.context
+        )
+        .is_err());
+
+        // AccountOwned mode permits MSIX AppExecutionAliases / Scoop junctions cleanly.
+        let mut owned_ctx = fixture.context.clone();
+        owned_ctx.trust = ConfigTrust::AccountOwned;
+        let rec = make_record(
+            "local",
+            "local:owned-junction",
+            &payload,
+            AuthSource::none(),
+            &owned_ctx,
+        )
+        .unwrap();
+        assert!(rec.auto_trusted && !rec.pin_before_launch);
+        let reg = Arc::new(Mutex::new(Gate::default()));
+        let ticket = prepare_record(rec.clone(), &owned_ctx.store, &reg).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let consumed = consume_from(
+            Arc::clone(&reg),
+            "local",
+            "local:owned-junction",
+            &ticket,
+            &rec.original,
+            &AuthSource::none(),
+            false,
+            true,
+        )
+        .unwrap();
+        verify_local(consumed).unwrap();
+    }
+
+    #[test]
+    fn execution_trust_account_owned_elevation_still_requires_confirmation_and_pinning() {
+        let fixture = Fixture::new();
+        let mut elev_owned = fixture.context.clone();
+        elev_owned.trust = ConfigTrust::AccountOwned;
+        elev_owned.elevated = true;
+
+        // Even built-in powershell.exe prompts one-time and enforces pinning when elevated.
+        let rec = make_record(
+            "local",
+            "local:elev-owned-ps",
+            &json!({"shell": "powershell.exe", "args": []}),
+            AuthSource::none(),
+            &elev_owned,
+        )
+        .unwrap();
+        assert!(!rec.auto_trusted);
+        assert!(!rec.account_owned);
+        assert!(rec.pin_before_launch);
+        assert!(!rec.rememberable);
+        assert!(rec
+            .description
+            .contains("管理员权限运行下的启动配置需要确认。"));
+        let ch = prepare_record(rec, &elev_owned.store, &Mutex::new(Gate::default())).unwrap();
+        assert!(ch.get("challengeId").is_some());
+        assert_eq!(ch["canRemember"], json!(false));
+
+        let ssh_rec = make_record(
+            "ssh",
+            "ssh:elev-owned",
+            &json!({"host":"192.0.2.10","port":22,"username":"fixture"}),
+            AuthSource::none(),
+            &elev_owned,
+        )
+        .unwrap();
+        assert!(!ssh_rec.auto_trusted && !ssh_rec.account_owned && !ssh_rec.rememberable);
+        assert!(ssh_rec
+            .description
+            .contains("管理员权限运行下的连接配置需要确认。"));
     }
 }
