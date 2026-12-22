@@ -2042,6 +2042,16 @@ function wireTerminal(tab, tabId) {
             if (owner.fitAddon) _fitTermSync(term, owner.fitAddon, parentEl);
         };
         historyReplay = _runReplayPlan(term, replayPlan, onReplayDone);
+        if (historyReplay) {
+            if (typeof markTabReplaySeparator === 'function') {
+                markTabReplaySeparator(tab);
+            } else if (typeof tab._contentBuffer === 'string' && tab._contentBuffer.length > 0) {
+                tab._replaySeparatorPending = true;
+            }
+        }
+    }
+    if (!historyReplay) {
+        delete tab._replaySeparatorPending;
     }
 
     // Both writes share xterm's ordered queue (and multi-segment replays hold
