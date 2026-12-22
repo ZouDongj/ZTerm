@@ -244,7 +244,7 @@ test('Issue #92 repro (red vs green): dnf at 120 cols -> narrow to 80 cols + 80-
     assert.equal(persisted[0].contentRows, 28);
     assert.deepEqual(
         persisted[0].contentColSegments,
-        [{ offset: 0, cols: 120 }, { offset: dnf120.length, cols: 80 }],
+        [{ offset: 0, cols: 120, rows: 30 }, { offset: dnf120.length, cols: 80, rows: 28 }],
         'persisted contentColSegments records the 120 -> 80 transition offset',
     );
 
@@ -354,9 +354,9 @@ test('multi-transition 140 -> 80 -> 110 cols with CJK wide glyphs matches live s
     await s1.ctx.saveConfig();
     const persisted = clone(s1.savedPayloads[0]);
     assert.deepEqual(persisted[0].contentColSegments, [
-        { offset: 0, cols: 140 },
-        { offset: part140.length, cols: 80 },
-        { offset: part140.length + part80.length, cols: 110 },
+        { offset: 0, cols: 140, rows: 35 },
+        { offset: part140.length, cols: 80, rows: 26 },
+        { offset: part140.length + part80.length, cols: 110, rows: 32 },
     ]);
 
     const s2 = createRestoreHarness({ viewportCols: 110, viewportRows: 32 });
@@ -389,17 +389,17 @@ test('head-trimming shifts segment offsets accurately, collapses dropped prefix 
     let state = { buffer: '', segments: [], cols: null, rows: null };
     state = appendContentWithCols(state, s140, 140, 30, 50);
     state = appendContentWithCols(state, s120, 120, 30, 50);
-    assert.deepEqual(state.segments, [{ offset: 0, cols: 140 }, { offset: 21, cols: 120 }]);
+    assert.deepEqual(state.segments, [{ offset: 0, cols: 140, rows: 30 }, { offset: 21, cols: 120, rows: 30 }]);
 
     // Total 63 > 50 -> raw cut drops 13 -> advances to newline at offset 21 (s140 dropped completely!)
     state = appendContentWithCols(state, s90, 90, 30, 50);
     assert.equal(state.buffer, s120 + s90);
-    assert.deepEqual(state.segments, [{ offset: 0, cols: 120 }, { offset: 21, cols: 90 }]);
+    assert.deepEqual(state.segments, [{ offset: 0, cols: 120, rows: 30 }, { offset: 21, cols: 90, rows: 30 }]);
 
     // Total 63 > 50 again -> s120 dropped, s90 becomes offset 0, s80 becomes offset 21
     state = appendContentWithCols(state, s80, 80, 30, 50);
     assert.equal(state.buffer, s90 + s80);
-    assert.deepEqual(state.segments, [{ offset: 0, cols: 90 }, { offset: 21, cols: 80 }]);
+    assert.deepEqual(state.segments, [{ offset: 0, cols: 90, rows: 30 }, { offset: 21, cols: 80, rows: 30 }]);
 
     // 3b: Raw cut landing on a low surrogate advances by 1 extra code unit and shifts offsets identically
     const emojiHead = 'x'.repeat(10) + '\uD83D\uDE00' + 'y'.repeat(10); // len 22, low surrogate at index 11
@@ -408,7 +408,7 @@ test('head-trimming shifts segment offsets accurately, collapses dropped prefix 
     // Combined len 30, maxTail 19 -> raw drop = 11 (lands on \uDE00!) -> extra +1 -> dropped = 12, no newline
     surState = appendContentWithCols(surState, tailPart, 80, 30, 19);
     assert.equal(surState.buffer, 'y'.repeat(10) + tailPart);
-    assert.deepEqual(surState.segments, [{ offset: 0, cols: 120 }, { offset: 10, cols: 80 }]);
+    assert.deepEqual(surState.segments, [{ offset: 0, cols: 120, rows: 30 }, { offset: 10, cols: 80, rows: 30 }]);
 
     // 3c: Full MAX_CONTENT_TAIL overflow with real dnf streams replays identically to live surviving lines
     const filler140 = ('LOG140 ' + 'x'.repeat(92) + '\r\n').repeat(1100); // ~111KB at 140
@@ -677,6 +677,7 @@ test('B1 guard: intermediate multi-segment resizes never emit pty-resize or poll
         { offset: seg0.length, cols: 90 },
         { offset: seg0.length + seg1.length, cols: 110 },
     ];
+    const expectedSegs = segs.map(s => ({ ...s, rows: 30 }));
 
     const h = createRestoreHarness({ viewportCols: 100, viewportRows: 30 });
     t.after(() => h.disposeAll());
@@ -700,7 +701,7 @@ test('B1 guard: intermediate multi-segment resizes never emit pty-resize or poll
         activeResizes.every(s => s.payload.cols === 100 && s.payload.rows === 30),
         `intermediate replay widths (140/90/110) must never reach pty-resize; got ${JSON.stringify(activeResizes)}`,
     );
-    assert.deepEqual(clone(activeTab._contentColSegments), segs, 'replay itself does not mutate _contentColSegments');
+    assert.deepEqual(clone(activeTab._contentColSegments), expectedSegs, 'replay itself does not mutate _contentColSegments');
 
     // 6b: Hidden tab — replays all 3 segments (140 -> 90 -> 110) while hidden with ZERO pty-resize,
     // and live output arriving while hidden/unfitted never stamps 110 into _contentColSegments.
@@ -721,7 +722,7 @@ test('B1 guard: intermediate multi-segment resizes never emit pty-resize or poll
 
     // Output while hidden/unfitted appends text without pushing a bogus segment
     h.ctx.__emit('pty-output', { tabId: 'ssh_hidden', data: 'bg-motd\r\n' });
-    assert.deepEqual(clone(hiddenTab._contentColSegments), segs, 'unfitted hidden output does not append temporary cols segment');
+    assert.deepEqual(clone(hiddenTab._contentColSegments), expectedSegs, 'unfitted hidden output does not append temporary cols segment');
 
     // First visit fits cleanly to 100x30 and emits real 100x30
     h.ctx.TabManager.switchTo(hiddenTab.id);
@@ -906,7 +907,7 @@ test('backwards compatibility: legacy 60-col wrapped shell editing (no contentCo
     const savedLeg = clone(hLegacy.savedPayloads[0][0]);
     assert.deepEqual(
         savedLeg.contentColSegments,
-        [{ offset: legacy120.length, cols: 80 }],
+        [{ offset: legacy120.length, cols: 80, rows: 28 }],
         'legacy prefix stays untagged while tracked suffix records offset > 0',
     );
 
@@ -941,6 +942,7 @@ test('backwards compatibility: legacy 60-col wrapped shell editing (no contentCo
 
 test('lifecycle symmetry: unwired preservation, split/extract/collapse/drag clear, reconnect fallback, and restoreLocalContent=false clear', async t => {
     const segs = [{ offset: 0, cols: 120 }, { offset: 8, cols: 80 }];
+    const expectedSegs = segs.map(s => ({ ...s, rows: 30 }));
     const h = createRestoreHarness({ viewportCols: 120, viewportRows: 30 });
     t.after(() => h.disposeAll());
 
@@ -950,7 +952,7 @@ test('lifecycle symmetry: unwired preservation, split/extract/collapse/drag clea
         content: '120_part80_part\r\n', contentCols: 80, contentRows: 30, contentColSegments: segs,
     }]);
     await h.ctx.saveConfig();
-    assert.deepEqual(clone(h.savedPayloads[0][0].contentColSegments), segs, 'unwired tab retains contentColSegments');
+    assert.deepEqual(clone(h.savedPayloads[0][0].contentColSegments), expectedSegs, 'unwired tab retains backfilled contentColSegments');
 
     // 9b: Split, extract, collapse, and cross-tab drag all clear _contentColSegments
     const tabA = h.ctx.TabManager.tabs[0];
@@ -963,7 +965,7 @@ test('lifecycle symmetry: unwired preservation, split/extract/collapse/drag clea
     tabA.sshProfileId = 'prof_clear';
     h.ctx.TabManager.sshProfiles = [{ id: 'prof_clear', host: '10.0.0.9', username: 'root', clearOnConnect: true }];
     h.ctx.TabManager.reconnectTab(tabA.id);
-    assert.deepEqual(clone(tabA._contentColSegments), segs, 'clearOnConnect reconnect preserves existing multi-segment history');
+    assert.deepEqual(clone(tabA._contentColSegments), expectedSegs, 'clearOnConnect reconnect preserves existing multi-segment history');
     h.ctx.__tq.advance(500);
     h.ctx.wireTerminal(tabA, 'ssh_a2');
     await settleReplay(tabA.term);
@@ -974,7 +976,7 @@ test('lifecycle symmetry: unwired preservation, split/extract/collapse/drag clea
     h.ctx.TabManager.reconnectTab(tabA.id);
     assert.equal(tabA._contentCols, 120);
     assert.equal(tabA._contentRows, 30);
-    assert.deepEqual(clone(tabA._contentColSegments), [{ offset: 0, cols: 120 }], 'clearOnConnect seeds consistent _contentColSegments with fallback dims');
+    assert.deepEqual(clone(tabA._contentColSegments), [{ offset: 0, cols: 120, rows: 30 }], 'clearOnConnect seeds consistent _contentColSegments with fallback dims');
     h.ctx.__tq.advance(500);
     h.ctx.wireTerminal(tabA, 'ssh_a3');
     await settleReplay(tabA.term);
@@ -1098,7 +1100,7 @@ test('corrupt contentColSegments inputs degrade safely without throwing and resp
         contentColSegments: [{ offset: -1, cols: 50 }, { offset: 999, cols: 40 }],
     });
     assert.equal(tab._contentCols, 80);
-    assert.deepEqual(tab._contentColSegments, [{ offset: 0, cols: 80 }]);
+    assert.deepEqual(tab._contentColSegments, [{ offset: 0, cols: 80, rows: 24 }]);
     const ser = serializeTabCapture(tab, { restoreEnabled: true });
     assert.equal(ser.contentCols, 80);
     assert.equal('contentColSegments' in ser, false);
