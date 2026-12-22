@@ -4787,9 +4787,9 @@ pub async fn ssh_connect(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    // Optional reconnect start directory carried at top-level params (outside
-    // `profile` so execution-trust grants stay endpoint-scoped). Invalid values
-    // sanitize to None and never fail the connection.
+    // Optional reconnect start directory carried at top-level params (separate
+    // from the saved `profile` payload). Invalid values sanitize to None and
+    // never fail the connection.
     let start_dir =
         sanitize_ssh_start_dir(params.get("startDir").and_then(|v| v.as_str())).map(str::to_string);
 
@@ -6610,17 +6610,11 @@ fn reg_get_string(
     value: &str,
 ) -> Option<String> {
     use std::os::windows::ffi::OsStrExt;
-    use winapi::um::winreg::{RegGetValueW, RRF_NOEXPAND, RRF_RT_REG_SZ};
-    let subkey_wide: Option<Vec<u16>> = if subkey.is_empty() {
-        None
-    } else {
-        Some(
-            std::ffi::OsStr::new(subkey)
-                .encode_wide()
-                .chain(Some(0))
-                .collect(),
-        )
-    };
+    use winapi::um::winreg::{RegGetValueW, RRF_RT_REG_SZ};
+    let subkey_wide: Vec<u16> = std::ffi::OsStr::new(subkey)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     let value_wide: Vec<u16> = std::ffi::OsStr::new(value)
         .encode_wide()
         .chain(Some(0))
@@ -6630,17 +6624,15 @@ fn reg_get_string(
     let ret = unsafe {
         RegGetValueW(
             hive,
-            subkey_wide
-                .as_ref()
-                .map_or(std::ptr::null(), |w| w.as_ptr()),
+            subkey_wide.as_ptr(),
             value_wide.as_ptr(),
-            RRF_RT_REG_SZ | RRF_NOEXPAND,
+            RRF_RT_REG_SZ,
             std::ptr::null_mut(),
             buf.as_mut_ptr() as *mut _,
             &mut buf_size,
         )
     };
-    if ret != 0 || buf_size < 2 || buf_size as usize > buf.len() * 2 || buf_size % 2 != 0 {
+    if ret != 0 || buf_size < 2 {
         return None;
     }
     let len = (buf_size as usize / 2).saturating_sub(1); // drop the trailing NUL
@@ -8517,9 +8509,8 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
     // Key authentication owns the credential. A password left over from an
     // earlier password-auth configuration is irrelevant: decrypting it can
     // fail (the ciphertext is bound to the Windows user/machine that saved
-    // it) and would block a connect that only needs the key, and keeping it
-    // in the provenance would tie the startup grant to a secret this profile
-    // never uses. The key path (and its base) is the whole identity.
+    // it) and would block a connect that only needs the key. The key path
+    // (and its base) is the whole identity.
     if !key_path.is_empty() {
         let key_base = if PathBuf::from(key_path).is_absolute() {
             String::new()
@@ -8622,13 +8613,12 @@ pub fn revoke_credential(
 
 /// Rewrite one stored credential into the current at-rest format (batch C /
 /// #48). Legacy encodings (bare base64, `tauri:`, Electron OSCrypt) still
-/// authenticate but are not rememberable provenance, so every connect asked
-/// for a startup-grant confirmation again. The renderer passes the exact
-/// ciphertext the successful connect used; the profile is rewritten only while
-/// it still holds that value, which makes repeated and concurrent calls safe
-/// and lets a concurrent edit win. A non-empty key path is what makes the
-/// connection use publickey auth, so a password left beside it is dead weight
-/// and is dropped rather than decrypted.
+/// authenticate and are upgraded in place to DPAPI after a successful
+/// connect. The renderer passes the exact ciphertext the successful connect
+/// used; the profile is rewritten only while it still holds that value, which
+/// makes repeated and concurrent calls safe and lets a concurrent edit win. A
+/// non-empty key path is what makes the connection use publickey auth, so a
+/// password left beside it is dead weight and is dropped rather than decrypted.
 ///
 /// Split from the command (explicit paths, no lock) for unit testing.
 fn upgrade_ssh_profile_auth_in(

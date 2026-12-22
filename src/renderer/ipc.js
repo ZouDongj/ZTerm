@@ -804,12 +804,12 @@ function _applySshConnected(attemptId, tabId, opts) {
     return true;
 }
 
-// A stored password from an older format still authenticates but cannot back
-// a reusable startup grant; a key profile may still carry a ciphertext it
-// never uses. After a successful connect, ask the backend to rewrite that one
-// profile in place (it only writes while the profile still holds the value
-// this connect used) and patch memory so a later profile save cannot restore
-// the old ciphertext. Failures stay silent: the next connect retries.
+// A stored password from an older format still authenticates and is upgraded
+// in place to DPAPI at rest; a key profile may also carry leftover ciphertext
+// it never uses. After a successful connect, ask the backend to rewrite that
+// one profile in place (only while it still holds the value this connect used)
+// and patch memory so a later profile save cannot restore stale ciphertext.
+// Failures stay silent: the next connect retries.
 function _sshProfileUsesKeyAuth(profile) {
     if (!profile) return false;
     // A non-empty key path is what makes the backend pick publickey auth;

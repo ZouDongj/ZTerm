@@ -264,46 +264,8 @@ fn normalize_local_path(raw: &str, base: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-#[cfg(windows)]
-fn has_conflicting_pathext_sibling(path: &Path) -> bool {
-    let extensions = std::env::var_os("PATHEXT").unwrap_or_else(|| ".EXE".into());
-    let target = path.to_string_lossy();
-    for entry in std::env::split_paths(&extensions) {
-        let Some(ext) = entry.to_str().and_then(|s| s.strip_prefix('.')) else {
-            continue;
-        };
-        if ext.is_empty() {
-            continue;
-        }
-        let sibling = path.with_extension(ext);
-        if !sibling.to_string_lossy().eq_ignore_ascii_case(&target)
-            && std::fs::metadata(&sibling).is_ok()
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_launchable_file(path: &Path) -> bool {
-    match std::fs::metadata(path) {
-        Ok(meta) => meta.is_file(),
-        // Older Windows builds can return ERROR_CANT_ACCESS_FILE (1920) when
-        // probing AppExecutionAlias reparse points; verify the alias stub
-        // directly and ensure portable-pty's PATHEXT loop cannot pick a sibling.
-        #[cfg(windows)]
-        Err(error) if error.raw_os_error() == Some(1920) => {
-            use std::os::windows::fs::MetadataExt;
-            use winapi::um::winnt::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
-            std::fs::symlink_metadata(path).is_ok_and(|meta| {
-                let attrs = meta.file_attributes();
-                !meta.file_type().is_symlink()
-                    && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
-                    && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            }) && !has_conflicting_pathext_sibling(path)
-        }
-        Err(_) => false,
-    }
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 fn probe_launchable_program(base: PathBuf, already_exe: bool) -> Option<PathBuf> {
@@ -389,9 +351,20 @@ fn resolve_local_program(shell: &str, context: &Context) -> Result<PathBuf, Stri
     Err(format!("startup executable not found in PATH: {shell}"))
 }
 
+fn normalize_bare_drive_cwd(raw: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = raw.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return std::borrow::Cow::Owned(format!("{raw}\\"));
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
 fn resolve_local_cwd(raw_cwd: Option<&str>, context: &Context) -> Result<PathBuf, String> {
     let dir = match raw_cwd.filter(|value| !value.is_empty()) {
-        Some(path) => normalize_local_path(path, &context.current)?,
+        Some(path) => {
+            let expanded = normalize_bare_drive_cwd(path);
+            normalize_local_path(&expanded, &context.current)?
+        }
         None => normalize_separators(&context.default_cwd),
     };
     validate_local_cwd(&dir)?;
@@ -938,15 +911,59 @@ mod tests {
             PathBuf::from(r"\\server\share\folder")
         );
 
-        // Drive-relative paths ("C:foo.exe", "C:sub") must fail instead of staying unanchored.
-        assert!(record_with(
-            "local",
-            "local:drive-rel-exe",
-            &json!({ "shell": "C:foo.exe" }),
-            AuthSource::none(),
-            &fixture.context,
-        )
-        .is_err());
+        // Bare drive letter startup dirs ("D:", "d:") normalize to drive root ("D:\"),
+        // whereas partial drive-relative paths ("C:sub") and bare-drive shells remain rejected.
+        let drive_prefix = match fixture.root.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => match prefix.kind() {
+                std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
+                    format!("{}:", letter as char)
+                }
+                other => panic!("expected disk prefix in fixture.root, got {other:?}"),
+            },
+            other => panic!("expected path prefix in fixture.root, got {other:?}"),
+        };
+        for drive in [&drive_prefix, &drive_prefix.to_ascii_lowercase()] {
+            let bare_rec = record_with(
+                "local",
+                &format!("local:bare-drive-{drive}"),
+                &json!({ "shell": "powershell.exe", "cwd": drive }),
+                AuthSource::none(),
+                &fixture.context,
+            )
+            .unwrap();
+            assert_eq!(
+                bare_rec.frozen["cwd"].as_str().unwrap(),
+                format!("{drive}\\")
+            );
+        }
+        if let Some(unused_letter) = (b'A'..=b'Z')
+            .rev()
+            .map(char::from)
+            .find(|letter| !Path::new(&format!("{letter}:\\")).exists())
+        {
+            let err = record_with(
+                "local",
+                "local:missing-bare-drive-cwd",
+                &json!({ "shell": "powershell.exe", "cwd": format!("{unused_letter}:") }),
+                AuthSource::none(),
+                &fixture.context,
+            )
+            .err()
+            .unwrap();
+            assert!(err.contains(&format!("{unused_letter}:\\")), "{err}");
+        }
+
+        // Drive-relative paths ("C:foo.exe", "C:sub") and bare drive shells ("C:") must fail.
+        for bad_shell in ["C:", "C:foo.exe"] {
+            assert!(record_with(
+                "local",
+                "local:drive-rel-exe",
+                &json!({ "shell": bad_shell }),
+                AuthSource::none(),
+                &fixture.context,
+            )
+            .is_err());
+        }
         assert!(record_with(
             "local",
             "local:drive-rel-cwd",

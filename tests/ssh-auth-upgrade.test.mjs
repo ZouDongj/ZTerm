@@ -1,11 +1,10 @@
 // Legacy stored SSH passwords are upgraded after a successful connect
 // (batch C / issue #48).
 //
-// A legacy encoding (bare base64, tauri:, Electron OSCrypt) still
-// authenticates, but the credential provenance is not rememberable, so every
-// connect asked for a startup-grant confirmation again. The renderer now asks
-// the backend to rewrite that one profile in place after the connect succeeds
-// and patches the in-memory profile with the returned ciphertext.
+// Legacy encodings (bare base64, tauri:, Electron OSCrypt) still authenticate
+// and are upgraded in place to current DPAPI at-rest encryption. The renderer
+// asks the backend to rewrite that one profile after the connect succeeds and
+// patches the in-memory profile with the returned ciphertext.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadVm, wiredTab } from './helpers/renderer-vm.mjs';

@@ -175,7 +175,7 @@ function showConfirm(msg, onOk, okText, tone, onDismiss) {
         okBtn.textContent = '删除';
         okBtn.className = 'btn-danger';
         // Focus restoration must never prevent onDismiss from settling a
-        // pending trust or upload promise.
+        // pending confirmation or upload promise.
         _restoreFocusAfterModal();
         if (!accepted && typeof onDismiss === 'function') {
             try { onDismiss(); } catch (error) { console.error('[ZTerm] confirm dismiss callback failed:', error); }
