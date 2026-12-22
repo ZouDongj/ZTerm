@@ -907,7 +907,7 @@ test('backwards compatibility: legacy 60-col wrapped shell editing (no contentCo
     const savedLeg = clone(hLegacy.savedPayloads[0][0]);
     assert.deepEqual(
         savedLeg.contentColSegments,
-        [{ offset: legacy120.length, cols: 80, rows: 28 }],
+        [{ offset: legacy120.length + REPLAY_EPILOGUE.length, cols: 80, rows: 28 }],
         'legacy prefix stays untagged while tracked suffix records offset > 0',
     );
 

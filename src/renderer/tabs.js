@@ -2533,6 +2533,7 @@ const TabManager = {
             delete tab._contentCols;
             delete tab._contentRows;
             delete tab._contentColSegments;
+            delete tab._replaySeparatorPending;
         }
         tab._altScreen = owner?._altScreen === true;
         tab._bgUnread = owner?._bgUnread === true;
