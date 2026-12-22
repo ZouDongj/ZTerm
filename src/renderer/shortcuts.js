@@ -1115,9 +1115,9 @@ document.addEventListener('keydown', e => {
         if (document.querySelector('.overlay.open')) {
             closeAllOverlays();
             // Split-aware refocus: a split tab has tab.term === null, so the
-            // focused pane must be resolved at fire time. A queued dialog can
-            // take the shared overlay in the same task (execution-trust opens
-            // the next prompt as soon as the visible one settles); it owns the
+            // focused pane must be resolved at fire time. A follow-up dialog can
+            // take the shared overlay before this timer fires (for example when
+            // queued by a closing dialog's onDismiss microtask); it owns the
             // keyboard, so never steal focus back to the terminal.
             setTimeout(() => {
                 if (document.querySelector('.overlay.open')) return;

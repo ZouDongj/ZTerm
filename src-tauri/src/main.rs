@@ -42,7 +42,6 @@ async fn main() {
         .invoke_handler(tauri::generate_handler![
             zterm::get_profiles,
             zterm::prepare_execution,
-            zterm::decide_execution,
             zterm::cancel_execution,
             zterm::pty_create,
             zterm::pty_input,

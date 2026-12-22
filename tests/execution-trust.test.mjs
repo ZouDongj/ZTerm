@@ -6,47 +6,22 @@ import vm from 'node:vm';
 const read = name => fs.readFileSync(new URL('../src/' + name, import.meta.url), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(handler = () => Promise.resolve({ challengeId: 'challenge', description: 'fixture command', canRemember: false })) {
-    const calls = [], toasts = [], confirms = [], intervals = new Map();
-    let timerId = 0, nonce = 0;
-    const elements = new Map();
-    function element() {
-        const classes = new Set();
-        return { textContent: '', checked: false, children: [],
-            classList: { add: name => classes.add(name), remove: name => classes.delete(name), contains: name => classes.has(name) },
-            append(...children) { this.children.push(...children); },
-            insertAdjacentElement(_where, child) { this.after = child; },
-            addEventListener(name, callback) { this[name] = callback; },
-            remove() { this.removed = true; },
-        };
-    }
-    for (const id of ['confirm-msg', 'confirm-ok']) elements.set(id, element());
+function fixture(handler = () => Promise.resolve({ ticket: 'approved' })) {
+    const calls = [], toasts = [], confirms = [];
+    let nonce = 0;
     const context = vm.createContext({
         window: {}, console: { log() {}, warn() {}, error() {} },
         crypto: { randomUUID: () => `nonce-${++nonce}` },
-        _activeConfirmCleanup: null, _activeHostkeyCleanup: null,
-        document: { getElementById: id => elements.get(id) || null,
-            createElement: element, createTextNode: text => ({ textContent: text }) },
+        document: { getElementById: () => null },
         TabManager: { tabs: [{ id: 'local-owner', type: 'local' }], _closingTabs: new Set() },
         getAllPanes: tab => tab.splitRoot?.children || [],
-        setInterval: callback => { const id = ++timerId; intervals.set(id, callback); return id; },
-        clearInterval: id => intervals.delete(id),
-        setTimeout: () => ++timerId, clearTimeout() {},
         showToast: (...args) => toasts.push(args),
+        showConfirm: (...args) => confirms.push(args),
         ipcRenderer: { invoke: (name, payload) => { calls.push({ name, payload }); return handler(name, payload); } },
         sshAttempts: { ownerWants: () => true, ownerAttempt: () => null },
     });
-    context.showConfirm = (message, onOk, label, tone) => {
-        const cleanup = () => { if (context._activeConfirmCleanup === cleanup) context._activeConfirmCleanup = null; };
-        context._activeConfirmCleanup = cleanup;
-        const confirm = { message, label, tone, cleanup,
-            approve: () => { cleanup(); onOk(); }, cancel: cleanup };
-        confirms.push(confirm);
-        return cleanup;
-    };
     vm.runInContext(read('renderer/execution-trust.js'), context);
-    return { context, broker: context.window.ZTermExecutionTrust, calls, toasts, confirms, elements,
-        pulse: () => [...intervals.values()].forEach(callback => callback()) };
+    return { context, broker: context.window.ZTermExecutionTrust, calls, toasts, confirms };
 }
 
 function localResults(f) {
@@ -76,79 +51,64 @@ function localResults(f) {
     return { emit: payload => listener({}, payload), disposed };
 }
 
-test('unapproved local startup sends no launch before explicit confirmation', async () => {
-    const f = fixture((name) => Promise.resolve(name === 'prepare-execution'
-        ? { challengeId: 'one', description: '<script>fixture</script>', canRemember: false } : { ticket: 'approved' }));
+test('local startup obtains a direct one-use ticket and clones payload without showing a confirm dialog', async () => {
+    const f = fixture();
     const launches = [];
     const request = { requestId: 'local-owner', shell: 'fixture.exe', args: ['original'], cwd: 'D:/fixture' };
     const running = f.broker.startLocal(request, payload => { launches.push(payload); return Promise.resolve(); });
-    await tick();
-    assert.equal(launches.length, 0);
-    assert.equal(f.confirms[0].message, '<script>fixture</script>', 'the existing confirm renderer receives plain text');
-    assert.equal(f.confirms[0].tone, 'primary', 'one-time execution consents also use the primary tone');
-    assert.equal(f.elements.get('confirm-msg').after, undefined, 'custom local approval has no remember checkbox');
     request.args[0] = 'mutated';
-    f.confirms[0].approve();
     await running;
+    assert.equal(f.confirms.length, 0);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0].name, 'prepare-execution');
+    assert.equal(f.calls[0].payload.kind, 'local');
     assert.equal(launches.length, 1);
     assert.equal(launches[0].args[0], 'original');
     assert.equal(launches[0].executionTicket, 'approved');
-    assert.deepEqual(JSON.parse(JSON.stringify(f.calls.find(call => call.name === 'decide-execution').payload)),
-        { challengeId: 'one', allow: true, remember: false });
+    assert.equal(launches[0].executionOwner, f.calls[0].payload.owner);
 });
 
-test('SSH remember is explicit and the decision carries no mutable execution payload', async () => {
-    const f = fixture(name => Promise.resolve(name === 'prepare-execution'
-        ? { challengeId: 'one', description: 'fixture', canRemember: true } : { ticket: 'approved' }));
-    const running = f.broker.authorizeSsh({ host: '192.0.2.10', port: 22, username: 'fixture' }, 'remember');
-    await tick();
-    const label = f.elements.get('confirm-msg').after;
-    label.children[0].checked = true;
-    label.children[0].change();
-    assert.equal(f.elements.get('confirm-ok').textContent, '允许并记住');
-    f.confirms[0].approve();
-    const authorized = await running;
-    assert.deepEqual(JSON.parse(JSON.stringify(f.calls.find(call => call.name === 'decide-execution').payload)),
-        { challengeId: 'one', allow: true, remember: true });
-    assert.equal(authorized.executionOwner, 'ssh:remember');
-    assert.equal(authorized.executionTicket, 'approved');
-    assert.equal(label.removed, true);
-});
-
-test('rememberable local consent uses the primary tone and offers an explicit remember', async () => {
-    const f = fixture(name => Promise.resolve(name === 'prepare-execution'
-        ? { challengeId: 'git', description: 'standard Git Bash fixture', canRemember: true } : { ticket: 'approved' }));
-    const running = f.broker.startLocal({ requestId: 'local-owner', shell: 'D:/Program Files/Git/bin/bash.exe', args: ['-i'] }, () => {});
-    await tick();
-    assert.equal(f.confirms[0].tone, 'primary', 'execution authorization is a launch consent, not a destructive action');
-    assert.equal(f.confirms[0].label, '仅本次允许');
-    const label = f.elements.get('confirm-msg').after;
-    assert.ok(label, 'a rememberable local challenge offers the remember checkbox');
-    label.children[0].checked = true;
-    label.children[0].change();
-    assert.equal(f.elements.get('confirm-ok').textContent, '允许并记住');
-    f.confirms[0].approve();
-    await running;
-    assert.deepEqual(JSON.parse(JSON.stringify(f.calls.find(call => call.name === 'decide-execution').payload)),
-        { challengeId: 'git', allow: true, remember: true });
-});
-
-test('closing a local owner cancels its challenge and stale approval cannot launch', async () => {
-    const f = fixture(name => Promise.resolve(name === 'prepare-execution'
-        ? { challengeId: 'one', description: 'fixture', canRemember: false } : { ticket: 'approved' }));
+test('prepare-execution rejection cancels without emitting duplicate requestId error and preserves spawnError claim', async () => {
+    const f = fixture(name => name === 'prepare-execution'
+        ? Promise.reject(new Error('startup directory does not exist')) : Promise.resolve());
+    const results = localResults(f);
     let launches = 0;
-    const running = f.broker.startLocal({ requestId: 'local-owner', shell: 'fixture.exe' }, () => { launches++; });
-    await tick();
-    f.context.TabManager._closingTabs.add('local-owner');
-    f.broker.cancelOwner(f.context.TabManager.tabs[0]);
-    f.confirms[0].approve();
-    await running;
+    await f.broker.startLocal({ requestId: 'local-owner', shell: 'powershell.exe', cwd: 'D:/missing' }, () => { launches++; });
     assert.equal(launches, 0);
-    assert.equal(f.calls.some(call => call.name === 'decide-execution'), false);
-    assert.ok(f.calls.some(call => call.name === 'cancel-execution' && call.payload.requestId === 'local-owner'));
+    const cancelCall = f.calls.find(c => c.name === 'cancel-execution');
+    assert.ok(cancelCall && !('requestId' in cancelCall.payload), 'unprepared failure must not emit duplicate cancel requestId');
+    assert.equal(f.toasts.length, 1);
+    assert.match(String(f.toasts[0][0]), /startup directory does not exist/);
+    const owner = f.calls[0].payload.owner;
+    results.emit({ requestId: 'local-owner', executionOwner: owner, tabId: '', spawnError: 'missing dir' });
+    assert.equal(f.context.TabManager.tabs[0]._sessionFailed, true);
+    assert.ok(f.context.TabManager.tabs[0].term.text.includes('missing dir'));
 });
 
-test('a close before preparation replies cannot create a late launch', async () => {
+test('missing native ticket fails closed, notifies error, and prevents launch', async () => {
+    const f = fixture(() => Promise.resolve({}));
+    let launches = 0;
+    await f.broker.startLocal({ requestId: 'local-owner', shell: 'fixture.exe' }, () => { launches++; });
+    assert.equal(launches, 0);
+    assert.equal(f.calls.filter(c => c.name === 'cancel-execution').length, 1);
+    assert.equal(f.toasts.length, 1);
+    assert.match(String(f.toasts[0][0]), /启动凭证无效/);
+});
+
+test('post-authorize pty-create rejection omits cancel requestId so spawnError is not masked', async () => {
+    const f = fixture(name => name === 'prepare-execution'
+        ? Promise.resolve({ ticket: 'approved' })
+        : name === 'pty-create'
+            ? Promise.reject(new Error('spawn failed (cwd: D:/gone)'))
+            : Promise.resolve());
+    await f.broker.startLocal({ requestId: 'local-owner', shell: 'powershell.exe' }, payload => f.context.ipcRenderer.invoke('pty-create', payload));
+    const cancelCall = f.calls.find(c => c.name === 'cancel-execution');
+    assert.ok(cancelCall && !('requestId' in cancelCall.payload), 'post-authorize pty-create rejection must not send a second requestId cancel');
+    assert.equal(f.toasts.length, 1);
+    assert.match(String(f.toasts[0][0]), /spawn failed/);
+});
+
+test('closing a local owner while prepare-execution is in flight cancels cleanly and prevents launch', async () => {
     let reply;
     const f = fixture(name => name === 'prepare-execution'
         ? new Promise(resolve => { reply = resolve; }) : Promise.resolve());
@@ -161,6 +121,7 @@ test('a close before preparation replies cannot create a late launch', async () 
     await running;
     assert.equal(launches, 0);
     assert.equal(f.confirms.length, 0);
+    assert.ok(f.calls.some(call => call.name === 'cancel-execution' && call.payload.owner === f.calls[0].payload.owner));
 });
 
 test('late preparation failure cannot replace a successor using the same request id', async () => {
@@ -187,26 +148,19 @@ test('late preparation failure cannot replace a successor using the same request
     assert.deepEqual(results.disposed, []);
 });
 
-test('late approved decision and cancellation result stay bound to the canceled generation', async () => {
-    let approveFirst;
+test('late preparation ticket and cancellation result stay bound to the canceled generation', async () => {
+    let resolveFirst;
     let preparations = 0;
-    const f = fixture(name => {
-        if (name === 'prepare-execution') return Promise.resolve(++preparations === 1
-            ? { challengeId: 'first', description: 'fixture' } : { ticket: 'current' });
-        if (name === 'decide-execution') return new Promise(resolve => { approveFirst = resolve; });
-        return Promise.resolve();
-    });
+    const f = fixture(name => name === 'prepare-execution' && ++preparations === 1
+        ? new Promise(resolve => { resolveFirst = resolve; }) : Promise.resolve({ ticket: 'current' }));
     const results = localResults(f);
     const launches = [];
     const request = { requestId: 'local-owner', shell: 'fixture.exe' };
     const first = f.broker.startLocal(request, payload => { launches.push(payload); });
     const firstOwner = f.calls[0].payload.owner;
-    await tick();
-    f.confirms[0].approve();
-    await tick();
     const next = f.broker.startLocal(request, payload => { launches.push(payload); });
     await next;
-    approveFirst({ ticket: 'stale-approved' });
+    resolveFirst({ ticket: 'stale-ticket' });
     await first;
     results.emit({ requestId: request.requestId, executionOwner: firstOwner, tabId: '', spawnError: 'old cancellation' });
     results.emit({ requestId: request.requestId, executionOwner: firstOwner, tabId: 'stale-backend' });
@@ -281,30 +235,14 @@ test('same pending local request follows a pane migration', async () => {
     assert.deepEqual(results.disposed, []);
 });
 
-test('authorization waits behind an unrelated modal without replacing it', async () => {
-    const f = fixture(name => Promise.resolve(name === 'prepare-execution'
-        ? { challengeId: 'one', description: 'fixture' } : { ticket: 'approved' }));
-    const previous = () => {};
-    f.context._activeConfirmCleanup = previous;
-    const running = f.broker.startLocal({ requestId: 'local-owner', shell: 'fixture.exe' }, () => Promise.resolve());
-    await tick();
-    assert.equal(f.context._activeConfirmCleanup, previous);
-    assert.equal(f.confirms.length, 0);
-    f.context._activeConfirmCleanup = null;
-    f.pulse();
-    f.confirms[0].cancel();
-    f.pulse();
-    await running;
-    assert.equal(f.calls.some(call => call.name === 'decide-execution'), false);
-});
-
-test('actual shared-default restore crosses the polyfill authorization boundary', async () => {
+test('actual shared-default restore crosses the polyfill ticket boundary directly', async () => {
+    let resolvePrepare;
     const native = [];
     const f = fixture();
     f.context.window.__TAURI__ = {
         core: { invoke: (command, { args }) => {
             native.push({ command, payload: args[0] });
-            if (command === 'prepare_execution') return Promise.resolve({ challengeId: 'shared', description: 'fixture launch' });
+            if (command === 'prepare_execution') return new Promise(resolve => { resolvePrepare = resolve; });
             return Promise.resolve();
         } }, event: { listen: () => Promise.resolve(() => {}) },
     };
@@ -325,13 +263,19 @@ test('actual shared-default restore crosses the polyfill authorization boundary'
     assert.deepEqual(native.map(call => call.command), ['prepare_execution']);
     assert.equal(native[0].payload.payload.shell, 'fixture.exe');
     assert.equal(native[0].payload.payload.cwd, 'D:/fixture');
-    f.confirms[0].cancel(); f.pulse(); await tick();
-    assert.equal(native.some(call => call.command === 'pty_create'), false);
+    resolvePrepare({ ticket: 'direct-ticket' });
+    await tick();
+    await tick();
+    assert.deepEqual(native.map(call => call.command), ['prepare_execution', 'pty_create']);
+    assert.equal(native[1].payload.executionTicket, 'direct-ticket');
+    assert.equal(native[1].payload.shell, 'fixture.exe');
+    assert.equal(native[1].payload.cwd, 'D:/fixture');
 });
 
-test('SSH confirmation precedes handshake-slot acquisition and cancellation stays attempt-bound', async () => {
-    const f = fixture(name => Promise.resolve(name === 'prepare-execution'
-        ? { challengeId: 'ssh', description: 'SSH fixture' } : { ticket: 'approved' }));
+test('SSH ticket preparation precedes handshake-slot acquisition and cancellation stays attempt-bound', async () => {
+    let reply;
+    const f = fixture(name => name === 'prepare-execution'
+        ? new Promise(resolve => { reply = resolve; }) : Promise.resolve());
     const attempts = new Set(['attempt']);
     const invoked = [];
     f.context.sshAttempts = {
@@ -346,7 +290,7 @@ test('SSH confirmation precedes handshake-slot acquisition and cancellation stay
     assert.equal(f.calls.some(call => call.name === 'ssh-connect'), false);
     attempts.delete('attempt');
     f.broker.cancel('ssh:attempt');
-    f.confirms[0].approve();
+    reply({ ticket: 'cancelled-ticket' });
     await tick();
     assert.equal(f.calls.some(call => call.name === 'ssh-connect'), false);
     assert.equal(invoked.includes('slot'), false);

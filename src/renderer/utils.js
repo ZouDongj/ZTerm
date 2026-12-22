@@ -28,9 +28,9 @@ function closeAllOverlays() {
     // hostkey dialog owes the backend a decision on EVERY dismissal
     // (check_server_key awaits it; a dialog that just loses .open hangs the
     // connection attempt forever). The confirm dialog settles its onDismiss
-    // callback for a visible execution-trust or upload-overwrite prompt, and
-    // clears its pointer so a queued trust request is not blocked by a stale
-    // cleanup. Both cleanups are idempotent.
+    // callback for a visible confirmation dialog (for example upload-overwrite),
+    // and clears its pointer so a follow-up prompt queued after dismissal is
+    // not blocked by a stale cleanup. Both cleanups are idempotent.
     if (typeof _activeHostkeyCleanup === 'function' && _activeHostkeyCleanup) _activeHostkeyCleanup();
     if (_activeConfirmCleanup) _activeConfirmCleanup();
     document.querySelectorAll('.overlay.open').forEach(o => o.classList.remove('open'));
@@ -175,7 +175,7 @@ function showConfirm(msg, onOk, okText, tone, onDismiss) {
         okBtn.textContent = '删除';
         okBtn.className = 'btn-danger';
         // Focus restoration must never prevent onDismiss from settling a
-        // pending trust or upload promise.
+        // pending confirmation or upload promise.
         _restoreFocusAfterModal();
         if (!accepted && typeof onDismiss === 'function') {
             try { onDismiss(); } catch (error) { console.error('[ZTerm] confirm dismiss callback failed:', error); }

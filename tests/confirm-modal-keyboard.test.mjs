@@ -12,6 +12,8 @@ import vm from 'node:vm';
 import { loadVm } from './helpers/renderer-vm.mjs';
 
 const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
+const shortcutsSrc = readFileSync(new URL('../src/renderer/shortcuts.js', import.meta.url), 'utf8');
+const shortcutUtilsSrc = readFileSync(new URL('../src/renderer/shortcut-utils.js', import.meta.url), 'utf8');
 
 // Same loader as ssh-hostkey-decision.test.mjs: utils.js runs after the VM's
 // scripts, sharing one global scope, with its requires resolving to the VM
@@ -189,7 +191,7 @@ test('a confirm layered on another open overlay does not steal focus to the term
         'the still-open overlay keeps the keyboard — no focus jump behind its back (pre-fix behavior)');
 });
 
-// Execution authorization opts into the primary tone; cleanup restores danger.
+// Non-destructive prompts opt into the primary tone; cleanup restores danger.
 test('showConfirm tone styles the allow button once and cleanup restores the shared default', () => {
     const ctx = loadVm();
     loadUtils(ctx);
@@ -197,9 +199,9 @@ test('showConfirm tone styles the allow button once and cleanup restores the sha
     const tab = tabWithTerminal(ctx, 't4', 'b4');
     installRefocusStub(ctx, tab.term);
 
-    ctx.showConfirm('共享启动配置需要本账户确认。', () => {}, '仅本次允许', 'primary');
+    ctx.showConfirm('确认打开外部地址？', () => {}, '继续打开', 'primary');
     const ok = okBtn(ctx);
-    assert.equal(ok.className, 'btn-primary', 'the execution consent allow button is primary, not destructive');
+    assert.equal(ok.className, 'btn-primary', 'non-destructive confirm allow button is primary');
     assert.ok(ctx.document.activeElement === cancelBtn(ctx),
         'the safe default (cancel) still owns the keyboard under a primary tone');
 
@@ -252,7 +254,7 @@ test('showConfirm onDismiss fires once for cancel, backdrop and supersede, never
 });
 
 // A throwing focus handoff must not strand the work behind the dialog: the
-// dismissal callback (execution-trust or SFTP upload) has to run regardless.
+// dismissal callback (e.g. SFTP upload-overwrite) has to run regardless.
 test('onDismiss still runs when restoring terminal focus throws', () => {
     const ctx = loadVm();
     loadUtils(ctx);
@@ -265,4 +267,92 @@ test('onDismiss still runs when restoring terminal focus throws', () => {
     ctx.closeAllOverlays();
 
     assert.equal(dismissed, 1, 'the dismissal still settles pending work');
+});
+
+test('closeAllOverlays clears _activeConfirmCleanup so later confirm modals work normally', () => {
+    const ctx = loadVm();
+    loadUtils(ctx);
+    const overlayEl = mountConfirmDom(ctx);
+    ctx.showConfirm('plain delete', () => {});
+    assert.notEqual(vm.runInContext('_activeConfirmCleanup', ctx), null);
+
+    ctx.closeAllOverlays();
+    assert.equal(vm.runInContext('_activeConfirmCleanup', ctx), null, 'Escape clears cleanup pointer');
+
+    let okCount = 0;
+    ctx.showConfirm('later prompt', () => { okCount++; });
+    assert.equal(overlayEl.classList.contains('open'), true, 'subsequent confirm dialog is not blocked');
+    assert.equal(ctx.document.getElementById('confirm-msg').textContent, 'later prompt');
+    okBtn(ctx).dispatch('click');
+    assert.equal(okCount, 1);
+    assert.equal(overlayEl.classList.contains('open'), false);
+});
+
+test('Escape opening a follow-up confirm from onDismiss keeps keyboard focus on the second dialog', async () => {
+    const ctx = loadVm();
+    loadUtils(ctx);
+    const overlayEl = mountConfirmDom(ctx);
+    const timers = [];
+    const focusLog = [];
+    let seq = 0;
+    let now = 0;
+    ctx.setTimeout = (fn, ms = 0) => {
+        const id = ++seq;
+        timers.push({ id, fn, at: now + (Number(ms) || 0) });
+        return id;
+    };
+    ctx.clearTimeout = id => {
+        const index = timers.findIndex(timer => timer.id === id);
+        if (index >= 0) timers.splice(index, 1);
+    };
+    ctx._refocusActiveTerminal = () => {
+        focusLog.push(ctx.document.activeElement);
+        ctx.document.activeElement = ctx.document.body;
+    };
+    const listeners = [];
+    const add = ctx.document.addEventListener.bind(ctx.document);
+    ctx.document.addEventListener = (type, fn, capture) => {
+        if (type === 'keydown' && capture) listeners.push(fn);
+        add(type, fn, capture);
+    };
+    vm.runInContext(shortcutUtilsSrc, ctx, { filename: 'shortcut-utils.js' });
+    vm.runInContext(shortcutsSrc, ctx, { filename: 'shortcuts.js' });
+
+    let firstDismissed = 0;
+    let secondDismissed = 0;
+    ctx.showConfirm('first prompt', () => {}, '确定', undefined, () => {
+        firstDismissed++;
+        queueMicrotask(() => {
+            ctx.showConfirm('second prompt', () => {}, '确定', undefined, () => { secondDismissed++; });
+        });
+    });
+    assert.equal(overlayEl.classList.contains('open'), true);
+
+    const escapeEvent = {
+        key: 'Escape', isComposing: false, keyCode: 0,
+        target: { tagName: 'TEXTAREA', classList: { contains: () => false } },
+        preventDefault() {}, stopPropagation() {},
+    };
+    for (const fn of listeners) fn(escapeEvent);
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(firstDismissed, 1, 'first confirm dismissed once');
+    assert.equal(secondDismissed, 0, 'second confirm stays open');
+    assert.equal(overlayEl.classList.contains('open'), true, 'second confirm took over overlay');
+    assert.equal(ctx.document.getElementById('confirm-msg').textContent, 'second prompt');
+    assert.equal(ctx.document.activeElement, cancelBtn(ctx), 'second confirm owns keyboard focus');
+
+    // Clear the synchronous refocus emitted when closing the first confirm;
+    // only the 50ms delayed Escape refocus must stay away while the second is open.
+    focusLog.length = 0;
+    now += 50;
+    for (const timer of timers.filter(t => t.at <= now).sort((a, b) => a.at - b.at || a.id - b.id)) {
+        timer.fn();
+    }
+    assert.equal(focusLog.length, 0, '50ms delayed refocus must not steal focus from open follow-up confirm');
+    assert.equal(ctx.document.activeElement, cancelBtn(ctx), 'focus stays on second confirm modal');
+
+    ctx.closeAllOverlays();
+    assert.equal(secondDismissed, 1);
+    assert.equal(overlayEl.classList.contains('open'), false);
 });

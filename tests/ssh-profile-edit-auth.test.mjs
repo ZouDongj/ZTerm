@@ -1,11 +1,10 @@
 // Key authentication must not keep a password secret (batch C / C3).
 //
 // A profile that switched from password to key auth kept the old ciphertext in
-// `encryptedPassword`. The backend then decrypted a secret the profile never
-// uses (failing the whole connect when the config came from another Windows
-// user/machine) and tied its startup-grant fingerprint to that secret, so the
-// grant was never reusable. The edit dialog now drops the ciphertext in key
-// mode and refuses a key profile with no key path.
+// `encryptedPassword`. The backend could fail trying to decrypt that unused
+// secret when the config came from another Windows user/machine. The edit
+// dialog now drops the ciphertext in key mode and refuses a key profile with
+// no key path.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadSshVm, runIn } from './helpers/manager-vm.mjs';

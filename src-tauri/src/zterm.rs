@@ -1468,29 +1468,6 @@ pub async fn prepare_execution(
 }
 
 #[tauri::command]
-pub async fn decide_execution(args: Vec<Value>) -> Result<Value, String> {
-    let request = args.first().cloned().unwrap_or(json!({}));
-    let challenge_id = request
-        .get("challengeId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let allow = request
-        .get("allow")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let remember = request
-        .get("remember")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    tokio::task::spawn_blocking(move || {
-        crate::execution_trust::decide(&challenge_id, allow, remember)
-    })
-    .await
-    .unwrap_or_else(|e| Err(format!("execution decide task failed: {e}")))
-}
-
-#[tauri::command]
 pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), String> {
     let request = args.first().cloned().unwrap_or(json!({}));
     let owner = request
@@ -1508,7 +1485,7 @@ pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), St
         .unwrap_or_else(|e| Err(format!("execution cancel task failed: {e}")))?;
     if owner.starts_with("local:") {
         if let Some(request_id) = request_id {
-            let _ = app.emit("pty-created", json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":"启动已取消或授权已失效" }));
+            let _ = app.emit("pty-created", json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":"启动已取消" }));
         }
     }
     Ok(())
@@ -4810,9 +4787,9 @@ pub async fn ssh_connect(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    // Optional reconnect start directory carried at top-level params (outside
-    // `profile` so execution-trust grants stay endpoint-scoped). Invalid values
-    // sanitize to None and never fail the connection.
+    // Optional reconnect start directory carried at top-level params (separate
+    // from the saved `profile` payload). Invalid values sanitize to None and
+    // never fail the connection.
     let start_dir =
         sanitize_ssh_start_dir(params.get("startDir").and_then(|v| v.as_str())).map(str::to_string);
 
@@ -6627,8 +6604,7 @@ fn path_which(exe: &str) -> Option<String> {
 }
 
 // Read a registry string value (Win32 API, avoids spawning a reg.exe console subprocess that would slow startup)
-// Crate-visible: execution_trust reuses it for the machine-level Git registration lookup.
-pub(crate) fn reg_get_string(
+fn reg_get_string(
     hive: winapi::shared::minwindef::HKEY,
     subkey: &str,
     value: &str,
@@ -8533,9 +8509,8 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
     // Key authentication owns the credential. A password left over from an
     // earlier password-auth configuration is irrelevant: decrypting it can
     // fail (the ciphertext is bound to the Windows user/machine that saved
-    // it) and would block a connect that only needs the key, and keeping it
-    // in the provenance would tie the startup grant to a secret this profile
-    // never uses. The key path (and its base) is the whole identity.
+    // it) and would block a connect that only needs the key. The key path
+    // (and its base) is the whole identity.
     if !key_path.is_empty() {
         let key_base = if PathBuf::from(key_path).is_absolute() {
             String::new()
@@ -8550,7 +8525,6 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
             private_key_path: Some(key_path.to_string()),
             authorization: crate::execution_trust::AuthSource {
                 identity: json!({ "keyPath":key_path, "keyBase":key_base }),
-                rememberable: true,
             },
         });
     }
@@ -8570,10 +8544,7 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
         None
     };
     // Provenance identifies the encrypted source, never the decrypted password.
-    // Legacy plaintext-compatible encodings remain usable but cannot create a
-    // reusable startup grant.
-    let rememberable = encrypted_pwd.is_empty() || encrypted_pwd.starts_with("dpapi:");
-    let source = if rememberable {
+    let source = if encrypted_pwd.is_empty() || encrypted_pwd.starts_with("dpapi:") {
         json!({ "encryptedSource":encrypted_pwd, "keyPath":key_path, "keyBase":String::new() })
     } else {
         json!({ "ephemeral":crate::execution_trust::nonce().map_err(|_| json!({"error":"credential provenance could not be generated"}))?, "keyPath":key_path })
@@ -8581,10 +8552,7 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
     Ok(Credential {
         password,
         private_key_path: None,
-        authorization: crate::execution_trust::AuthSource {
-            identity: source,
-            rememberable,
-        },
+        authorization: crate::execution_trust::AuthSource { identity: source },
     })
 }
 
@@ -8645,13 +8613,12 @@ pub fn revoke_credential(
 
 /// Rewrite one stored credential into the current at-rest format (batch C /
 /// #48). Legacy encodings (bare base64, `tauri:`, Electron OSCrypt) still
-/// authenticate but are not rememberable provenance, so every connect asked
-/// for a startup-grant confirmation again. The renderer passes the exact
-/// ciphertext the successful connect used; the profile is rewritten only while
-/// it still holds that value, which makes repeated and concurrent calls safe
-/// and lets a concurrent edit win. A non-empty key path is what makes the
-/// connection use publickey auth, so a password left beside it is dead weight
-/// and is dropped rather than decrypted.
+/// authenticate and are upgraded in place to DPAPI after a successful
+/// connect. The renderer passes the exact ciphertext the successful connect
+/// used; the profile is rewritten only while it still holds that value, which
+/// makes repeated and concurrent calls safe and lets a concurrent edit win. A
+/// non-empty key path is what makes the connection use publickey auth, so a
+/// password left beside it is dead weight and is dropped rather than decrypted.
 ///
 /// Split from the command (explicit paths, no lock) for unit testing.
 fn upgrade_ssh_profile_auth_in(
@@ -20087,7 +20054,7 @@ mod tests {
         let legacy = base64_encode_bytes(plaintext.as_bytes());
         let first = credential_from_encrypted(&legacy, "").unwrap();
         let second = credential_from_encrypted(&legacy, "").unwrap();
-        assert!(!first.authorization.rememberable);
+        assert!(first.authorization.identity.get("ephemeral").is_some());
         assert_ne!(first.authorization.identity, second.authorization.identity);
         let identity = first.authorization.identity.to_string();
         assert!(!identity.contains(plaintext));
@@ -20097,7 +20064,7 @@ mod tests {
             base64_encode_bytes(&dpapi_encrypt(plaintext).unwrap())
         );
         let current = credential_from_encrypted(&encrypted, "").unwrap();
-        assert!(current.authorization.rememberable);
+        assert!(current.authorization.identity.get("ephemeral").is_none());
         assert_eq!(current.authorization.identity["encryptedSource"], encrypted);
         assert!(!current
             .authorization
@@ -20146,7 +20113,6 @@ mod tests {
             .expect("key authentication must not depend on the stored password");
         assert!(cred.password.is_none());
         assert_eq!(cred.private_key_path.as_deref(), Some("C:/keys/id_ed25519"));
-        assert!(cred.authorization.rememberable);
         assert_eq!(
             cred.authorization.identity["keyPath"],
             json!("C:/keys/id_ed25519")
@@ -20163,9 +20129,7 @@ mod tests {
         let legacy_pwd = base64_encode_bytes(b"synthetic-legacy-secret");
         let first = credential_from_encrypted(&legacy_pwd, "C:/keys/id_ed25519").unwrap();
         let second = credential_from_encrypted(&legacy_pwd, "C:/keys/id_ed25519").unwrap();
-        // A remembered grant needs a stable fingerprint: the old ephemeral
-        // identity made every key profile with a legacy password unrememberable.
-        assert!(first.authorization.rememberable);
+        // Key identity stays stable regardless of any stale password blob.
         assert_eq!(first.authorization.identity, second.authorization.identity);
         let identity = first.authorization.identity.to_string();
         assert!(!identity.contains("synthetic-legacy-secret"));

@@ -1,9 +1,8 @@
-// Shared configuration never grants execution permission by itself. The native
-// gate binds each ticket to an immutable payload and a cancellable owner.
+// The native gate binds each launch ticket to an immutable payload and a
+// cancellable owner so closing a tab mid-launch prevents orphaned sessions.
 const ZTermExecutionTrust = (() => {
     const pending = new Map();
     const localClaims = new Map();
-    let dialogQueue = Promise.resolve();
     const clone = value => JSON.parse(JSON.stringify(value));
 
     function localOwner(requestId) {
@@ -22,7 +21,6 @@ const ZTermExecutionTrust = (() => {
         const entry = pending.get(owner);
         if (entry) {
             entry.cancelled = true;
-            entry.dismiss?.();
             pending.delete(owner);
         }
         if (!preserveFailureClaim) {
@@ -50,61 +48,6 @@ const ZTermExecutionTrust = (() => {
         if (attempt) cancel('ssh:' + attempt);
     }
 
-    function confirm(entry, response) {
-        const ask = () => new Promise(resolve => {
-            let settled = false;
-            let cleanup = null;
-            let rememberInput = null;
-            let rememberLabel = null;
-            const finish = approved => {
-                if (settled) return;
-                settled = true;
-                clearInterval(timer);
-                entry.dismiss = null;
-                const decision = approved ? { allow: true, remember: rememberInput?.checked === true } : null;
-                rememberLabel?.remove();
-                document.getElementById('confirm-msg')?.classList.remove('execution-review');
-                if (cleanup && typeof _activeConfirmCleanup !== 'undefined' && _activeConfirmCleanup === cleanup) cleanup();
-                resolve(decision);
-            };
-            const tick = () => {
-                if (entry.cancelled || !entry.alive()) { finish(false); return; }
-                if (cleanup) {
-                    if (_activeConfirmCleanup !== cleanup) finish(false);
-                    return;
-                }
-                // Reuse the existing safe-default confirmation dialog without
-                // replacing an unrelated delete or host-key decision.
-                if ((typeof _activeConfirmCleanup !== 'undefined' && _activeConfirmCleanup) ||
-                    (typeof _activeHostkeyCleanup !== 'undefined' && _activeHostkeyCleanup)) return;
-                cleanup = showConfirm(response.description, () => finish(true), '仅本次允许', 'primary', () => finish(false));
-                const message = document.getElementById('confirm-msg');
-                message.classList.add('execution-review');
-                if (response.canRemember) {
-                    rememberLabel = document.createElement('label');
-                    rememberLabel.className = 'execution-remember';
-                    rememberInput = document.createElement('input');
-                    rememberInput.type = 'checkbox';
-                    rememberLabel.append(rememberInput, document.createTextNode('在此 Windows 账户记住这份启动配置'));
-                    message.insertAdjacentElement('afterend', rememberLabel);
-                    rememberInput.addEventListener('change', () => {
-                        document.getElementById('confirm-ok').textContent = rememberInput.checked ? '允许并记住' : '仅本次允许';
-                    });
-                }
-            };
-            const timer = setInterval(tick, 100);
-            entry.dismiss = () => finish(false);
-            // The dialog is shown only from tick(), after every unrelated
-            // confirm/hostkey dialog has closed. Its onDismiss settles Escape
-            // and backdrop clicks like the cancel button; entry.dismiss still
-            // covers cancel()/owner shutdown while the request is queued.
-            tick();
-        });
-        const asking = dialogQueue.then(ask, ask);
-        dialogQueue = asking.then(() => {}, () => {});
-        return asking;
-    }
-
     async function authorize(kind, payload, owner, alive, requestId) {
         const entry = { kind, owner, payload: clone(payload), requestId, alive, cancelled: false };
         pending.set(owner, entry);
@@ -112,19 +55,8 @@ const ZTermExecutionTrust = (() => {
             const response = await ipcRenderer.invoke('prepare-execution', { kind, owner, payload: entry.payload });
             entry.prepared = true;
             if (entry.cancelled || !alive()) throw new Error('启动已取消');
-            let decision = response;
-            if (!response?.ticket) {
-                const choice = response?.challengeId ? await confirm(entry, response) : null;
-                if (!choice?.allow) throw new Error('启动已取消');
-                if (entry.cancelled || !alive()) throw new Error('启动已取消');
-                decision = await ipcRenderer.invoke('decide-execution', {
-                    challengeId: response.challengeId, allow: true, remember: choice.remember === true,
-                });
-            }
-            if (entry.cancelled || !alive()) throw new Error('启动已取消');
-            if (!decision?.ticket) throw new Error('启动授权已过期，请重试');
-            if (decision.warning) showToast(decision.warning, true);
-            return { payload: entry.payload, executionOwner: owner, executionTicket: decision.ticket };
+            if (!response?.ticket) throw new Error('启动凭证无效或已过期，请重试');
+            return { payload: entry.payload, executionOwner: owner, executionTicket: response.ticket };
         } catch (error) {
             await cancel(owner, kind === 'local' && !entry.cancelled && alive());
             throw error;
@@ -151,7 +83,12 @@ const ZTermExecutionTrust = (() => {
                 // authorize() already cancels when it rejects; only a failure
                 // after a successful authorization (for example pty-create)
                 // still owns a pending entry that needs the same cleanup.
-                if (pending.has(owner)) await cancel(owner, true);
+                if (pending.has(owner)) {
+                    // pty-create already emitted its own spawnError before rejecting;
+                    // clear prepared so cancel_execution does not emit a duplicate error.
+                    pending.get(owner).prepared = false;
+                    await cancel(owner, true);
+                }
                 showToast('终端启动未完成：' + String(error?.message || error), true);
             }
         } finally { pending.delete(owner); }

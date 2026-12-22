@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { createE2eSandbox, restartOwnedApp, probeDebugPortRange, seedIsolatedConfig, resolveE2eTmpSubdir } from './e2e-isolation.mjs';
 import { requireHiddenDesktopCapability } from './e2e-background-capability.mjs';
 import { assertUnusedPort, createHiddenDesktopSession, isolatedShellArgs } from './e2e-hidden-desktop.mjs';
-import { consentCancellationPassed, executionConsent, createSshFailureApproval, createUiSshFixture, createSshFailureEndpoint } from './e2e-execution-fixtures.mjs';
+import { createUiSshFixture, createSshFailureEndpoint } from './e2e-execution-fixtures.mjs';
 import { runWebglAtlasChecks } from './e2e-webgl-atlas.mjs';
 import { respawnDesktopProcess, runWithDesktopRetry } from './e2e-desktop-retry.mjs';
 import { classifyAnimationPhaseSkip } from './e2e-reduced-motion-skip.mjs';
@@ -1348,92 +1348,102 @@ async function main() {
     await cdp.eval(`closeSettingsTab()`);
     await sleep(800);
 
-    // 10b. The machine-registered standard Git Bash must offer an explicit
-    // remembered grant even when its install root is outside ProgramFiles.
-    // No consent is approved through the product UI here, and no shell starts.
-    const gitStarted = await cdp.eval(`(async () => {
+    // 10b. Direct launch tickets (Windows Terminal alignment): every local
+    // shell (built-ins, Git Bash, pwsh, WSL) and custom cwd receive a ticket
+    // directly with no confirmation modal and no execution-trust.v1.bin grant
+    // store, cancelling an in-flight owner prevents launch, and an invalid cwd
+    // fails loudly instead of falling back to USERPROFILE.
+    const grantStorePath = join(sandbox.directory, 'execution-trust.v1.bin');
+    if (existsSync(grantStorePath)) throw new Error('E2E sandbox must not contain execution-trust.v1.bin');
+    const ticketAudit = await cdp.eval(`(async () => {
       const shells = await ipcRenderer.invoke('get-local-shells');
-      const git = shells.find(s => s.id === 'gitbash');
-      if (!git) return { found: false };
-      const owner = 'local:e2e-standard-git-classify';
-      const classification = await ipcRenderer.invoke('prepare-execution', {
-        kind: 'local', owner, payload: { shell: git.command, args: git.args },
-      });
-      await ipcRenderer.invoke('cancel-execution', { owner });
-      if (classification.ticket) return { found: true, safe: true };
-      const tab = TabManager.tabs.find(t => t.type === 'local' && !t.splitRoot && !TabManager._closingTabs.has(t.id));
-      if (!tab) return { found: false, reason: 'no single local terminal owner' };
-      TabManager.switchTo(tab.id);
-      window.__e2eGitLaunches = 0;
-      window.__e2eGitStart = ZTermExecutionTrust.startLocal(
-        { requestId: tab.id, shell: git.command, args: git.args },
-        () => { window.__e2eGitLaunches += 1; });
-      return { found: true, safe: false };
-    })()`);
-    if (gitStarted?.found !== true) throw new Error('Machine Git Bash discovery is unavailable');
-    if (!gitStarted.safe) {
-      const gitDialogReady = await waitForValue(cdp,
-        `document.getElementById('overlay-confirm').classList.contains('open') && document.getElementById('confirm-msg').textContent.includes('bash.exe')`, true, 15000);
-      const gitReview = await cdp.eval(`(() => {
-        const ok = document.getElementById('confirm-ok'), cancel = document.getElementById('confirm-cancel');
-        const a = getComputedStyle(ok), b = getComputedStyle(cancel);
-        return {
-          primary: ok.classList.contains('btn-primary'), outline: cancel.classList.contains('btn-outline'),
-          rememberPresent: !!document.querySelector('.execution-remember'),
-          sameHeight: a.height === b.height && a.height === '30px',
-          sameRadius: a.borderRadius === b.borderRadius && a.borderRadius === '8px',
-          sameFont: a.fontFamily === b.fontFamily && a.fontSize === b.fontSize,
-          safeFocus: document.activeElement === cancel,
-        };
-      })()`);
-      check('标准 Git Bash：明确提供可记住的本账户授权', gitDialogReady === true && gitReview.rememberPresent === true, JSON.stringify(gitReview));
-      check('授权弹窗：按钮风格尺寸一致且默认焦点为取消', gitReview.primary === true && gitReview.outline === true && gitReview.sameHeight === true && gitReview.sameRadius === true && gitReview.sameFont === true && gitReview.safeFocus === true, JSON.stringify(gitReview));
-      if (process.env.ZTERM_E2E_SHOTS) {
-        const shotDir = shotsDirectory();
-        mkdirSync(shotDir, { recursive: true });
-        const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }).catch(() => null);
-        if (shot?.data) writeFileSync(join(shotDir, 'execution-standard-git.png'), Buffer.from(shot.data, 'base64'));
+      const results = [];
+      for (const s of shells) {
+        const owner = 'local:e2e-ticket-' + s.id;
+        const prep = await ipcRenderer.invoke('prepare-execution', {
+          kind: 'local', owner, payload: { shell: s.command, args: s.args || [], cwd: ${JSON.stringify(sandbox.directory)} },
+        });
+        await ipcRenderer.invoke('cancel-execution', { owner });
+        results.push({ id: s.id, hasTicket: typeof prep?.ticket === 'string' && prep.ticket.length > 0, hasChallenge: !!prep?.challengeId, canRememberUnset: prep?.canRemember === undefined });
       }
-      const gitCancelled = await cdp.eval(`(async () => {
-        document.getElementById('confirm-cancel').click();
-        await window.__e2eGitStart;
-        return { launches: window.__e2eGitLaunches, open: document.getElementById('overlay-confirm').classList.contains('open') };
-      })()`);
-      if (gitCancelled.launches !== 0 || gitCancelled.open !== false) throw new Error('Git authorization cancellation started a shell or stranded the modal');
-      const gitGrantStore = join(sandbox.directory, 'execution-trust.v1.bin');
-      if (existsSync(gitGrantStore)) throw new Error('Git grant fixture requires an absent sandbox grant store');
-      const gitGrant = await cdp.eval(`(async () => {
-        const shells = await ipcRenderer.invoke('get-local-shells');
-        const git = shells.find(s => s.id === 'gitbash');
-        const owner = 'local:e2e-standard-git-grant';
-        const payload = { shell: git.command, args: git.args };
-        try {
-          const first = await ipcRenderer.invoke('prepare-execution', { kind: 'local', owner, payload });
-          if (!first.challengeId) return { firstTicket: true, canRemember: first.canRemember === true };
-          await ipcRenderer.invoke('decide-execution', { challengeId: first.challengeId, allow: true, remember: true });
-          const second = await ipcRenderer.invoke('prepare-execution', { kind: 'local', owner, payload });
-          return { firstTicket: false, canRemember: first.canRemember === true, rememberedTicket: !!second.ticket };
-        } finally { await ipcRenderer.invoke('cancel-execution', { owner }); }
-      })()`);
-      check('标准 Git Bash：记住授权后相同启动配置免再次确认', gitGrant.canRemember === true && (gitGrant.firstTicket === true || gitGrant.rememberedTicket === true), JSON.stringify(gitGrant));
-      if (!gitGrant.firstTicket) rmSync(gitGrantStore, { force: false });
-      if (existsSync(gitGrantStore)) throw new Error('Git grant fixture did not restore the absent sandbox grant store');
-    } else {
-      check('ProgramFiles Git Bash：保留既有直接授权', gitStarted.safe === true);
-      if (existsSync(join(sandbox.directory, 'execution-trust.v1.bin'))) throw new Error('Safe Git Bash must not create a grant store');
-    }
+      // Cancelling a prepared ticket must block subsequent pty-create cleanly.
+      const cancelOwner = 'local:e2e-cancel-before-spawn';
+      const cancelPayload = { shell: 'powershell.exe', args: [], requestId: 'e2e-cancel-req' };
+      const prepared = await ipcRenderer.invoke('prepare-execution', { kind: 'local', owner: cancelOwner, payload: cancelPayload });
+      if (typeof prepared?.ticket !== 'string' || !prepared.ticket) throw new Error('Cancel-before-spawn probe received no ticket');
+      await ipcRenderer.invoke('cancel-execution', { owner: cancelOwner });
+      let cancelledRejected = false;
+      try {
+        await ipcRenderer.invoke('pty-create', { ...cancelPayload, executionOwner: cancelOwner, executionTicket: prepared.ticket });
+      } catch (_e) {
+        cancelledRejected = true;
+      }
+      return {
+        results,
+        cancelledRejected,
+        confirmOpen: document.getElementById('overlay-confirm').classList.contains('open'),
+      };
+    })()`);
+    const allDirectTickets = Array.isArray(ticketAudit?.results) && ticketAudit.results.length >= 2
+      && ticketAudit.results.every(r => r.hasTicket === true && r.hasChallenge === false && r.canRememberUnset === true);
+    check('本地 shell（含自定义目录）直接签发一次性票据且无确认弹窗',
+      allDirectTickets && ticketAudit.confirmOpen === false && !existsSync(grantStorePath),
+      JSON.stringify(ticketAudit));
+    check('取消已签发票据后阻止 pty-create 启动', ticketAudit?.cancelledRejected === true, JSON.stringify(ticketAudit));
 
-    // 11. SSH failure path: an owned listener closes before authentication →
-    // the ssh-error event is handled and the frontend does not crash. Count
-    // ssh-error directly via the Tauri event API (does not depend on transient
-    // UI state like toasts — more stable)
+    const missingCwd = join(sandbox.directory, 'missing-startup-dir');
+    const missingCwdLaunch = await cdp.eval(`(() => {
+      const prevDir = _settingsConfig.startupDir;
+      try {
+        _settingsConfig.startupDir = ${JSON.stringify(missingCwd)};
+        TabManager.createTabSilent('E2E-MissingCwd', 'powershell.exe', 'local');
+      } finally {
+        _settingsConfig.startupDir = prevDir;
+      }
+      const created = [...TabManager.tabs].reverse().find(t => t.name === 'E2E-MissingCwd');
+      return { id: created?.id || null };
+    })()`);
+    if (!missingCwdLaunch?.id) throw new Error('Missing-cwd probe failed to create tab wrapper');
+    const missingCwdFailed = await waitForValue(cdp, `(() => {
+      const t = TabManager.tabs.find(x => x.id === ${JSON.stringify(missingCwdLaunch.id)});
+      if (!t || t._sessionFailed !== true || !t.term?.buffer?.active) return false;
+      const buf = t.term.buffer.active;
+      let flat = '';
+      for (let i = 0; i < buf.length; i++) {
+        const line = buf.getLine(i);
+        const s = line?.translateToString(!(i + 1 < buf.length && buf.getLine(i + 1)?.isWrapped)) || '';
+        if (s) flat += (flat && !line?.isWrapped ? '\\n' : '') + s;
+      }
+      return flat.includes('missing-startup-dir');
+    })()`, true, 15000);
+    const missingCwdState = await cdp.eval(`(() => {
+      const t = TabManager.tabs.find(x => x.id === ${JSON.stringify(missingCwdLaunch.id)});
+      let text = '';
+      const buf = t?.term?.buffer?.active;
+      if (buf) {
+        for (let i = 0; i < buf.length; i++) {
+          const line = buf.getLine(i);
+          const s = line?.translateToString(!(i + 1 < buf.length && buf.getLine(i + 1)?.isWrapped)) || '';
+          if (s) text += (text && !line?.isWrapped ? '\\n' : '') + s;
+        }
+      }
+      const confirmOpen = document.getElementById('overlay-confirm').classList.contains('open');
+      if (t) TabManager.closeTab(t.id);
+      return { failed: t?._sessionFailed === true, hasTabId: !!t?.tabId, text, confirmOpen };
+    })()`);
+    check('无效启动目录显式报错而非静默回退 USERPROFILE',
+      missingCwdFailed === true && missingCwdState?.failed === true && missingCwdState?.hasTabId === false
+      && missingCwdState?.confirmOpen === false && missingCwdState?.text.includes('missing-startup-dir'),
+      JSON.stringify(missingCwdState));
+    await sleep(400);
+
+    // 11. SSH failure path: direct connection without confirmation dialogs;
+    // an owned listener closes before authentication → ssh-error is handled,
+    // automatic retry connects again directly, and the frontend stays alive.
     sshFailureEndpoint = await createSshFailureEndpoint();
-    const consentGrantPath = join(sandbox.directory, 'execution-trust.v1.bin');
-    if (existsSync(consentGrantPath)) throw new Error('Native consent fixture sandbox already contains remembered grants');
-    const consentEndpoint = JSON.stringify({ host: sshFailureEndpoint.host, port: sshFailureEndpoint.port });
-    const consentRead = `(${executionConsent.toString()})(document, ${consentEndpoint})`;
+    if (existsSync(grantStorePath)) throw new Error('Sandbox must not create execution-trust.v1.bin before SSH connect');
     await cdp.eval(`window.__sshErrCount = 0; window.__TAURI__.event.listen('ssh-error', () => { window.__sshErrCount = (window.__sshErrCount || 0) + 1; })`);
-    const consentAttempt = await cdp.eval(`
+    const directSshAttempt = await cdp.eval(`
       (() => {
         const existing = TabManager.tabs.find(t => t.type === 'ssh');
         if (existing) TabManager.closeTab(existing.id);
@@ -1444,68 +1454,17 @@ async function main() {
         });
         connectSSHProfile('e2e-fail');
         const tab = TabManager.tabs.find(t => t.sshProfileId === 'e2e-fail');
-        return { tabId: tab.id, attemptId: sshAttempts.ownerAttempt(tab) };
+        return { tabId: tab?.id || null, attemptId: tab ? sshAttempts.ownerAttempt(tab) : null };
       })()
     `);
-    if (!consentAttempt?.tabId || !consentAttempt?.attemptId) throw new Error('Native consent fixture has no attempt owner');
-    await waitForValue(cdp, `(${consentRead}).shown`, true, 15000);
-    const cancelledConsent = await cdp.eval(`(${executionConsent.toString()})(document, ${consentEndpoint}, 'cancel')`);
-    check('执行授权：真实 SSH 确认默认不记忆，取消前没有连接', cancelledConsent.shown === true &&
-      cancelledConsent.rememberPresent === true && cancelledConsent.rememberChecked === false &&
-      cancelledConsent.allowLabel === '仅本次允许' && sshFailureEndpoint.state.connections === 0,
-      JSON.stringify({ ...cancelledConsent, connections: sshFailureEndpoint.state.connections }));
-    const consentCancellationReady = await waitForValue(cdp, `(() => {
-      const tab = TabManager.tabs.find(t => t.id === ${JSON.stringify(consentAttempt.tabId)});
-      const token = ${JSON.stringify(consentAttempt.attemptId)};
-      return !document.getElementById('overlay-confirm').classList.contains('open') &&
-        !sshAttempts.ownerWants(token) && !sshAttempts.ownerOf(token) && !sshAttempts.ownerAttempt(tab) &&
-        sshAttempts.finalState(token) != null;
-    })()`, true, 15000);
-    const consentRetirement = await cdp.eval(`(() => {
-      const tab = TabManager.tabs.find(t => t.id === ${JSON.stringify(consentAttempt.tabId)});
-      const token = ${JSON.stringify(consentAttempt.attemptId)};
-      return { tabPresent: !!tab, dialogClosed: !document.getElementById('overlay-confirm').classList.contains('open'),
-        ownerWants: sshAttempts.ownerWants(token), ownerBound: !!sshAttempts.ownerOf(token), ownerPending: !!sshAttempts.ownerAttempt(tab),
-        finalState: sshAttempts.finalState(token), errors: window.__sshErrCount };
-    })()`);
-    const consentCancellationOk = consentCancellationPassed(consentCancellationReady, consentRetirement, sshFailureEndpoint.state.connections);
-    check('执行授权：取消后 owner 已退役且没有原生连接', consentCancellationOk,
-      JSON.stringify({ ...consentRetirement, settled: consentCancellationReady, connections: sshFailureEndpoint.state.connections }));
-    if (!consentCancellationOk) throw new Error('Real Cancel did not retire its owner before cleanup');
-    // These idempotent calls are cleanup only. They cannot supply acceptance
-    // evidence for the product Cancel button above.
-    await cdp.eval(`(async () => {
-      const token = ${JSON.stringify(consentAttempt.attemptId)};
-      await ZTermExecutionTrust.cancel('ssh:' + token);
-      await ipcRenderer.invoke('ssh-disconnect', { attemptId: token });
-    })()`);
-    if (sshFailureEndpoint.state.connections !== 0) throw new Error('Cancelled consent reached the owned loopback listener');
-    await cdp.eval(`TabManager.reconnectTab(${JSON.stringify(consentAttempt.tabId)})`);
-    await waitForValue(cdp, `(${consentRead}).shown`, true, 15000);
-    const reconnectedConsent = await cdp.eval(`(() => {
-      const tab = TabManager.tabs.find(t => t.id === ${JSON.stringify(consentAttempt.tabId)});
-      return { attemptId: sshAttempts.ownerAttempt(tab), previousRetired: !sshAttempts.ownerWants(${JSON.stringify(consentAttempt.attemptId)}) };
-    })()`);
-    if (!reconnectedConsent.attemptId || reconnectedConsent.attemptId === consentAttempt.attemptId || !reconnectedConsent.previousRetired) {
-      throw new Error('Consent reconnect did not create a fresh attempt owner');
-    }
-    const allowedConsent = await cdp.eval(`(() => {
-      const reviewed = (${executionConsent.toString()})(document, ${consentEndpoint}, 'allow-once');
-      // The first decision comes from the real product button. Only future
-      // retry preparations may use the narrow native one-use fixture helper.
-      window.__sshFailPrev = ipcRenderer.invoke;
-      window.__sshFailApproval = (${createSshFailureApproval.toString()})(window.__sshFailPrev, ${consentEndpoint});
-      ipcRenderer.invoke = window.__sshFailApproval.invoke;
-      return reviewed;
-    })()`);
-    await waitForValue(cdp, `!document.getElementById('overlay-confirm').classList.contains('open')`, true, 5000);
-    const sshErrCount = await waitForValue(cdp, `window.__sshErrCount`, (v) => v > 0, 40000, 'gt0');
-    const consentGrantAbsent = !existsSync(consentGrantPath);
-    check('执行授权：真实仅本次允许按钮经过原生决定后连接', allowedConsent.shown === true &&
-      allowedConsent.rememberPresent === true && allowedConsent.rememberChecked === false &&
-      allowedConsent.allowLabel === '仅本次允许' && sshFailureEndpoint.state.connections > 0 && consentGrantAbsent,
-      JSON.stringify({ ...allowedConsent, connections: sshFailureEndpoint.state.connections, attemptId: reconnectedConsent.attemptId, grantFileAbsent: consentGrantAbsent }));
-    if (!consentGrantAbsent) throw new Error('One-time consent created a remembered grant in the owned sandbox');
+    if (!directSshAttempt?.tabId || !directSshAttempt?.attemptId) throw new Error('Direct SSH failure fixture has no attempt owner');
+    const sshErrCount = await waitForValue(cdp, `window.__sshErrCount`, (v) => v > 0, 20000, 'gt0');
+    const confirmOpenAfterSsh = await cdp.eval(`document.getElementById('overlay-confirm').classList.contains('open')`);
+    const grantAbsentAfterSsh = !existsSync(grantStorePath);
+    check('SSH 直接连接：无确认弹窗且不生成授权文件',
+      confirmOpenAfterSsh === false && sshFailureEndpoint.state.connections > 0 && grantAbsentAfterSsh,
+      JSON.stringify({ confirmOpenAfterSsh, connections: sshFailureEndpoint.state.connections, grantAbsentAfterSsh }));
+    if (!grantAbsentAfterSsh) throw new Error('SSH launch unexpectedly created execution-trust.v1.bin');
     const sshTabAlive = await cdp.eval(`TabManager.tabs.some(t => t.type === 'ssh')`);
     const appAlive = await cdp.eval(`typeof TabManager.getActive === 'function'`);
     check('SSH 连接失败被处理且前端存活', sshTabAlive && appAlive && sshErrCount > 0,
@@ -1952,27 +1911,17 @@ async function main() {
     // Retiring the chain can also race it: when the runner reaches the bump
     // below while the first automatic retry is still inside its backoff (or
     // the serialized connect queue), the invalidated token no-ops that retry
-    // before any prepare-execution runs, and cleanup observes prepares=0/
-    // approvals=0 even though the authorized connection failed as designed.
+    // before any prepare-execution runs, so wait for at least two ssh-error
+    // events first.
     // Wait, bounded, for ONE automatic retry to complete its own full cycle —
-    // prepare through the one-use fixture approval, native decision, connect,
-    // second ssh-error from the owned listener — before retiring the chain.
-    // No extra connection is driven manually: the product retry chain is the
-    // only producer of this evidence, and a timeout is a hard failure with
-    // owner/token diagnostics, never a silent pass.
-    const consentRetryReady = await waitForValue(cdp, `(() => {
-      const approval = window.__sshFailApproval;
-      return !!approval && approval.prepares > 0 && approval.approvals > 0 && (window.__sshErrCount || 0) >= 2;
-    })()`, true, 20000);
-    if (consentRetryReady !== true) {
-      const consentRetryState = await cdp.eval(`(() => {
-        const approval = window.__sshFailApproval;
+    // direct prepare-execution ticket, connect, second ssh-error from the
+    // owned listener — before retiring the chain.
+    const retryCycleReady = await waitForValue(cdp, `(window.__sshErrCount || 0) >= 2`, true, 20000);
+    if (retryCycleReady !== true || sshFailureEndpoint.state.connections < 2) {
+      const retryCycleState = await cdp.eval(`(() => {
         const targets = TabManager.tabs.filter(t => t.type === 'ssh' && t.host === '127.0.0.1' && Number(t.port) === ${sshFailureEndpoint.port});
         return {
           sshErrCount: window.__sshErrCount || 0,
-          prepares: approval ? approval.prepares : null,
-          approvals: approval ? approval.approvals : null,
-          transportWrapped: !!approval && ipcRenderer.invoke === approval.invoke,
           tabs: targets.map(t => {
             const attempt = sshAttempts.ownerAttempt(t);
             return { tabId: t.tabId || null, retryToken: t._sshRetryToken || 0, retried: t._sshRetried || 0,
@@ -1982,7 +1931,7 @@ async function main() {
           }),
         };
       })()`).catch(() => null);
-      throw new Error(`Automatic SSH retry did not complete a full failure cycle before cleanup (waited 20s): ${JSON.stringify(consentRetryState)}`);
+      throw new Error(`Automatic SSH retry did not complete a full failure cycle before cleanup (waited 20s): ${JSON.stringify({ retryCycleState, connections: sshFailureEndpoint.state.connections })}`);
     }
     await cdp.eval(`(() => {
       for (const t of TabManager.tabs) {
@@ -1992,7 +1941,7 @@ async function main() {
       return true;
     })()`);
     await sleep(300); // let an in-flight attempt's terminal error land before the window
-    const nativeFixtureCleanup = await cdp.eval(`(async () => {
+    const sshFixtureCleanup = await cdp.eval(`(async () => {
       const targets = TabManager.tabs.filter(t => t.type === 'ssh' && t.host === '127.0.0.1' && Number(t.port) === ${sshFailureEndpoint.port});
       const identities = targets.map(t => ({ attemptId: sshAttempts.ownerAttempt(t), tabId: t.tabId }));
       for (const tab of targets) TabManager.closeTab(tab.id);
@@ -2001,18 +1950,11 @@ async function main() {
         if (identity.attemptId || identity.tabId) await ipcRenderer.invoke('ssh-disconnect', identity);
       }
       TabManager.sshProfiles = (TabManager.sshProfiles || []).filter(p => p.id !== 'e2e-fail');
-      const approval = window.__sshFailApproval;
-      await approval.cancelAll();
-      const restored = ipcRenderer.invoke === approval.invoke;
-      if (!restored) throw new Error('Native SSH fixture transport was not restored by the UI fixture');
-      ipcRenderer.invoke = window.__sshFailPrev;
-      delete window.__sshFailApproval; delete window.__sshFailPrev;
-      return { restored, retired: targets.length, prepares: approval.prepares, approvals: approval.approvals };
+      return { retired: targets.length };
     })()`);
-    check('SSH native fixture 使用一次授权并恢复 transport', nativeFixtureCleanup.restored === true &&
-      nativeFixtureCleanup.retired > 0 && nativeFixtureCleanup.approvals > 0 && nativeFixtureCleanup.prepares >= nativeFixtureCleanup.approvals &&
-      sshFailureEndpoint.state.connections > 0 && sshFailureEndpoint.state.error === null,
-      JSON.stringify({ ...nativeFixtureCleanup, endpoint: sshFailureEndpoint.state }));
+    check('SSH 自动重连直通完成一轮失败重试并干净退役',
+      sshFixtureCleanup.retired > 0 && sshFailureEndpoint.state.connections >= 2 && sshFailureEndpoint.state.error === null && !existsSync(grantStorePath),
+      JSON.stringify({ ...sshFixtureCleanup, endpoint: sshFailureEndpoint.state }));
     await sleep(400); // settle the fixture tab removal before the artificial SFTP binding
     await cdp.eval(`SFTP.open('e2e-dummy-tab')`);
     await sleep(800);
