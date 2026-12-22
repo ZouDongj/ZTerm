@@ -1442,7 +1442,7 @@ async function main() {
     // automatic retry connects again directly, and the frontend stays alive.
     sshFailureEndpoint = await createSshFailureEndpoint();
     if (existsSync(grantStorePath)) throw new Error('Sandbox must not create execution-trust.v1.bin before SSH connect');
-    await cdp.eval(`window.__sshErrCount = 0; window.__TAURI__.event.listen('ssh-error', () => { window.__sshErrCount = (window.__sshErrCount || 0) + 1; })`);
+    await cdp.eval(`window.__sshErrCount = 0; window.__sshLastErr = null; window.__TAURI__.event.listen('ssh-error', (e) => { window.__sshErrCount = (window.__sshErrCount || 0) + 1; window.__sshLastErr = e?.payload?.error || null; })`);
     const directSshAttempt = await cdp.eval(`
       (() => {
         const existing = TabManager.tabs.find(t => t.type === 'ssh');
@@ -1922,6 +1922,7 @@ async function main() {
         const targets = TabManager.tabs.filter(t => t.type === 'ssh' && t.host === '127.0.0.1' && Number(t.port) === ${sshFailureEndpoint.port});
         return {
           sshErrCount: window.__sshErrCount || 0,
+          lastErr: window.__sshLastErr || null,
           tabs: targets.map(t => {
             const attempt = sshAttempts.ownerAttempt(t);
             return { tabId: t.tabId || null, retryToken: t._sshRetryToken || 0, retried: t._sshRetried || 0,

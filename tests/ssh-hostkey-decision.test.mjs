@@ -213,6 +213,14 @@ test('host-key verification ssh-error never auto-retries even when host, path, o
             label: 'explicit retryable:false on rejected key for keyword-bearing hostname',
             payload: { error: 'SSH connect (tcp/handshake network.corp:22): Unknown server key', retryable: false },
         },
+        {
+            label: 'explicit retryable:false with os error 10053',
+            payload: { error: 'SSH connect (tcp/handshake 10.0.0.1:22): connection aborted (os error 10053)', retryable: false },
+        },
+        {
+            label: 'host-key prefix guard with os error 10053 and connection aborted',
+            payload: { error: 'SSH host key verification (10.0.0.1:22): connection aborted (os error 10053)' },
+        },
     ]) {
         const ctx = loadVm();
         const toasts = [];

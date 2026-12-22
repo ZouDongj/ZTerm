@@ -310,3 +310,43 @@ test('a tab-level retry still fires while the tab stays unsplit', async () => {
     await flush();
     assert.equal(retried, 1, 'the unsplit tab retries normally');
 });
+
+test('Windows WSAECONNABORTED (os error 10053) and connection aborted trigger handshake auto-retry', async () => {
+    for (const [label, errorText] of [
+        ['zh-CN os error 10053', 'SSH connect (tcp/handshake 127.0.0.1:22): \u4f60\u7684\u4e3b\u673a\u4e2d\u7684\u8f6f\u4ef6\u4e2d\u6b62\u4e86\u4e00\u4e2a\u5df2\u5efa\u7acb\u7684\u8fde\u63a5\u3002 (os error 10053)'],
+        ['en-US os error 10053', 'SSH connect (tcp/handshake 127.0.0.1:22): An established connection was aborted by the software in your host machine. (os error 10053)'],
+        ['generic connection aborted', 'SSH connect (tcp/handshake 10.0.0.1:22): connection aborted'],
+    ]) {
+        const ctx = loadVm();
+        const invokes = [];
+        ctx.ipcRenderer.invoke = (cmd, payload) => {
+            const rec = { cmd, payload };
+            rec.promise = new Promise((resolve, reject) => {
+                rec.resolve = resolve;
+                rec.reject = reject;
+            });
+            invokes.push(rec);
+            return rec.promise;
+        };
+        const tab = {
+            id: 't_10053', name: 'abort', type: 'ssh', host: '127.0.0.1', port: 22, user: 'u1',
+            connected: false, tabId: null, term: null, fitAddon: null,
+        };
+        ctx.TabManager.tabs.push(tab);
+
+        ctx.TabManager.reconnectTab(tab.id);
+        ctx.__tq.advance(500);
+        await flush();
+        assert.equal(connects(invokes).length, 1, `${label}: initial ssh-connect started`);
+        const att1 = tab._pendingAttempt;
+
+        ctx.__emit('ssh-error', { tabId: null, attemptId: att1, error: errorText, retryable: true });
+        connects(invokes)[0].reject(new Error(errorText));
+        await flush();
+        assert.equal(tab._sshRetried, 1, `${label}: retry budget spent`);
+
+        ctx.__tq.advance(2500);
+        await flush();
+        assert.equal(connects(invokes).length, 2, `${label}: scheduled handshake retry fired`);
+    }
+});
