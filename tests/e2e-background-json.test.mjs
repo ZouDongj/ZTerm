@@ -27,7 +27,7 @@ function fixture() {
 async function reader(path) {
   if (!readerExe) {
     const source = join(directory, 'reader.rs');
-    readerExe = join(directory, 'reader.exe');
+    const compiled = join(directory, 'reader.exe');
     fs.writeFileSync(source, `use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 fn main() {
@@ -47,8 +47,9 @@ fn main() {
     drop(file);
 }
 `);
-    execFileSync('rustc', ['--edition=2021', source, '-o', readerExe], { windowsHide: true, timeout: 60000,
+    execFileSync('rustc', ['--edition=2021', source, '-o', compiled], { windowsHide: true, timeout: 60000,
       cwd: directory, env: { ...process.env, TEMP: directory, TMP: directory, TMPDIR: directory } });
+    readerExe = compiled;
   }
   const releasePath = join(directory, `reader-release-${releaseSeq++}.flag`);
   const child = spawn(readerExe, [path, releasePath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });

@@ -143,7 +143,7 @@ test('a real delayed observer exit is awaited before the fresh process starts', 
   };
   try {
     const result = cleanupAndRetry(context.run, reports, respawns, 5000);
-    await killInvoked;
+    await Promise.race([killInvoked, result]);
     await sleep(25);
     assert.equal(killCalled, true);
     assert.equal(respawns.count, 0);

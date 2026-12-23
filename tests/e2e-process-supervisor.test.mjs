@@ -91,13 +91,21 @@ writeFileSync(treeFile + '.retry-result.json', JSON.stringify({ code, oldExitCod
 process.exit(code);
 `);
 
-async function waitFor(predicate, description, timeoutMs = identityWaitMs) {
+async function waitFor(predicate, description, timeoutMs = identityWaitMs, abortReason = null) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const value = predicate();
       if (value) return value;
     } catch {}
+    const reason = abortReason?.();
+    if (reason) {
+      try {
+        const value = predicate();
+        if (value) return value;
+      } catch {}
+      throw new Error(`Aborted waiting for ${description}: ${reason}`);
+    }
     await sleep(25);
   }
   throw new Error('Timed out waiting for ' + description);
@@ -171,7 +179,12 @@ async function launch(inner, { withTree = true, pinOld = false, env = {} } = {})
   const closed = once(child, 'close');
   const context = { child, closed, treeFile, statusFile, resultFile, identities: [], stderr: () => stderr };
   try {
-    await waitFor(() => existsSync(statusFile) && readJson(statusFile), 'outer/watchdog identity');
+    const childExited = () => (
+      child.exitCode !== null || child.signalCode !== null
+        ? `outer fixture exited (${child.exitCode ?? child.signalCode})`
+        : null
+    );
+    await waitFor(() => existsSync(statusFile) && readJson(statusFile), 'outer/watchdog identity', identityWaitMs, childExited);
     const status = readJson(statusFile);
     context.watchdogPid = status.watchdogPid;
     if (pinOld) {
@@ -220,6 +233,15 @@ async function disposeForeign(foreign) {
   await killCurrent(foreign.identity);
   await foreign.closed;
 }
+
+test.before(() => {
+  if (process.platform !== 'win32') return;
+  // Warm up powershell.exe and .NET assemblies before outer.mjs enforces the
+  // production 15s PROCESS_IDENTITY_TIMEOUT_MS on cold CI runners.
+  execFileSync('powershell.exe', ['-NoProfile', '-Command', '$PID'], {
+    stdio: 'ignore', windowsHide: true, timeout: 60000,
+  });
+}, { timeout: 65000 });
 
 test('supervisor propagates normal and nonzero child exits', windowsOnly, async () => {
   for (const expected of [0, 7]) {
