@@ -23,7 +23,7 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
     const reset = '\\x1b[0m\\x1b[?25l\\x1b[2J\\x1b[H';
     const header = 'ABC 中文状态 streaming 123';
     const defaultCap = ${defaultAtlasCap};
-    const frameLimit = defaultCap ? 2048 : 256;
+    const frameLimit = defaultCap ? 2048 : 768;
     const results = [];
     function difference(a, b) {
       if (a.length !== b.length) throw new Error('Readback dimensions changed');
@@ -236,7 +236,6 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
     async function transient(mode) {
       const f = create(mode), state = instrument(f), previousCap = state.atlas.constructor.maxAtlasPages;
       if (!defaultCap) state.atlas.constructor.maxAtlasPages = 4;
-      const previousMerges = state.merges;
       try {
         const prefix = mode === 'software' ? '\\x1b[0m\\x1b]8;;\\x07\\x1b[H' : '';
         const blank = await frame(f, reset + ' '), letter = await frame(f, reset + 'B');
@@ -245,8 +244,13 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
           (mode === 'protocol' ? '\\x1b[2;1H\\x1b[?25h' : '\\x1b[?25l'));
         const cleanCursor = cursorTrace(f);
         const transitions = [];
+        const previousMerges = state.merges;
+        const naturalMerges = () => state.merges - previousMerges - state.forcedOverlayMerges;
+        let framesTested = 0;
         state.forceOverlayMerge = !defaultCap && mode !== 'off';
         for (let i = 0; i < frameLimit; i++) {
+          if (state.forceOverlayMerge && i >= 256 && state.forcedOverlayMerges > 0 && naturalMerges() > 0) break;
+          framesTested = i + 1;
           const color = (i + (mode === 'software' ? 7 : 0)) % 16;
           let data = prefix + '\\x1b[2;1H\\x1b[38;5;' + (color < 8 ? 30 + color : 90 + color - 8) + 'm';
           for (let j = 0; j < 29; j++) data += String.fromCodePoint(0x4e00 + (i * 29 + j) % 4096);
@@ -285,8 +289,8 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
           actualHeader: f.term.buffer.active.getLine(0).translateToString(true),
           atlasPages: state.atlas.pages.length, atlasCap: state.atlas.constructor.maxAtlasPages };
         return { kind: 'transient', mode, forcedAtlasPageCap: defaultCap ? previousCap : 4,
-          framesTested: frameLimit, merges: state.merges - previousMerges,
-          forcedOverlayMerges: state.forcedOverlayMerges, positivePixels,
+          framesTested, merges: state.merges - previousMerges,
+          forcedOverlayMerges: state.forcedOverlayMerges, naturalMerges: naturalMerges(), positivePixels,
           pixelDifference: Math.max(0, ...transitions.map(t => t.pixelDifference)),
           staleGlyphCount: transitions.reduce((sum, t) => sum + t.staleGlyphCount, 0),
           staleTextureCount: transitions.reduce((sum, t) => sum + t.staleTexturePages.length, 0),
@@ -312,10 +316,10 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
           !(result.clearProof.generationAfter > result.clearProof.generationBefore))) failures.push(result);
         if (result.kind === 'transient' && (!(result.positivePixels > 0) || !(result.merges > 0) || !result.bufferEqual || !result.mergeTransitions)) failures.push(result);
         if (result.mode === 'protocol' && (!result.control.installed || !result.control.enabled ||
-          !(result.forcedOverlayMerges > 0) ||
+          !(result.forcedOverlayMerges > 0) || !(result.naturalMerges > 0) ||
           !(result.control.cursorDraws > 0) || !(result.control.glyphDraws > 0) || !(result.control.continuations > 0))) failures.push(result);
         if (result.mode === 'software' && (!result.control.installed || !result.control.enabled || !result.control.softwareActive ||
-          !(result.forcedOverlayMerges > 0) ||
+          !(result.forcedOverlayMerges > 0) || !(result.naturalMerges > 0) ||
           !(result.control.cursorDraws > 0) || !(result.control.glyphDraws > 0) || !(result.control.continuations > 0))) failures.push(result);
       }
       return { ok: failures.length === 0, defaultAtlasCap: defaultCap, dpr: devicePixelRatio,
