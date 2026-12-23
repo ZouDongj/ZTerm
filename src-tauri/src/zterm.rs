@@ -4248,11 +4248,18 @@ async fn settle_cwd_wrapper(
     }
 }
 
-/// Remove a wrapper the shell never consumed. Callers either await it
-/// (bounded) before closing the SFTP channel or let it run detached.
-async fn cleanup_cwd_wrapper(paths: DeployedWrapperPaths) {
+/// Cleanup budget used at the 60s verification deadline while the session is
+/// still alive (no teardown waits on it), giving slow SFTP hosts enough room
+/// to finish `remove_file` plus both nested `rmdir` calls.
+const SSH_CWD_WRAPPER_DEADLINE_CLEANUP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+async fn cleanup_cwd_wrapper_with_timeout(
+    paths: DeployedWrapperPaths,
+    timeout: std::time::Duration,
+) {
     let DeployedWrapperPaths { sftp, dirs, files } = paths;
-    let _ = tokio::time::timeout(SSH_SHELL_CLEANUP_TIMEOUT, async move {
+    let _ = tokio::time::timeout(timeout, async move {
         // Remove the files concurrently, then remove each directory deepest-first.
         let mut removals = tokio::task::JoinSet::new();
         for path in files {
@@ -4267,6 +4274,12 @@ async fn cleanup_cwd_wrapper(paths: DeployedWrapperPaths) {
         }
     })
     .await;
+}
+
+/// Remove a wrapper the shell never consumed. Callers either await it
+/// (bounded to 1s) before closing the SFTP channel or let it run detached.
+async fn cleanup_cwd_wrapper(paths: DeployedWrapperPaths) {
+    cleanup_cwd_wrapper_with_timeout(paths, SSH_SHELL_CLEANUP_TIMEOUT).await;
 }
 
 /// Start a detached cleanup when a runtime is available. Without one (process
@@ -4437,11 +4450,16 @@ async fn verify_cwd_wrapper_consumed(
             WrapperProbeState::Absent => return WrapperVerifyOutcome::Consumed,
             WrapperProbeState::Indeterminate => return WrapperVerifyOutcome::Inconclusive,
             WrapperProbeState::TimedOut => {
-                if shutdown_triggered
-                    || disconnected.load(std::sync::atomic::Ordering::Acquire)
-                    || tokio::time::Instant::now() >= deadline
-                {
+                if shutdown_triggered || disconnected.load(std::sync::atomic::Ordering::Acquire) {
                     cleanup_cwd_wrapper(paths).await;
+                    return WrapperVerifyOutcome::Inconclusive;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    cleanup_cwd_wrapper_with_timeout(
+                        paths,
+                        SSH_CWD_WRAPPER_DEADLINE_CLEANUP_TIMEOUT,
+                    )
+                    .await;
                     return WrapperVerifyOutcome::Inconclusive;
                 }
             }
@@ -4451,7 +4469,11 @@ async fn verify_cwd_wrapper_consumed(
                     return WrapperVerifyOutcome::Inconclusive;
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    cleanup_cwd_wrapper(paths).await;
+                    cleanup_cwd_wrapper_with_timeout(
+                        paths,
+                        SSH_CWD_WRAPPER_DEADLINE_CLEANUP_TIMEOUT,
+                    )
+                    .await;
                     return if cwd.lock().is_some() {
                         WrapperVerifyOutcome::Inconclusive
                     } else {
@@ -12756,6 +12778,7 @@ mod tests {
         block_next_lstat: Arc<std::sync::atomic::AtomicBool>,
         lstat_block_reached: Arc<std::sync::atomic::AtomicBool>,
         lstat_blocked: Arc<tokio::sync::Notify>,
+        cleanup_op_delay: Arc<Mutex<Option<std::time::Duration>>>,
     }
 
     /// Which attribute groups a SETSTAT carried. OpenSSH's sftp-server rejects
@@ -12871,6 +12894,14 @@ mod tests {
 
         fn release_blocked_lstat(&self) {
             self.lstat_blocked.notify_one();
+        }
+
+        fn delay_cleanup_ops(&self, delay: std::time::Duration) {
+            *self.cleanup_op_delay.lock() = Some(delay);
+        }
+
+        fn cleanup_op_delay(&self) -> Option<std::time::Duration> {
+            *self.cleanup_op_delay.lock()
         }
 
         fn record_lstat(&self) {
@@ -13119,6 +13150,9 @@ mod tests {
             id: u32,
             filename: String,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            if let Some(delay) = self.failures.cleanup_op_delay() {
+                tokio::time::sleep(delay).await;
+            }
             if self.failures.blocks_remove(&filename) {
                 return Err(russh_sftp::protocol::StatusCode::Failure);
             }
@@ -13132,6 +13166,9 @@ mod tests {
             id: u32,
             path: String,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            if let Some(delay) = self.failures.cleanup_op_delay() {
+                tokio::time::sleep(delay).await;
+            }
             // std::fs::remove_dir refuses a non-empty directory, mirroring
             // the server-side refusal (bare RMDIR never recurses) that the
             // panel's empty-directory contract surfaces to the user.
@@ -18459,7 +18496,7 @@ mod tests {
             std::time::Duration::from_millis(340),
             std::time::Duration::from_millis(1500),
         )
-        .with_probe_timeout(std::time::Duration::from_millis(35));
+        .with_probe_timeout(std::time::Duration::from_millis(150));
 
         // 1. Direct verify_cwd_wrapper_consumed: first two lstat probes time
         // out, subsequent probe confirms Present, and deadline expiration
@@ -18564,7 +18601,7 @@ mod tests {
             std::time::Duration::from_millis(340),
             SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
         )
-        .with_probe_timeout(std::time::Duration::from_millis(35));
+        .with_probe_timeout(std::time::Duration::from_millis(150));
 
         // 1. Direct verify_cwd_wrapper_consumed: first lstat times out, then
         // slow shell deletes wrapper and next poll returns Consumed quickly.
@@ -18671,7 +18708,7 @@ mod tests {
             std::time::Duration::from_millis(340),
             std::time::Duration::from_millis(800),
         )
-        .with_probe_timeout(std::time::Duration::from_millis(35));
+        .with_probe_timeout(std::time::Duration::from_millis(150));
 
         // 1. Direct verify_cwd_wrapper_consumed: when every probe times out up
         // to the deadline without ever confirming Present, perform bounded
@@ -18785,7 +18822,7 @@ mod tests {
                 std::time::Duration::from_millis(340),
                 SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
             )
-            .with_probe_timeout(std::time::Duration::from_millis(35)),
+            .with_probe_timeout(std::time::Duration::from_millis(150)),
             shutdown_rx,
         ));
         tokio::time::timeout(
@@ -18806,6 +18843,93 @@ mod tests {
         assert!(!root_path(&root_sd, &inner_sd).exists());
         assert!(!root_path(&root_sd, &outer_sd).exists());
         std::fs::remove_dir_all(&root_sd).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_deadline_cleanup_allows_slow_remove_and_rmdir() {
+        // Each cleanup op (remove_file + inner rmdir + outer rmdir) takes 450ms
+        // (~1.35s total > 1s SSH_SHELL_CLEANUP_TIMEOUT), verifying both Present
+        // and TimedOut deadline paths finish deleting nested directories under
+        // SSH_CWD_WRAPPER_DEADLINE_CLEANUP_TIMEOUT (10s).
+        let op_delay = std::time::Duration::from_millis(450);
+
+        // 1. Present at deadline: BypassedAndCleaned and full directory removal.
+        let root_p = wrapper_test_root("verify-wrapper-slow-deadline-cleanup-present");
+        let (sftp_p, failures_p) = test_sftp_session(root_p.clone()).await;
+        let mut wrapper_p = Some(
+            prepare_cwd_wrapper(Arc::new(sftp_p), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_p = wrapper_p.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_p = wrapper_p.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_p = wrapper_p.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths_p = settle_cwd_wrapper(&mut wrapper_p, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures_p.delay_cleanup_ops(op_delay);
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome_p = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            verify_cwd_wrapper_consumed(
+                paths_p,
+                Arc::new(Mutex::new(None)),
+                Arc::new(AtomicBool::new(false)),
+                WrapperVerifyTiming::for_test(
+                    std::time::Duration::from_millis(20),
+                    std::time::Duration::from_millis(20),
+                ),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("slow Present deadline cleanup must fit inside 10s deadline budget");
+        assert_eq!(outcome_p, WrapperVerifyOutcome::BypassedAndCleaned);
+        assert!(!root_path(&root_p, &file_p).exists());
+        assert!(!root_path(&root_p, &inner_p).exists());
+        assert!(!root_path(&root_p, &outer_p).exists());
+        std::fs::remove_dir_all(&root_p).ok();
+
+        // 2. TimedOut at deadline: Inconclusive and full directory removal.
+        let root_t = wrapper_test_root("verify-wrapper-slow-deadline-cleanup-timeout");
+        let (sftp_t, failures_t) = test_sftp_session(root_t.clone()).await;
+        let mut wrapper_t = Some(
+            prepare_cwd_wrapper(Arc::new(sftp_t), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_t = wrapper_t.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_t = wrapper_t.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_t = wrapper_t.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths_t = settle_cwd_wrapper(&mut wrapper_t, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures_t.delay_next_lstats(1, std::time::Duration::from_millis(250));
+        failures_t.delay_cleanup_ops(op_delay);
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome_t = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            verify_cwd_wrapper_consumed(
+                paths_t,
+                Arc::new(Mutex::new(None)),
+                Arc::new(AtomicBool::new(false)),
+                WrapperVerifyTiming::for_test(
+                    std::time::Duration::from_millis(180),
+                    std::time::Duration::from_millis(200),
+                )
+                .with_probe_timeout(std::time::Duration::from_millis(100)),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("slow TimedOut deadline cleanup must fit inside 10s deadline budget");
+        assert_eq!(outcome_t, WrapperVerifyOutcome::Inconclusive);
+        assert!(!root_path(&root_t, &file_t).exists());
+        assert!(!root_path(&root_t, &inner_t).exists());
+        assert!(!root_path(&root_t, &outer_t).exists());
+        std::fs::remove_dir_all(&root_t).ok();
     }
 
     #[test]
