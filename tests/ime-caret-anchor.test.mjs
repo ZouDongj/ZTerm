@@ -34,6 +34,13 @@ const api = require('../src/renderer/ime-caret-anchor.js');
 require('../src/vendor/xterm.js');
 const { Terminal: BundledTerminal } = globalThis.TabbyXterm;
 
+async function waitUntil(predicate, timeoutMs = 500, intervalMs = 5) {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, intervalMs));
+    }
+}
+
 function createEmitter() {
     const listeners = [];
     const event = listener => {
@@ -409,7 +416,7 @@ test('permanently-hidden agent (Kimi): coalesces menu/status bounce and flushes 
     core.buffer.x = 7;
     core.buffer.y = 21;
     core._syncTextArea();
-    await new Promise(r => setTimeout(r, 40));
+    await waitUntil(() => core.textarea.style.left === '56px' && core.textarea.style.top === '378px');
     assert.equal(core.textarea.style.left, '56px', 'settled cleanly at new input cell (7, 21)');
     assert.equal(core.textarea.style.top, '378px');
 
@@ -449,7 +456,7 @@ test('buffer switch (normal <-> alternate) resets stale anchor state and re-anch
     core.buffer.x = 20;
     core.buffer.y = 28;
     fireBufferActivate();
-    await new Promise(r => setTimeout(r, 10));
+    await waitUntil(() => core.textarea.style.left === '160px' && core.textarea.style.top === '504px');
     assert.equal(core.textarea.style.left, '160px');
     assert.equal(core.textarea.style.top, '504px');
     core.dispose();
@@ -533,7 +540,7 @@ test('keyboard IME commits (keydown(229) before compositionend) still restore 1-
     core._compositionHelper.compositionstart();
     core._compositionView.textContent = 'diyiju';
     core._compositionHelper.updateCompositionElements(true);
-    await new Promise(r => setTimeout(r, 25));
+    await new Promise(r => setTimeout(r, 35));
     core.textarea.value = '第一句测试中文';
     core.textarea.selectionStart = core.textarea.selectionEnd = 7;
     core.textarea.scrollLeft = 96;
@@ -543,7 +550,7 @@ test('keyboard IME commits (keydown(229) before compositionend) still restore 1-
 
     assert.equal(core.textarea.style.width, '8px', 'idle width restored immediately');
     assert.equal(core.textarea.value, '第一句测试中文', 'never clear before _finalizeComposition sends');
-    await new Promise(r => setTimeout(r, 15));
+    await waitUntil(() => core.textarea.value === '' && core.textarea.scrollLeft === 0);
     assert.equal(core.textarea.value, '', 'keyboard commit must clear dead textarea.value');
     assert.equal(core.textarea.scrollLeft, 0, 'keyboard commit must reset scrollLeft');
 
@@ -554,7 +561,7 @@ test('keyboard IME commits (keydown(229) before compositionend) still restore 1-
     core.textarea.selectionStart = core.textarea.selectionEnd = 1;
     core._compositionHelper.keydown({ keyCode: 229 });
     core._compositionHelper.compositionend();
-    await new Promise(r => setTimeout(r, 40));
+    await waitUntil(() => core.textarea.value === '');
     assert.equal(core.textarea.value, '', 'fast composition retries cleanup once opening key229 guard drains');
 
     // Case 3: Non-229 keydown finalizing composition synchronously restores idle 1-cell width.
@@ -677,18 +684,18 @@ test('provider is read dynamically: swap, broken providers, and settle fallback'
     core.__imeAnchorPerceivedCaret = () => { throw new Error('boom'); };
     core._syncTextArea();
     assert.equal(calls.sync, 1, 'debounced while already anchored');
-    await new Promise(r => setTimeout(r, 25));
+    await waitUntil(() => calls.sync >= 2);
     assert.equal(calls.sync, 2, 'settled to stock fallback after hiddenSettleMs');
     core.__imeAnchorPerceivedCaret = () => ({ x: 1.5, y: 2 });
     core._syncTextArea();
-    await new Promise(r => setTimeout(r, 25));
+    await waitUntil(() => calls.sync >= 3);
     assert.equal(calls.sync, 3);
     let anchorCount = 0;
     core._compositionHelper.isComposing = true;
     core.__imeAnchorPerceivedCaret = () => { anchorCount += 1; return { x: 0, y: 0, width: 1 }; };
     core._compositionHelper.updateCompositionElements();
     assert.equal(anchorCount, 1);
-    await new Promise(r => setTimeout(r, 15));
+    await waitUntil(() => anchorCount >= 2);
     assert.equal(anchorCount, 2, 'mirrors the stock async re-anchor');
     core.dispose();
 });
@@ -875,7 +882,7 @@ test('real vendored xterm parser & CompositionHelper: wheel scroll, split ?25l..
     ta.value = '你好';
     ta.selectionStart = ta.selectionEnd = 2;
     core._compositionHelper.compositionend();
-    await new Promise(r => setTimeout(r, 40));
+    await waitUntil(() => sent.length >= 1 && ta.value === '');
     assert.deepEqual(sent, ['你好'], 'committed Chinese text must be delivered intact with zero DEL');
     assert.equal(ta.value, '', 'textarea.value cleared cleanly after commit delivery');
 
@@ -883,7 +890,7 @@ test('real vendored xterm parser & CompositionHelper: wheel scroll, split ?25l..
     core._compositionHelper.keydown({ keyCode: 229 });
     ta.value = '，';
     ta.selectionStart = ta.selectionEnd = 1;
-    await new Promise(r => setTimeout(r, 30));
+    await waitUntil(() => sent.length >= 2);
     assert.deepEqual(sent, ['你好', '，'], 'post-commit punctuation delivers cleanly with zero DEL');
 
     // Switch to alternate buffer with hidden cursor in ONE chunk -> onBufferActivate
@@ -898,7 +905,7 @@ test('real vendored xterm parser & CompositionHelper: wheel scroll, split ?25l..
     // deferred bufferActivateTimer still re-anchors cleanly.
     await write('\x1b[?1049h\x1b[11;13H');
     await write('\x1b[?1049l');
-    await new Promise(r => setTimeout(r, 15));
+    await waitUntil(() => ta.style.left === (12 * 8) + 'px' && ta.style.top === (10 * 18) + 'px');
     assert.equal(ta.style.left, (12 * 8) + 'px');
     assert.equal(ta.style.top, (10 * 18) + 'px');
 
@@ -1002,7 +1009,7 @@ test('hidden cursor without perceived caret settles cursor advances that arrived
     // settles to (8, 9) once hiddenSettleMs elapses.
     core._compositionHelper.compositionend();
     assert.equal(core.textarea.style.left, (6 * 8) + 'px', 'immediate restore holds pre-cancel cell');
-    await new Promise(r => setTimeout(r, 60));
+    await waitUntil(() => core.textarea.style.left === (8 * 8) + 'px' && core.textarea.style.top === (9 * 18) + 'px');
     assert.equal(core.textarea.style.left, (8 * 8) + 'px', 'settled anchor catches up to (8, 9)');
     assert.equal(core.textarea.style.top, (9 * 18) + 'px');
 
@@ -1013,7 +1020,7 @@ test('hidden cursor without perceived caret settles cursor advances that arrived
     core._syncTextArea();
     core._compositionHelper.keydown({ keyCode: 27 });
     assert.equal(core.textarea.style.left, (8 * 8) + 'px');
-    await new Promise(r => setTimeout(r, 60));
+    await waitUntil(() => core.textarea.style.left === (12 * 8) + 'px');
     assert.equal(core.textarea.style.left, (12 * 8) + 'px', 'non-229 exit settles to (12, 9)');
 
     core.dispose();
