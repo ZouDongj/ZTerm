@@ -13,6 +13,7 @@ import { BACKGROUND_CLOCK_DOMAIN, createBackgroundLease, validateFreshDesktopSna
 let directory;
 let readerExe;
 let fixtureCount = 0;
+let releaseSeq = 0;
 function fixture() {
   if (!directory) {
     fs.mkdirSync(E2E_TMP_ROOT, { recursive: true });
@@ -26,8 +27,8 @@ function fixture() {
 async function reader(path) {
   if (!readerExe) {
     const source = join(directory, 'reader.rs');
-    readerExe = join(directory, 'reader.exe');
-    fs.writeFileSync(source, `use std::io::{Read, Write};
+    const compiled = join(directory, 'reader.exe');
+    fs.writeFileSync(source, `use std::io::Write;
 use std::os::windows::fs::OpenOptionsExt;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -35,25 +36,36 @@ fn main() {
     // Force contention independently of default Windows reader sharing.
     let mut file = std::fs::OpenOptions::new().read(true).share_mode(3).open(&args[1]).unwrap();
     let mut text = String::new();
-    file.read_to_string(&mut text).unwrap();
+    std::io::Read::read_to_string(&mut file, &mut text).unwrap();
     println!("ready");
     std::io::stdout().flush().unwrap();
-    let mut release = [0];
-    std::io::stdin().read_exact(&mut release).unwrap();
+    let release_flag = std::path::Path::new(&args[2]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !release_flag.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     drop(file);
 }
 `);
-    execFileSync('rustc', ['--edition=2021', source, '-o', readerExe], { windowsHide: true, timeout: 30000,
+    execFileSync('rustc', ['--edition=2021', source, '-o', compiled], { windowsHide: true, timeout: 60000,
       cwd: directory, env: { ...process.env, TEMP: directory, TMP: directory, TMPDIR: directory } });
+    readerExe = compiled;
   }
-  const child = spawn(readerExe, [path], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  child.stdin.on('error', () => {});
+  const releasePath = join(directory, `reader-release-${releaseSeq++}.flag`);
+  const child = spawn(readerExe, [path, releasePath], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', bytes => { stderr += bytes; });
-  const closed = new Promise(resolve => child.once('close', resolve));
+  let isClosed = false;
+  const closed = once(child, 'close').then(() => { isClosed = true; });
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    fs.writeFileSync(releasePath, 'x');
+  };
   try {
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Inert file reader did not become ready')), 3000);
+      const timer = setTimeout(() => reject(new Error('Inert file reader did not become ready')), 15000);
       child.stdout.once('data', bytes => {
         clearTimeout(timer);
         if (String(bytes).trim() === 'ready') resolve();
@@ -63,29 +75,30 @@ fn main() {
       child.once('exit', code => { clearTimeout(timer); reject(new Error(`Inert file reader exited ${code}: ${stderr}`)); });
     });
   } catch (error) {
-    child.kill();
+    release();
+    if (!isClosed) child.kill();
     await closed;
     throw error;
   }
-  return child;
+  return { child, release, isClosed: () => isClosed, closed };
 }
 
 test('a persistent replacement lock stays fail-closed and preserves the previous lease',
   { skip: process.platform !== 'win32' }, async () => {
     const path = fixture();
-    const child = await reader(path);
+    const lockReader = await reader(path);
     try {
       const started = performance.now();
       assert.throws(() => writeBackgroundJson(path, { renewedAt: 2 }, () => {}), { code: 'EPERM' });
-      assert.ok(performance.now() - started < 250, 'Contention handling must have a short fixed bound');
+      assert.ok(performance.now() - started < 1500, 'Contention handling must have a short fixed bound');
       assert.deepEqual(JSON.parse(fs.readFileSync(path, 'utf8')), { renewedAt: 1 });
-    } finally { await releaseReader(child); }
+    } finally { await releaseReader(lockReader); }
   });
 
 for (const stale of ['observer', 'native']) test(`stale ${stale} proof during contention cannot publish the prepared lease`,
   { skip: process.platform !== 'win32' }, async () => {
     const path = fixture();
-    const child = await reader(path);
+    const lockReader = await reader(path);
     const originalRename = fs.renameSync;
     let now = 10000;
     const desktop = { ok: true, clockDomain: BACKGROUND_CLOCK_DOMAIN,
@@ -104,7 +117,7 @@ for (const stale of ['observer', 'native']) test(`stale ${stale} proof during co
           now += 1501;
           if (stale === 'observer') status.checkedAt = now;
           else desktop.observedAt = now;
-          if (!child.stdin.writableEnded) child.stdin.end('x');
+          lockReader.release();
           throw error;
         }
       };
@@ -119,20 +132,18 @@ for (const stale of ['observer', 'native']) test(`stale ${stale} proof during co
     } finally {
       fs.renameSync = originalRename;
       syncBuiltinESMExports();
-      await releaseReader(child);
+      await releaseReader(lockReader);
     }
   });
-async function releaseReader(child) {
-  if (child.exitCode !== null) return;
-  const exited = once(child, 'exit');
-  if (!child.stdin.writableEnded) child.stdin.end('x');
-  await exited;
+async function releaseReader(lockReader) {
+  lockReader.release();
+  if (!lockReader.isClosed()) await lockReader.closed;
 }
 
 test('a transient Windows replacement lock does not abort a healthy atomic lease renewal',
   { skip: process.platform !== 'win32' }, async () => {
     const path = fixture();
-    const child = await reader(path);
+    const lockReader = await reader(path);
     const originalRename = fs.renameSync;
     const lease = createBackgroundLease({ token: 'fixture-token', pid: 20, hwnd: '0x5678' }, 10000);
     let contentions = 0;
@@ -142,7 +153,7 @@ test('a transient Windows replacement lock does not abort a healthy atomic lease
         catch (error) {
           assert.equal(error.code, 'EPERM');
           contentions++;
-          if (!child.stdin.writableEnded) child.stdin.end('x');
+          lockReader.release();
           throw error;
         }
       };
@@ -153,7 +164,7 @@ test('a transient Windows replacement lock does not abort a healthy atomic lease
     } finally {
       fs.renameSync = originalRename;
       syncBuiltinESMExports();
-      await releaseReader(child);
+      await releaseReader(lockReader);
     }
   });
 

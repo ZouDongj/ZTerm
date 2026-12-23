@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -12,8 +12,8 @@ import { PROCESS_IDENTITY_TIMEOUT_MS, readOwnProcessStartMs } from '../scripts/e
 // expire before the fixture deadline does; the extra time covers fixture
 // startup and the watchdog compile. Tests pin several processes in sequence
 // and wait for their exit, hence the wider per-test budget.
-const identityWaitMs = PROCESS_IDENTITY_TIMEOUT_MS + 10000;
-const windowsOnly = { skip: process.platform !== 'win32', timeout: 90000 };
+const identityWaitMs = PROCESS_IDENTITY_TIMEOUT_MS + 30000;
+const windowsOnly = { skip: process.platform !== 'win32', timeout: 180000 };
 const supervisorUrl = new URL('../scripts/e2e-process-supervisor.mjs', import.meta.url).href;
 const policyUrl = new URL('../scripts/e2e-background-policy.mjs', import.meta.url).href;
 const retryUrl = new URL('../scripts/e2e-desktop-retry.mjs', import.meta.url).href;
@@ -91,13 +91,21 @@ writeFileSync(treeFile + '.retry-result.json', JSON.stringify({ code, oldExitCod
 process.exit(code);
 `);
 
-async function waitFor(predicate, description, timeoutMs = identityWaitMs) {
+async function waitFor(predicate, description, timeoutMs = identityWaitMs, abortReason = null) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const value = predicate();
       if (value) return value;
     } catch {}
+    const reason = abortReason?.();
+    if (reason) {
+      try {
+        const value = predicate();
+        if (value) return value;
+      } catch {}
+      throw new Error(`Aborted waiting for ${description}: ${reason}`);
+    }
     await sleep(25);
   }
   throw new Error('Timed out waiting for ' + description);
@@ -110,6 +118,27 @@ function readJson(path) {
 function pin(pid) {
   assert.ok(Number.isInteger(pid) && pid > 0);
   return { pid, startedAt: readOwnProcessStartMs(pid) };
+}
+
+function pinMany(pids) {
+  for (const pid of pids) assert.ok(Number.isInteger(pid) && pid > 0);
+  if (pids.length === 0) return [];
+  const output = execFileSync('powershell.exe', ['-NoProfile', '-Command',
+    `@(${pids.join(',')}) | ForEach-Object { $p = Get-Process -Id $_ -ErrorAction Stop; "$($_)=$(([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds())" }`],
+  { encoding: 'utf8', windowsHide: true, timeout: PROCESS_IDENTITY_TIMEOUT_MS });
+  const byPid = new Map();
+  for (const line of String(output).trim().split(/\r?\n/)) {
+    const match = /^(\d+)=(\d+)$/.exec(line.trim());
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const startedAt = Number(match[2]);
+    if (Number.isSafeInteger(startedAt) && startedAt > 0) byPid.set(pid, startedAt);
+  }
+  return pids.map(pid => {
+    const startedAt = byPid.get(pid);
+    assert.ok(Number.isSafeInteger(startedAt) && startedAt > 0, `Process ${pid} creation time is unavailable`);
+    return { pid, startedAt };
+  });
 }
 
 function isCurrent({ pid, startedAt }) {
@@ -150,22 +179,31 @@ async function launch(inner, { withTree = true, pinOld = false, env = {} } = {})
   const closed = once(child, 'close');
   const context = { child, closed, treeFile, statusFile, resultFile, identities: [], stderr: () => stderr };
   try {
-    await waitFor(() => existsSync(statusFile) && readJson(statusFile), 'outer/watchdog identity');
+    const childExited = () => (
+      child.exitCode !== null || child.signalCode !== null
+        ? `outer fixture exited (${child.exitCode ?? child.signalCode})`
+        : null
+    );
+    await waitFor(() => existsSync(statusFile) && readJson(statusFile), 'outer/watchdog identity', identityWaitMs, childExited);
     const status = readJson(statusFile);
     context.watchdogPid = status.watchdogPid;
     if (pinOld) {
       const old = await waitFor(() => existsSync(treeFile + '.old.json') && readJson(treeFile + '.old.json'), 'old child');
       context.identities.push(pin(old.pid));
     }
-    if (withTree) context.identities.push(pin(status.watchdogPid));
     if (withTree) {
       await waitFor(() => existsSync(treeFile) && readJson(treeFile), 'process tree');
       await waitFor(() => existsSync(treeFile + '.renderer.json') && readJson(treeFile + '.renderer.json'), 'grandchild');
       const value = readJson(treeFile);
       const renderer = readJson(treeFile + '.renderer.json');
-      for (const pid of [status.outerPid, value.ownerPid, value.hostPid, value.browserPid, renderer.pid]) {
-        context.identities.push(pin(pid));
-      }
+      context.identities.push(...pinMany([
+        status.watchdogPid,
+        status.outerPid,
+        value.ownerPid,
+        value.hostPid,
+        value.browserPid,
+        renderer.pid,
+      ]));
       context.ownerPid = value.ownerPid;
     }
     return context;
@@ -195,6 +233,15 @@ async function disposeForeign(foreign) {
   await killCurrent(foreign.identity);
   await foreign.closed;
 }
+
+test.before(() => {
+  if (process.platform !== 'win32') return;
+  // Warm up powershell.exe and .NET assemblies before outer.mjs enforces the
+  // production 15s PROCESS_IDENTITY_TIMEOUT_MS on cold CI runners.
+  execFileSync('powershell.exe', ['-NoProfile', '-Command', '$PID'], {
+    stdio: 'ignore', windowsHide: true, timeout: 60000,
+  });
+}, { timeout: 65000 });
 
 test('supervisor propagates normal and nonzero child exits', windowsOnly, async () => {
   for (const expected of [0, 7]) {
