@@ -4248,11 +4248,18 @@ async fn settle_cwd_wrapper(
     }
 }
 
-/// Remove a wrapper the shell never consumed. Callers either await it
-/// (bounded) before closing the SFTP channel or let it run detached.
-async fn cleanup_cwd_wrapper(paths: DeployedWrapperPaths) {
+/// Cleanup budget used at the 60s verification deadline while the session is
+/// still alive (no teardown waits on it), giving slow SFTP hosts enough room
+/// to finish `remove_file` plus both nested `rmdir` calls.
+const SSH_CWD_WRAPPER_DEADLINE_CLEANUP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+async fn cleanup_cwd_wrapper_with_timeout(
+    paths: DeployedWrapperPaths,
+    timeout: std::time::Duration,
+) {
     let DeployedWrapperPaths { sftp, dirs, files } = paths;
-    let _ = tokio::time::timeout(SSH_SHELL_CLEANUP_TIMEOUT, async move {
+    let _ = tokio::time::timeout(timeout, async move {
         // Remove the files concurrently, then remove each directory deepest-first.
         let mut removals = tokio::task::JoinSet::new();
         for path in files {
@@ -4267,6 +4274,12 @@ async fn cleanup_cwd_wrapper(paths: DeployedWrapperPaths) {
         }
     })
     .await;
+}
+
+/// Remove a wrapper the shell never consumed. Callers either await it
+/// (bounded to 1s) before closing the SFTP channel or let it run detached.
+async fn cleanup_cwd_wrapper(paths: DeployedWrapperPaths) {
+    cleanup_cwd_wrapper_with_timeout(paths, SSH_SHELL_CLEANUP_TIMEOUT).await;
 }
 
 /// Start a detached cleanup when a runtime is available. Without one (process
@@ -4287,24 +4300,69 @@ const SSH_CWD_WRAPPER_VERIFY_INTERVAL: std::time::Duration = std::time::Duration
 /// are treated as bypassed, cleaned up over SFTP, and reported to the user.
 const SSH_CWD_WRAPPER_VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Polling schedule for post-start wrapper verification. Grouping `interval`
-/// and `timeout` into a named struct prevents argument-order swaps.
+/// Polling schedule for post-start wrapper verification. Grouping `interval`,
+/// `timeout`, and `probe_timeout` into a named struct prevents argument-order swaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WrapperVerifyTiming {
     interval: std::time::Duration,
     timeout: std::time::Duration,
+    probe_timeout: std::time::Duration,
 }
 
 const SSH_CWD_WRAPPER_VERIFY_TIMING: WrapperVerifyTiming = WrapperVerifyTiming {
     interval: SSH_CWD_WRAPPER_VERIFY_INTERVAL,
     timeout: SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
+    probe_timeout: SSH_SHELL_CLEANUP_TIMEOUT,
 };
+
+#[cfg(test)]
+impl WrapperVerifyTiming {
+    fn for_test(interval: std::time::Duration, timeout: std::time::Duration) -> Self {
+        Self {
+            interval,
+            timeout,
+            probe_timeout: SSH_SHELL_CLEANUP_TIMEOUT,
+        }
+    }
+
+    fn with_probe_timeout(mut self, probe_timeout: std::time::Duration) -> Self {
+        self.probe_timeout = probe_timeout;
+        self
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WrapperProbeState {
     Present,
     Absent,
+    /// Single lstat probe exceeded the short `probe_timeout` (e.g. slow NFS or
+    /// loaded host) without proving the SFTP channel is dead.
+    TimedOut,
+    /// Non-NoSuchFile SFTP failure or dead/closed channel: stop polling immediately.
     Indeterminate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapperLstatErrorKind {
+    Absent,
+    TimedOut,
+    Failed,
+}
+
+/// Separate transient request timeouts (`Error::Timeout`) from dead-channel or
+/// permission errors during wrapper probing (outer `probe_timeout` normally
+/// fires at 1s before `russh-sftp`'s 10s default request timeout). Panel
+/// operations keep using `sftp_channel_died` (10s timeout triggers rebuild).
+fn classify_wrapper_lstat_error(err: &russh_sftp::client::error::Error) -> WrapperLstatErrorKind {
+    match err {
+        russh_sftp::client::error::Error::Status(status)
+            if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+        {
+            WrapperLstatErrorKind::Absent
+        }
+        russh_sftp::client::error::Error::Timeout => WrapperLstatErrorKind::TimedOut,
+        _ => WrapperLstatErrorKind::Failed,
+    }
 }
 
 /// Result of checking whether the remote shell consumed its deployed wrapper.
@@ -4321,38 +4379,50 @@ enum WrapperVerifyOutcome {
     Inconclusive,
 }
 
-async fn probe_deployed_wrapper_files(paths: &DeployedWrapperPaths) -> WrapperProbeState {
+async fn probe_deployed_wrapper_files(
+    paths: &DeployedWrapperPaths,
+    probe_timeout: std::time::Duration,
+) -> WrapperProbeState {
     if paths.files.is_empty() {
         return WrapperProbeState::Absent;
     }
-    let probed = tokio::time::timeout(SSH_SHELL_CLEANUP_TIMEOUT, async {
-        let mut all_absent = true;
+    let mut saw_error = false;
+    let probed = tokio::time::timeout(probe_timeout, async {
+        let mut saw_timeout = false;
         for path in &paths.files {
             // Use lstat (symlink_metadata) to avoid following symlinks in /tmp.
             match paths.sftp.symlink_metadata(path.as_str()).await {
                 Ok(_) => return WrapperProbeState::Present,
-                Err(russh_sftp::client::error::Error::Status(status))
-                    if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile => {}
-                Err(_) => {
-                    all_absent = false;
-                }
+                Err(err) => match classify_wrapper_lstat_error(&err) {
+                    WrapperLstatErrorKind::Absent => {}
+                    WrapperLstatErrorKind::TimedOut => saw_timeout = true,
+                    WrapperLstatErrorKind::Failed => saw_error = true,
+                },
             }
         }
-        if all_absent {
-            WrapperProbeState::Absent
-        } else {
+        if saw_error {
             WrapperProbeState::Indeterminate
+        } else if saw_timeout {
+            WrapperProbeState::TimedOut
+        } else {
+            WrapperProbeState::Absent
         }
     })
     .await;
-    probed.unwrap_or(WrapperProbeState::Indeterminate)
+    match probed {
+        Ok(state) => state,
+        Err(_) if saw_error => WrapperProbeState::Indeterminate,
+        Err(_) => WrapperProbeState::TimedOut,
+    }
 }
 
 /// Poll at `timing.interval` up to `timing.timeout` (or immediately on early
 /// `shutdown_rx`) to check whether the remote shell consumed its deployed
 /// followCwd wrapper. Wrapper files remain untouched while polling so
-/// slow-starting shells can still source and self-delete them; unconsumed files
-/// are removed over SFTP only once `timing.timeout` expires or the session ends.
+/// slow-starting shells can still source and self-delete them; transient probe
+/// timeouts keep polling across the window, dead SFTP channels exit
+/// immediately as `Inconclusive`, and unconsumed files are removed over SFTP
+/// once `timing.timeout` expires or the session ends.
 async fn verify_cwd_wrapper_consumed(
     paths: DeployedWrapperPaths,
     cwd: Arc<Mutex<Option<String>>>,
@@ -4376,16 +4446,34 @@ async fn verify_cwd_wrapper_consumed(
         };
         // Every arm returns immediately when `shutdown_triggered` is true, so
         // `&mut shutdown_rx` is never polled again after completion.
-        match probe_deployed_wrapper_files(&paths).await {
+        match probe_deployed_wrapper_files(&paths, timing.probe_timeout).await {
             WrapperProbeState::Absent => return WrapperVerifyOutcome::Consumed,
             WrapperProbeState::Indeterminate => return WrapperVerifyOutcome::Inconclusive,
+            WrapperProbeState::TimedOut => {
+                if shutdown_triggered || disconnected.load(std::sync::atomic::Ordering::Acquire) {
+                    cleanup_cwd_wrapper(paths).await;
+                    return WrapperVerifyOutcome::Inconclusive;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    cleanup_cwd_wrapper_with_timeout(
+                        paths,
+                        SSH_CWD_WRAPPER_DEADLINE_CLEANUP_TIMEOUT,
+                    )
+                    .await;
+                    return WrapperVerifyOutcome::Inconclusive;
+                }
+            }
             WrapperProbeState::Present => {
                 if shutdown_triggered || disconnected.load(std::sync::atomic::Ordering::Acquire) {
                     cleanup_cwd_wrapper(paths).await;
                     return WrapperVerifyOutcome::Inconclusive;
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    cleanup_cwd_wrapper(paths).await;
+                    cleanup_cwd_wrapper_with_timeout(
+                        paths,
+                        SSH_CWD_WRAPPER_DEADLINE_CLEANUP_TIMEOUT,
+                    )
+                    .await;
                     return if cwd.lock().is_some() {
                         WrapperVerifyOutcome::Inconclusive
                     } else {
@@ -4455,10 +4543,13 @@ impl CwdWrapperVerifier {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        // Probe and cleanup each bound themselves to SSH_SHELL_CLEANUP_TIMEOUT;
-        // allow room for both when SFTP is responsive, while a dead channel
-        // exits as soon as the probe hits its 1s timeout.
-        let outer_timeout = SSH_SHELL_CLEANUP_TIMEOUT.saturating_mul(2);
+        // Probe and cleanup each bound themselves to SSH_SHELL_CLEANUP_TIMEOUT (1s);
+        // allow room for both (plus small scheduling slack) when SFTP is
+        // responsive or hung, while a closed channel exits immediately via
+        // Indeterminate.
+        let outer_timeout = SSH_SHELL_CLEANUP_TIMEOUT
+            .saturating_mul(2)
+            .saturating_add(std::time::Duration::from_millis(100));
         if tokio::time::timeout(outer_timeout, &mut self.task)
             .await
             .is_err()
@@ -12683,6 +12774,11 @@ mod tests {
         open_block_reached: Arc<std::sync::atomic::AtomicBool>,
         lstat_count: Arc<std::sync::atomic::AtomicUsize>,
         lstat_notify: Arc<tokio::sync::Notify>,
+        lstat_delays: Arc<Mutex<std::collections::VecDeque<std::time::Duration>>>,
+        block_next_lstat: Arc<std::sync::atomic::AtomicBool>,
+        lstat_block_reached: Arc<std::sync::atomic::AtomicBool>,
+        lstat_blocked: Arc<tokio::sync::Notify>,
+        cleanup_op_delay: Arc<Mutex<Option<std::time::Duration>>>,
     }
 
     /// Which attribute groups a SETSTAT carried. OpenSSH's sftp-server rejects
@@ -12766,6 +12862,46 @@ mod tests {
         fn blocks_lstat(&self, path: &str) -> bool {
             let _ = path;
             *self.fail_all_lstats.lock()
+        }
+
+        fn delay_next_lstats(&self, count: usize, delay: std::time::Duration) {
+            let mut delays = self.lstat_delays.lock();
+            for _ in 0..count {
+                delays.push_back(delay);
+            }
+        }
+
+        fn take_lstat_delay(&self) -> Option<std::time::Duration> {
+            self.lstat_delays.lock().pop_front()
+        }
+
+        fn block_next_lstat(&self) {
+            self.lstat_block_reached
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.block_next_lstat
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn take_lstat_block(&self) -> bool {
+            self.block_next_lstat
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn lstat_block_reached(&self) -> bool {
+            self.lstat_block_reached
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn release_blocked_lstat(&self) {
+            self.lstat_blocked.notify_one();
+        }
+
+        fn delay_cleanup_ops(&self, delay: std::time::Duration) {
+            *self.cleanup_op_delay.lock() = Some(delay);
+        }
+
+        fn cleanup_op_delay(&self) -> Option<std::time::Duration> {
+            *self.cleanup_op_delay.lock()
         }
 
         fn record_lstat(&self) {
@@ -12984,6 +13120,17 @@ mod tests {
             id: u32,
             path: String,
         ) -> Result<russh_sftp::protocol::Attrs, Self::Error> {
+            if self.failures.take_lstat_block() {
+                let notified = self.failures.lstat_blocked.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                self.failures
+                    .lstat_block_reached
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                notified.await;
+            } else if let Some(delay) = self.failures.take_lstat_delay() {
+                tokio::time::sleep(delay).await;
+            }
             let result = if self.failures.blocks_lstat(&path) {
                 Err(russh_sftp::protocol::StatusCode::PermissionDenied)
             } else {
@@ -13003,6 +13150,9 @@ mod tests {
             id: u32,
             filename: String,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            if let Some(delay) = self.failures.cleanup_op_delay() {
+                tokio::time::sleep(delay).await;
+            }
             if self.failures.blocks_remove(&filename) {
                 return Err(russh_sftp::protocol::StatusCode::Failure);
             }
@@ -13016,6 +13166,9 @@ mod tests {
             id: u32,
             path: String,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
+            if let Some(delay) = self.failures.cleanup_op_delay() {
+                tokio::time::sleep(delay).await;
+            }
             // std::fs::remove_dir refuses a non-empty directory, mirroring
             // the server-side refusal (bare RMDIR never recurses) that the
             // panel's empty-directory contract surfaces to the user.
@@ -17424,10 +17577,10 @@ mod tests {
             paths,
             cwd,
             disconnected,
-            WrapperVerifyTiming {
-                interval: std::time::Duration::from_millis(10),
-                timeout: std::time::Duration::from_millis(10),
-            },
+            WrapperVerifyTiming::for_test(
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(10),
+            ),
             shutdown_rx,
         )
         .await;
@@ -17476,10 +17629,10 @@ mod tests {
             paths,
             cwd,
             disconnected,
-            WrapperVerifyTiming {
-                interval: std::time::Duration::from_millis(10),
-                timeout: std::time::Duration::from_millis(100),
-            },
+            WrapperVerifyTiming::for_test(
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(100),
+            ),
             shutdown_rx,
         )
         .await;
@@ -17509,10 +17662,10 @@ mod tests {
             paths,
             cwd,
             disconnected,
-            WrapperVerifyTiming {
-                interval: std::time::Duration::from_millis(10),
-                timeout: std::time::Duration::from_millis(10),
-            },
+            WrapperVerifyTiming::for_test(
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(10),
+            ),
             shutdown_rx,
         )
         .await;
@@ -17592,10 +17745,10 @@ mod tests {
                 paths,
                 cwd,
                 disconnected,
-                WrapperVerifyTiming {
-                    interval: std::time::Duration::from_millis(10),
-                    timeout: std::time::Duration::from_secs(60),
-                },
+                WrapperVerifyTiming::for_test(
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_secs(60),
+                ),
                 shutdown_rx,
             ),
         )
@@ -17636,10 +17789,10 @@ mod tests {
                 paths,
                 Arc::new(Mutex::new(None)),
                 Arc::new(AtomicBool::new(false)),
-                WrapperVerifyTiming {
-                    interval: std::time::Duration::from_millis(10),
-                    timeout: std::time::Duration::from_secs(60),
-                },
+                WrapperVerifyTiming::for_test(
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_secs(60),
+                ),
                 shutdown_rx,
             ),
         )
@@ -17671,10 +17824,10 @@ mod tests {
                 paths,
                 Arc::new(Mutex::new(None)),
                 Arc::new(AtomicBool::new(false)),
-                WrapperVerifyTiming {
-                    interval: std::time::Duration::from_millis(10),
-                    timeout: std::time::Duration::from_secs(60),
-                },
+                WrapperVerifyTiming::for_test(
+                    std::time::Duration::from_millis(10),
+                    std::time::Duration::from_secs(60),
+                ),
                 shutdown_rx,
             ),
         )
@@ -17706,10 +17859,10 @@ mod tests {
             .expect("settled wrapper paths");
 
         let (_shutdown_tx, shutdown_rx) = oneshot::channel();
-        let timing = WrapperVerifyTiming {
-            interval: std::time::Duration::from_millis(40),
-            timeout: SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
-        };
+        let timing = WrapperVerifyTiming::for_test(
+            std::time::Duration::from_millis(40),
+            SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
+        );
         let handle = tokio::spawn(verify_cwd_wrapper_consumed(
             paths,
             Arc::new(Mutex::new(None)),
@@ -17810,10 +17963,10 @@ mod tests {
 
     #[tokio::test]
     async fn verify_cwd_wrapper_consumed_cleans_and_notifies_after_full_timeout() {
-        let timing = WrapperVerifyTiming {
-            interval: std::time::Duration::from_millis(25),
-            timeout: std::time::Duration::from_millis(150),
-        };
+        let timing = WrapperVerifyTiming::for_test(
+            std::time::Duration::from_millis(25),
+            std::time::Duration::from_millis(150),
+        );
 
         // 1. Direct verify_cwd_wrapper_consumed: waits through the full timeout
         // window, then cleans file and dirs and returns BypassedAndCleaned.
@@ -17918,10 +18071,10 @@ mod tests {
             .await
             .expect("settled wrapper paths");
 
-        let timing = WrapperVerifyTiming {
-            interval: std::time::Duration::ZERO,
-            timeout: std::time::Duration::from_millis(20),
-        };
+        let timing = WrapperVerifyTiming::for_test(
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(20),
+        );
         let (_shutdown_tx, shutdown_rx) = oneshot::channel();
         let started = tokio::time::Instant::now();
         let outcome = tokio::time::timeout(
@@ -18022,10 +18175,10 @@ mod tests {
             paths_direct,
             Arc::new(Mutex::new(None)),
             Arc::new(AtomicBool::new(false)),
-            WrapperVerifyTiming {
-                interval: std::time::Duration::from_millis(20),
-                timeout: SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
-            },
+            WrapperVerifyTiming::for_test(
+                std::time::Duration::from_millis(20),
+                SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
+            ),
             shutdown_rx,
         ));
         tokio::time::timeout(
@@ -18079,10 +18232,10 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
-            WrapperVerifyTiming {
-                interval: std::time::Duration::from_millis(20),
-                timeout: SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
-            },
+            WrapperVerifyTiming::for_test(
+                std::time::Duration::from_millis(20),
+                SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
+            ),
             move || {
                 fired_mid_cb.store(true, std::sync::atomic::Ordering::SeqCst);
             },
@@ -18132,10 +18285,10 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
-            WrapperVerifyTiming {
-                interval: std::time::Duration::from_millis(10),
-                timeout: std::time::Duration::from_millis(10),
-            },
+            WrapperVerifyTiming::for_test(
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(10),
+            ),
             move || {
                 let _ = notified_tx.send(());
             },
@@ -18201,10 +18354,10 @@ mod tests {
             Arc::new(Mutex::new(None)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
-            WrapperVerifyTiming {
-                interval: std::time::Duration::from_millis(10),
-                timeout: std::time::Duration::from_millis(10),
-            },
+            WrapperVerifyTiming::for_test(
+                std::time::Duration::from_millis(10),
+                std::time::Duration::from_millis(10),
+            ),
             move || {
                 fired_cb.store(true, std::sync::atomic::Ordering::SeqCst);
             },
@@ -18261,6 +18414,522 @@ mod tests {
             "Drop teardown must suppress the unavailable callback"
         );
         std::fs::remove_dir_all(&root_drop).ok();
+    }
+
+    #[test]
+    fn classify_wrapper_lstat_error_distinguishes_absent_timeout_and_fatal() {
+        use russh_sftp::client::error::Error;
+        let not_found = russh_sftp::protocol::Status {
+            id: 0,
+            status_code: russh_sftp::protocol::StatusCode::NoSuchFile,
+            error_message: "no such file".to_string(),
+            language_tag: String::new(),
+        };
+        let denied = russh_sftp::protocol::Status {
+            id: 0,
+            status_code: russh_sftp::protocol::StatusCode::PermissionDenied,
+            error_message: "permission denied".to_string(),
+            language_tag: String::new(),
+        };
+        assert_eq!(
+            classify_wrapper_lstat_error(&Error::Status(not_found)),
+            WrapperLstatErrorKind::Absent
+        );
+        assert_eq!(
+            classify_wrapper_lstat_error(&Error::Timeout),
+            WrapperLstatErrorKind::TimedOut
+        );
+        assert_eq!(
+            classify_wrapper_lstat_error(&Error::Status(denied)),
+            WrapperLstatErrorKind::Failed
+        );
+        assert_eq!(
+            classify_wrapper_lstat_error(&Error::IO("broken pipe".into())),
+            WrapperLstatErrorKind::Failed
+        );
+        assert_eq!(
+            classify_wrapper_lstat_error(&Error::UnexpectedBehavior("session closed".into())),
+            WrapperLstatErrorKind::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_deployed_wrapper_files_returns_timed_out_while_lstat_is_held() {
+        let root = wrapper_test_root("probe-wrapper-notify-timeout");
+        let (sftp, failures) = test_sftp_session(root.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled wrapper paths");
+
+        failures.block_next_lstat();
+        let state =
+            probe_deployed_wrapper_files(&paths, std::time::Duration::from_millis(100)).await;
+        assert_eq!(state, WrapperProbeState::TimedOut);
+        assert!(
+            failures.lstat_block_reached(),
+            "lstat request must be actively held server-side when probe_timeout expires"
+        );
+
+        failures.release_blocked_lstat();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            failures.wait_for_lstat_count(1),
+        )
+        .await
+        .expect("released lstat must finish cleanly");
+
+        // Confirm dropping the timed-out future did not poison the SftpSession.
+        let next_state = probe_deployed_wrapper_files(&paths, SSH_SHELL_CLEANUP_TIMEOUT).await;
+        assert_eq!(next_state, WrapperProbeState::Present);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_retries_after_lstat_timeout_and_cleans_present_at_deadline(
+    ) {
+        let timing = WrapperVerifyTiming::for_test(
+            std::time::Duration::from_millis(340),
+            std::time::Duration::from_millis(1500),
+        )
+        .with_probe_timeout(std::time::Duration::from_millis(150));
+
+        // 1. Direct verify_cwd_wrapper_consumed: first two lstat probes time
+        // out, subsequent probe confirms Present, and deadline expiration
+        // cleans up the leftover wrapper and reports BypassedAndCleaned.
+        let root = wrapper_test_root("verify-wrapper-timeout-then-present-direct");
+        let (sftp, failures) = test_sftp_session(root.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_path = wrapper.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures.delay_next_lstats(2, std::time::Duration::from_millis(290));
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let handle = tokio::spawn(verify_cwd_wrapper_consumed(
+            paths,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            timing,
+            shutdown_rx,
+        ));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            failures.wait_for_lstat_count(2),
+        )
+        .await
+        .expect("both timed-out lstat probes must run before deadline");
+        assert!(
+            root_path(&root, &file_path).exists(),
+            "wrapper file must remain untouched after transient lstat timeouts"
+        );
+        assert!(
+            root_path(&root, &outer_dir).exists(),
+            "wrapper dirs must remain untouched after transient lstat timeouts"
+        );
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("verifier must finish cleanly at deadline")
+            .expect("verify task must not panic");
+        assert_eq!(outcome, WrapperVerifyOutcome::BypassedAndCleaned);
+        assert!(
+            failures.lstat_count() >= 3,
+            "verifier must continue polling after earlier probe timeouts (got {})",
+            failures.lstat_count()
+        );
+        assert!(!root_path(&root, &file_path).exists());
+        assert!(!root_path(&root, &inner_dir).exists());
+        assert!(!root_path(&root, &outer_dir).exists());
+        std::fs::remove_dir_all(&root).ok();
+
+        // 2. Through CwdWrapperVerifier::spawn: recovers from early timeouts,
+        // cleans at deadline when Present, and triggers on_bypassed.
+        let root_v = wrapper_test_root("verify-wrapper-timeout-then-present-verifier");
+        let (sftp_v, failures_v) = test_sftp_session(root_v.clone()).await;
+        let mut wrapper_v = Some(
+            prepare_cwd_wrapper(Arc::new(sftp_v), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_v = wrapper_v.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_v = wrapper_v.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_v = wrapper_v.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths_v = settle_cwd_wrapper(&mut wrapper_v, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures_v.delay_next_lstats(2, std::time::Duration::from_millis(290));
+
+        let (notified_tx, notified_rx) = oneshot::channel::<()>();
+        let verifier = CwdWrapperVerifier::spawn(
+            paths_v,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            timing,
+            move || {
+                let _ = notified_tx.send(());
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), notified_rx)
+            .await
+            .expect("verifier must recover from probe timeouts and emit on_bypassed")
+            .expect("callback fired");
+        verifier.finish().await;
+        assert!(failures_v.lstat_count() >= 3);
+        assert!(!root_path(&root_v, &file_v).exists());
+        assert!(!root_path(&root_v, &inner_v).exists());
+        assert!(!root_path(&root_v, &outer_v).exists());
+        std::fs::remove_dir_all(&root_v).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_retries_after_lstat_timeout_until_consumed() {
+        let timing = WrapperVerifyTiming::for_test(
+            std::time::Duration::from_millis(340),
+            SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
+        )
+        .with_probe_timeout(std::time::Duration::from_millis(150));
+
+        // 1. Direct verify_cwd_wrapper_consumed: first lstat times out, then
+        // slow shell deletes wrapper and next poll returns Consumed quickly.
+        let root = wrapper_test_root("verify-wrapper-timeout-then-consumed-direct");
+        let (sftp, failures) = test_sftp_session(root.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_path = wrapper.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures.delay_next_lstats(1, std::time::Duration::from_millis(290));
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let handle = tokio::spawn(verify_cwd_wrapper_consumed(
+            paths,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            timing,
+            shutdown_rx,
+        ));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            failures.wait_for_lstat_count(1),
+        )
+        .await
+        .expect("first timed-out probe must complete server-side");
+        assert!(root_path(&root, &file_path).exists());
+        assert!(root_path(&root, &outer_dir).exists());
+
+        std::fs::remove_file(root_path(&root, &file_path)).unwrap();
+        std::fs::remove_dir(root_path(&root, &inner_dir)).unwrap();
+        std::fs::remove_dir(root_path(&root, &outer_dir)).unwrap();
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("verifier must observe Absent after recovering from lstat timeout")
+            .expect("verify task must not panic");
+        assert_eq!(outcome, WrapperVerifyOutcome::Consumed);
+        assert!(failures.lstat_count() >= 2);
+        std::fs::remove_dir_all(&root).ok();
+
+        // 2. Through CwdWrapperVerifier::spawn: recovers from timeout, observes
+        // slow-shell consumption, and suppresses on_bypassed.
+        let root_v = wrapper_test_root("verify-wrapper-timeout-then-consumed-verifier");
+        let (sftp_v, failures_v) = test_sftp_session(root_v.clone()).await;
+        let mut wrapper_v = Some(
+            prepare_cwd_wrapper(Arc::new(sftp_v), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_v = wrapper_v.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_v = wrapper_v.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_v = wrapper_v.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths_v = settle_cwd_wrapper(&mut wrapper_v, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures_v.delay_next_lstats(1, std::time::Duration::from_millis(290));
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let mut verifier = CwdWrapperVerifier::spawn(
+            paths_v,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            timing,
+            move || {
+                fired_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            failures_v.wait_for_lstat_count(1),
+        )
+        .await
+        .expect("first timed-out probe must complete server-side");
+        assert!(root_path(&root_v, &file_v).exists());
+
+        std::fs::remove_file(root_path(&root_v, &file_v)).unwrap();
+        std::fs::remove_dir(root_path(&root_v, &inner_v)).unwrap();
+        std::fs::remove_dir(root_path(&root_v, &outer_v)).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut verifier.task)
+            .await
+            .expect("verifier must finish once slow shell consumes wrapper")
+            .expect("verifier task must not panic");
+        drop(verifier);
+        assert!(!fired.load(std::sync::atomic::Ordering::SeqCst));
+        std::fs::remove_dir_all(&root_v).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_persistent_timeout_cleans_silently_at_deadline_and_on_shutdown(
+    ) {
+        let deadline_timing = WrapperVerifyTiming::for_test(
+            std::time::Duration::from_millis(340),
+            std::time::Duration::from_millis(800),
+        )
+        .with_probe_timeout(std::time::Duration::from_millis(150));
+
+        // 1. Direct verify_cwd_wrapper_consumed: when every probe times out up
+        // to the deadline without ever confirming Present, perform bounded
+        // cleanup and return Inconclusive silently (no false bypass notice).
+        let root = wrapper_test_root("verify-wrapper-persistent-timeout-direct");
+        let (sftp, failures) = test_sftp_session(root.clone()).await;
+        let mut wrapper = Some(
+            prepare_cwd_wrapper(Arc::new(sftp), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_dir = wrapper.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_path = wrapper.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths = settle_cwd_wrapper(&mut wrapper, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures.delay_next_lstats(10, std::time::Duration::from_millis(320));
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            verify_cwd_wrapper_consumed(
+                paths,
+                Arc::new(Mutex::new(None)),
+                Arc::new(AtomicBool::new(false)),
+                deadline_timing,
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("persistent timeout must settle at deadline");
+
+        assert_eq!(outcome, WrapperVerifyOutcome::Inconclusive);
+        assert!(
+            failures.lstat_count() >= 2,
+            "must poll across the window before deadline cleanup (got {})",
+            failures.lstat_count()
+        );
+        assert!(!root_path(&root, &file_path).exists());
+        assert!(!root_path(&root, &inner_dir).exists());
+        assert!(!root_path(&root, &outer_dir).exists());
+        std::fs::remove_dir_all(&root).ok();
+
+        // 2. Through CwdWrapperVerifier::spawn: persistent timeout cleans up
+        // silently without invoking on_bypassed.
+        let root_v = wrapper_test_root("verify-wrapper-persistent-timeout-verifier");
+        let (sftp_v, failures_v) = test_sftp_session(root_v.clone()).await;
+        let mut wrapper_v = Some(
+            prepare_cwd_wrapper(Arc::new(sftp_v), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_v = wrapper_v.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_v = wrapper_v.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_v = wrapper_v.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths_v = settle_cwd_wrapper(&mut wrapper_v, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures_v.delay_next_lstats(10, std::time::Duration::from_millis(320));
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let mut verifier = CwdWrapperVerifier::spawn(
+            paths_v,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            deadline_timing,
+            move || {
+                fired_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut verifier.task)
+            .await
+            .expect("persistent-timeout verifier must finish at deadline")
+            .expect("verifier task must not panic");
+        drop(verifier);
+        assert!(
+            !fired.load(std::sync::atomic::Ordering::SeqCst),
+            "persistent probe timeouts must never emit false WrapperNotLoaded notice"
+        );
+        assert!(!root_path(&root_v, &file_v).exists());
+        assert!(!root_path(&root_v, &inner_v).exists());
+        assert!(!root_path(&root_v, &outer_v).exists());
+        std::fs::remove_dir_all(&root_v).ok();
+
+        // 3. Shutdown wake during/after probe timeout cleans up and returns
+        // Inconclusive immediately without re-polling completed shutdown_rx.
+        let root_sd = wrapper_test_root("verify-wrapper-timeout-shutdown");
+        let (sftp_sd, failures_sd) = test_sftp_session(root_sd.clone()).await;
+        let mut wrapper_sd = Some(
+            prepare_cwd_wrapper(Arc::new(sftp_sd), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_sd = wrapper_sd.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_sd = wrapper_sd.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_sd = wrapper_sd.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths_sd = settle_cwd_wrapper(&mut wrapper_sd, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures_sd.delay_next_lstats(2, std::time::Duration::from_millis(290));
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let handle_sd = tokio::spawn(verify_cwd_wrapper_consumed(
+            paths_sd,
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            WrapperVerifyTiming::for_test(
+                std::time::Duration::from_millis(340),
+                SSH_CWD_WRAPPER_VERIFY_TIMEOUT,
+            )
+            .with_probe_timeout(std::time::Duration::from_millis(150)),
+            shutdown_rx,
+        ));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            failures_sd.wait_for_lstat_count(1),
+        )
+        .await
+        .expect("first timed-out probe must complete before shutdown");
+        let _ = shutdown_tx.send(());
+
+        let outcome_sd = tokio::time::timeout(std::time::Duration::from_secs(5), handle_sd)
+            .await
+            .expect("shutdown after probe timeout must wake and clean promptly")
+            .expect("verify task must not panic");
+        assert_eq!(outcome_sd, WrapperVerifyOutcome::Inconclusive);
+        assert!(failures_sd.lstat_count() >= 2);
+        assert!(!root_path(&root_sd, &file_sd).exists());
+        assert!(!root_path(&root_sd, &inner_sd).exists());
+        assert!(!root_path(&root_sd, &outer_sd).exists());
+        std::fs::remove_dir_all(&root_sd).ok();
+    }
+
+    #[tokio::test]
+    async fn verify_cwd_wrapper_consumed_deadline_cleanup_allows_slow_remove_and_rmdir() {
+        // Each cleanup op (remove_file + inner rmdir + outer rmdir) takes 450ms
+        // (~1.35s total > 1s SSH_SHELL_CLEANUP_TIMEOUT), verifying both Present
+        // and TimedOut deadline paths finish deleting nested directories under
+        // SSH_CWD_WRAPPER_DEADLINE_CLEANUP_TIMEOUT (10s).
+        let op_delay = std::time::Duration::from_millis(450);
+
+        // 1. Present at deadline: BypassedAndCleaned and full directory removal.
+        let root_p = wrapper_test_root("verify-wrapper-slow-deadline-cleanup-present");
+        let (sftp_p, failures_p) = test_sftp_session(root_p.clone()).await;
+        let mut wrapper_p = Some(
+            prepare_cwd_wrapper(Arc::new(sftp_p), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_p = wrapper_p.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_p = wrapper_p.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_p = wrapper_p.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths_p = settle_cwd_wrapper(&mut wrapper_p, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures_p.delay_cleanup_ops(op_delay);
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome_p = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            verify_cwd_wrapper_consumed(
+                paths_p,
+                Arc::new(Mutex::new(None)),
+                Arc::new(AtomicBool::new(false)),
+                WrapperVerifyTiming::for_test(
+                    std::time::Duration::from_millis(20),
+                    std::time::Duration::from_millis(20),
+                ),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("slow Present deadline cleanup must fit inside 10s deadline budget");
+        assert_eq!(outcome_p, WrapperVerifyOutcome::BypassedAndCleaned);
+        assert!(!root_path(&root_p, &file_p).exists());
+        assert!(!root_path(&root_p, &inner_p).exists());
+        assert!(!root_path(&root_p, &outer_p).exists());
+        std::fs::remove_dir_all(&root_p).ok();
+
+        // 2. TimedOut at deadline: Inconclusive and full directory removal.
+        let root_t = wrapper_test_root("verify-wrapper-slow-deadline-cleanup-timeout");
+        let (sftp_t, failures_t) = test_sftp_session(root_t.clone()).await;
+        let mut wrapper_t = Some(
+            prepare_cwd_wrapper(Arc::new(sftp_t), "tester", None, fresh_wrapper_slot())
+                .await
+                .expect("wrapper deployment"),
+        );
+        let inner_t = wrapper_t.as_ref().unwrap().cleanup.paths.dirs[0].clone();
+        let outer_t = wrapper_t.as_ref().unwrap().cleanup.paths.dirs[1].clone();
+        let file_t = wrapper_t.as_ref().unwrap().cleanup.paths.files[0].clone();
+        let paths_t = settle_cwd_wrapper(&mut wrapper_t, false, true)
+            .await
+            .expect("settled wrapper paths");
+        failures_t.delay_next_lstats(1, std::time::Duration::from_millis(250));
+        failures_t.delay_cleanup_ops(op_delay);
+
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let outcome_t = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            verify_cwd_wrapper_consumed(
+                paths_t,
+                Arc::new(Mutex::new(None)),
+                Arc::new(AtomicBool::new(false)),
+                WrapperVerifyTiming::for_test(
+                    std::time::Duration::from_millis(180),
+                    std::time::Duration::from_millis(200),
+                )
+                .with_probe_timeout(std::time::Duration::from_millis(100)),
+                shutdown_rx,
+            ),
+        )
+        .await
+        .expect("slow TimedOut deadline cleanup must fit inside 10s deadline budget");
+        assert_eq!(outcome_t, WrapperVerifyOutcome::Inconclusive);
+        assert!(!root_path(&root_t, &file_t).exists());
+        assert!(!root_path(&root_t, &inner_t).exists());
+        assert!(!root_path(&root_t, &outer_t).exists());
+        std::fs::remove_dir_all(&root_t).ok();
     }
 
     #[test]
