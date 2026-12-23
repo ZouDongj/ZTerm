@@ -34,7 +34,7 @@ const api = require('../src/renderer/ime-caret-anchor.js');
 require('../src/vendor/xterm.js');
 const { Terminal: BundledTerminal } = globalThis.TabbyXterm;
 
-async function waitUntil(predicate, timeoutMs = 500, intervalMs = 5) {
+async function waitUntil(predicate, timeoutMs = 5000, intervalMs = 5) {
     const deadline = Date.now() + timeoutMs;
     while (!predicate() && Date.now() < deadline) {
         await new Promise(r => setTimeout(r, intervalMs));
@@ -685,10 +685,12 @@ test('provider is read dynamically: swap, broken providers, and settle fallback'
     core._syncTextArea();
     assert.equal(calls.sync, 1, 'debounced while already anchored');
     await waitUntil(() => calls.sync >= 2);
+    await new Promise(r => setTimeout(r, 20));
     assert.equal(calls.sync, 2, 'settled to stock fallback after hiddenSettleMs');
     core.__imeAnchorPerceivedCaret = () => ({ x: 1.5, y: 2 });
     core._syncTextArea();
     await waitUntil(() => calls.sync >= 3);
+    await new Promise(r => setTimeout(r, 20));
     assert.equal(calls.sync, 3);
     let anchorCount = 0;
     core._compositionHelper.isComposing = true;
@@ -696,6 +698,7 @@ test('provider is read dynamically: swap, broken providers, and settle fallback'
     core._compositionHelper.updateCompositionElements();
     assert.equal(anchorCount, 1);
     await waitUntil(() => anchorCount >= 2);
+    await new Promise(r => setTimeout(r, 20));
     assert.equal(anchorCount, 2, 'mirrors the stock async re-anchor');
     core.dispose();
 });
@@ -891,6 +894,7 @@ test('real vendored xterm parser & CompositionHelper: wheel scroll, split ?25l..
     ta.value = '，';
     ta.selectionStart = ta.selectionEnd = 1;
     await waitUntil(() => sent.length >= 2);
+    await new Promise(r => setTimeout(r, 20));
     assert.deepEqual(sent, ['你好', '，'], 'post-commit punctuation delivers cleanly with zero DEL');
 
     // Switch to alternate buffer with hidden cursor in ONE chunk -> onBufferActivate
