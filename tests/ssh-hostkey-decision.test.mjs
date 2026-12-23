@@ -214,6 +214,14 @@ test('host-key verification ssh-error never auto-retries even when host, path, o
             payload: { error: 'SSH connect (tcp/handshake network.corp:22): Unknown server key', retryable: false },
         },
         {
+            label: 'explicit retryable:false with os error 10050/10051',
+            payload: { error: 'SSH connect (tcp/handshake 10.0.0.1:22): host unreachable (os error 10051)', retryable: false },
+        },
+        {
+            label: 'host-key prefix guard with os error 10050',
+            payload: { error: 'SSH host key verification (10.0.0.1:22): dead network (os error 10050)' },
+        },
+        {
             label: 'explicit retryable:false with os error 10053',
             payload: { error: 'SSH connect (tcp/handshake 10.0.0.1:22): connection aborted (os error 10053)', retryable: false },
         },

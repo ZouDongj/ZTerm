@@ -311,8 +311,10 @@ test('a tab-level retry still fires while the tab stays unsplit', async () => {
     assert.equal(retried, 1, 'the unsplit tab retries normally');
 });
 
-test('Windows WSAECONNABORTED (os error 10053) and connection aborted trigger handshake auto-retry', async () => {
+test('Windows WSA 10050/10051/10053 and connection aborted trigger handshake auto-retry', async () => {
     for (const [label, errorText] of [
+        ['zh-CN os error 10050', 'SSH connect (tcp/handshake 127.0.0.1:22): \u5957\u63a5\u5b57\u64cd\u4f5c\u9047\u5230\u4e00\u4e2a\u5df2\u6b7b\u7684\u7f51\u7edc\u3002 (os error 10050)'],
+        ['zh-CN os error 10051', 'SSH connect (tcp/handshake 127.0.0.1:22): \u5411\u4e00\u4e2a\u65e0\u6cd5\u8fde\u63a5\u7684\u7f51\u7edc\u5c1d\u8bd5\u4e86\u4e00\u4e2a\u5957\u63a5\u5b57\u64cd\u4f5c\u3002 (os error 10051)'],
         ['zh-CN os error 10053', 'SSH connect (tcp/handshake 127.0.0.1:22): \u4f60\u7684\u4e3b\u673a\u4e2d\u7684\u8f6f\u4ef6\u4e2d\u6b62\u4e86\u4e00\u4e2a\u5df2\u5efa\u7acb\u7684\u8fde\u63a5\u3002 (os error 10053)'],
         ['en-US os error 10053', 'SSH connect (tcp/handshake 127.0.0.1:22): An established connection was aborted by the software in your host machine. (os error 10053)'],
         ['generic connection aborted', 'SSH connect (tcp/handshake 10.0.0.1:22): connection aborted'],
