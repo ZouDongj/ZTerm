@@ -970,16 +970,16 @@ ipcRenderer.on('ssh-error', (event, { tabId, rendererId, attemptId, error, retry
     // strict sshd configs (MaxStartups-style random early drop, fail2ban)
     // produce while several connections arrive close together — retry with
     // backoff rides out the server-side drop instead of surfacing it.
-    // Windows io errors localize ("由于目标计算机积极拒绝" on zh-CN), so the
-    // WSA codes are matched directly: 10054 reset / 10060 timeout /
-    // 10061 refused.
+    // Windows io errors localize on non-English locales, so the WSA codes are
+    // matched directly: 10050 netdown / 10051 netunreach / 10053 aborted /
+    // 10054 reset / 10060 timeout / 10061 refused.
     // Deterministic host-key verification failures (explicit retryable === false
     // or the structured host-key prefix) must never enter handshake auto-retry,
     // even if a hostname, profile path, or OS IO error contains words like
     // "network", "eof", or "timeout".
     const isHandshakeErr = retryable !== false
         && !/^SSH host key verification\b/i.test(error || '')
-        && /timeout|timed out|connection (closed|refused|reset)|key exchange|network|eof|tcp\/handshake.*disconnected|os error 100(54|60|61)/i.test(error);
+        && /timeout|timed out|connection (aborted|closed|refused|reset)|key exchange|network|eof|tcp\/handshake.*disconnected|os error 100(50|51|53|54|60|61)/i.test(error);
     // The handshake retry budget (count + supersede token) belongs to the
     // wrapper that owns the failing session: a split pane, or the tab for a
     // non-split session. A shared tab-level budget let one pane's failure
