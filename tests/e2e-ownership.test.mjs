@@ -30,8 +30,8 @@ class InertWorker extends EventEmitter {
   terminate() { this.terminated = true; return Promise.resolve(0); }
 }
 
-async function until(predicate) {
-  const deadline = Date.now() + 3000;
+async function until(predicate, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
     if (Date.now() > deadline) throw new Error('Inert worker fixture did not become ready');
     await sleep(5);

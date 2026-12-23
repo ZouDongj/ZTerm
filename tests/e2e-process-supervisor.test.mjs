@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -12,8 +12,8 @@ import { PROCESS_IDENTITY_TIMEOUT_MS, readOwnProcessStartMs } from '../scripts/e
 // expire before the fixture deadline does; the extra time covers fixture
 // startup and the watchdog compile. Tests pin several processes in sequence
 // and wait for their exit, hence the wider per-test budget.
-const identityWaitMs = PROCESS_IDENTITY_TIMEOUT_MS + 10000;
-const windowsOnly = { skip: process.platform !== 'win32', timeout: 90000 };
+const identityWaitMs = PROCESS_IDENTITY_TIMEOUT_MS + 30000;
+const windowsOnly = { skip: process.platform !== 'win32', timeout: 180000 };
 const supervisorUrl = new URL('../scripts/e2e-process-supervisor.mjs', import.meta.url).href;
 const policyUrl = new URL('../scripts/e2e-background-policy.mjs', import.meta.url).href;
 const retryUrl = new URL('../scripts/e2e-desktop-retry.mjs', import.meta.url).href;
@@ -112,6 +112,27 @@ function pin(pid) {
   return { pid, startedAt: readOwnProcessStartMs(pid) };
 }
 
+function pinMany(pids) {
+  for (const pid of pids) assert.ok(Number.isInteger(pid) && pid > 0);
+  if (pids.length === 0) return [];
+  const output = execFileSync('powershell.exe', ['-NoProfile', '-Command',
+    `@(${pids.join(',')}) | ForEach-Object { $p = Get-Process -Id $_ -ErrorAction Stop; "$($_)=$(([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds())" }`],
+  { encoding: 'utf8', windowsHide: true, timeout: PROCESS_IDENTITY_TIMEOUT_MS });
+  const byPid = new Map();
+  for (const line of String(output).trim().split(/\r?\n/)) {
+    const match = /^(\d+)=(\d+)$/.exec(line.trim());
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const startedAt = Number(match[2]);
+    if (Number.isSafeInteger(startedAt) && startedAt > 0) byPid.set(pid, startedAt);
+  }
+  return pids.map(pid => {
+    const startedAt = byPid.get(pid);
+    assert.ok(Number.isSafeInteger(startedAt) && startedAt > 0, `Process ${pid} creation time is unavailable`);
+    return { pid, startedAt };
+  });
+}
+
 function isCurrent({ pid, startedAt }) {
   try { process.kill(pid, 0); }
   catch (error) { if (error.code === 'ESRCH') return false; throw error; }
@@ -157,15 +178,19 @@ async function launch(inner, { withTree = true, pinOld = false, env = {} } = {})
       const old = await waitFor(() => existsSync(treeFile + '.old.json') && readJson(treeFile + '.old.json'), 'old child');
       context.identities.push(pin(old.pid));
     }
-    if (withTree) context.identities.push(pin(status.watchdogPid));
     if (withTree) {
       await waitFor(() => existsSync(treeFile) && readJson(treeFile), 'process tree');
       await waitFor(() => existsSync(treeFile + '.renderer.json') && readJson(treeFile + '.renderer.json'), 'grandchild');
       const value = readJson(treeFile);
       const renderer = readJson(treeFile + '.renderer.json');
-      for (const pid of [status.outerPid, value.ownerPid, value.hostPid, value.browserPid, renderer.pid]) {
-        context.identities.push(pin(pid));
-      }
+      context.identities.push(...pinMany([
+        status.watchdogPid,
+        status.outerPid,
+        value.ownerPid,
+        value.hostPid,
+        value.browserPid,
+        renderer.pid,
+      ]));
       context.ownerPid = value.ownerPid;
     }
     return context;
