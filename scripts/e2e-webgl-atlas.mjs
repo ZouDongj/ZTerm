@@ -108,17 +108,55 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
         f.term.write(data, () => { if (seq !== undefined && port) port.parsed(seq); parsed = true; });
       });
     }
+    function canForceOverlayMerge(atlas) {
+      const cap = atlas.constructor.maxAtlasPages;
+      if (!cap || atlas.pages.length < Math.max(4, cap)) return false;
+      const maxTex = atlas.constructor.maxTextureSize || 4096;
+      const candidates = atlas.pages
+        .filter(p => 2 * p.canvas.width <= maxTex)
+        .sort((a, b) => (b.canvas.width !== a.canvas.width
+          ? b.canvas.width - a.canvas.width
+          : b.percentageUsed - a.percentageUsed));
+      let start = -1, width = 0;
+      for (let s = 0; s < candidates.length; s++) {
+        if (candidates[s].canvas.width !== width) { start = s; width = candidates[s].canvas.width; }
+        else if (s - start === 3) break;
+      }
+      if (start < 0) return false;
+      const selected = candidates.slice(start, start + 4);
+      return selected.length > 0 && selected.every(p => p.glyphs.length > 0);
+    }
     function instrument(f) {
       const atlas = f.addon._renderer._charAtlas, glyph = f.addon._renderer._glyphRenderer.value;
-      const state = { atlas, glyph, merges: 0, rebinds: [] };
+      const state = { atlas, glyph, merges: 0, forcedOverlayMerges: 0, forceOverlayMerge: false, rebinds: [] };
       state.originalMerge = atlas._mergePages;
       state.originalBind = glyph._bindAtlasPageTexture;
+      state.originalUpdateCell = glyph._updateCell;
       atlas._mergePages = function (...args) { state.merges++; return state.originalMerge.apply(this, args); };
       glyph._bindAtlasPageTexture = function (gl, source, index) {
         state.rebinds.push({ index, page: source.pages[index] });
         return state.originalBind.call(this, gl, source, index);
       };
+      glyph._updateCell = function (...args) {
+        if (state.forceOverlayMerge
+            && state.forcedOverlayMerges < 1
+            && this._baseVertices
+            && this._vertices !== this._baseVertices
+            && this.atlasLayoutVersionDelta() === 0
+            && canForceOverlayMerge(atlas)) {
+          const before = state.merges;
+          atlas._createNewPage();
+          if (state.merges > before) state.forcedOverlayMerges++;
+        }
+        return state.originalUpdateCell.apply(this, args);
+      };
       return state;
+    }
+    function restoreInstrumentation(state) {
+      state.forceOverlayMerge = false;
+      state.atlas._mergePages = state.originalMerge;
+      state.glyph._bindAtlasPageTexture = state.originalBind;
+      state.glyph._updateCell = state.originalUpdateCell;
     }
     function cursorTrace(f) {
       const snapshot = f.smooth?._adapter?.snapshot(), renderer = f.addon._renderer;
@@ -191,8 +229,7 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
         return { kind: 'clear', pixelDifference: difference(clean.pixels, after.pixels),
           bufferEqual: b.term.buffer.active.getLine(0).translateToString(true) === header, clearProof };
       } finally {
-        state.atlas._mergePages = state.originalMerge;
-        state.glyph._bindAtlasPageTexture = state.originalBind;
+        restoreInstrumentation(state);
         a.term.dispose(); b.term.dispose(); a.host.remove(); b.host.remove();
       }
     }
@@ -208,6 +245,7 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
           (mode === 'protocol' ? '\\x1b[2;1H\\x1b[?25h' : '\\x1b[?25l'));
         const cleanCursor = cursorTrace(f);
         const transitions = [];
+        state.forceOverlayMerge = !defaultCap && mode !== 'off';
         for (let i = 0; i < frameLimit; i++) {
           const color = (i + (mode === 'software' ? 7 : 0)) % 16;
           let data = prefix + '\\x1b[2;1H\\x1b[38;5;' + (color < 8 ? 30 + color : 90 + color - 8) + 'm';
@@ -247,7 +285,8 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
           actualHeader: f.term.buffer.active.getLine(0).translateToString(true),
           atlasPages: state.atlas.pages.length, atlasCap: state.atlas.constructor.maxAtlasPages };
         return { kind: 'transient', mode, forcedAtlasPageCap: defaultCap ? previousCap : 4,
-          framesTested: frameLimit, merges: state.merges - previousMerges, positivePixels,
+          framesTested: frameLimit, merges: state.merges - previousMerges,
+          forcedOverlayMerges: state.forcedOverlayMerges, positivePixels,
           pixelDifference: Math.max(0, ...transitions.map(t => t.pixelDifference)),
           staleGlyphCount: transitions.reduce((sum, t) => sum + t.staleGlyphCount, 0),
           staleTextureCount: transitions.reduce((sum, t) => sum + t.staleTexturePages.length, 0),
@@ -256,8 +295,7 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
           mergeTransitions: transitions.length, control };
       } finally {
         state.atlas.constructor.maxAtlasPages = previousCap;
-        state.atlas._mergePages = state.originalMerge;
-        state.glyph._bindAtlasPageTexture = state.originalBind;
+        restoreInstrumentation(state);
         f.smooth?.dispose();
         if (f.focusedFixture) delete f.browserService.isFocused;
         f.term.dispose(); f.host.remove();
@@ -274,8 +312,10 @@ export async function runWebglAtlasChecks(cdp, check, { defaultAtlasCap = false,
           !(result.clearProof.generationAfter > result.clearProof.generationBefore))) failures.push(result);
         if (result.kind === 'transient' && (!(result.positivePixels > 0) || !(result.merges > 0) || !result.bufferEqual || !result.mergeTransitions)) failures.push(result);
         if (result.mode === 'protocol' && (!result.control.installed || !result.control.enabled ||
+          !(result.forcedOverlayMerges > 0) ||
           !(result.control.cursorDraws > 0) || !(result.control.glyphDraws > 0) || !(result.control.continuations > 0))) failures.push(result);
         if (result.mode === 'software' && (!result.control.installed || !result.control.enabled || !result.control.softwareActive ||
+          !(result.forcedOverlayMerges > 0) ||
           !(result.control.cursorDraws > 0) || !(result.control.glyphDraws > 0) || !(result.control.continuations > 0))) failures.push(result);
       }
       return { ok: failures.length === 0, defaultAtlasCap: defaultCap, dpr: devicePixelRatio,
