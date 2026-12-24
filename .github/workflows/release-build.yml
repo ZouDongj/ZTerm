@@ -1,0 +1,171 @@
+name: Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional tag name (vX.Y.Z...) to verify against release manifests
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  build-windows:
+    name: Windows NSIS candidate build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Check version consistency across release manifests
+        run: node --test tests/version-consistency.test.mjs
+
+      - name: Verify release tag matches manifest version
+        id: verify_version
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:REF_TYPE -eq 'tag') { $env:REF_NAME } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) { $env:INPUT_TAG.Trim() } else { '' }
+          $pkgVersion = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
+          if ([string]::IsNullOrWhiteSpace($pkgVersion)) {
+            throw 'package.json version is empty'
+          }
+          if ($tag) {
+            $expected = "v$pkgVersion"
+            if ($tag -ne $expected) {
+              throw "Tag '$tag' does not match manifest version '$expected'"
+            }
+            Write-Host "Verified release tag '$tag' matches manifests ($pkgVersion)."
+          } else {
+            Write-Host "Manual workflow_dispatch without tag input; verified manifest version $pkgVersion."
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$pkgVersion"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "tag=$tag"
+
+      - name: Rust format check
+        working-directory: src-tauri
+        run: cargo fmt -- --check
+
+      - name: Rust compile check (all targets)
+        working-directory: src-tauri
+        run: cargo check --all-targets
+
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Run frontend unit tests
+        run: npm run test:frontend
+
+      - name: Build Windows installer
+        run: npm run build
+
+      - name: Stage artifacts and generate SHA256SUMS and build provenance
+        id: stage
+        shell: pwsh
+        env:
+          MANIFEST_VERSION: ${{ steps.verify_version.outputs.version }}
+          RESOLVED_TAG: ${{ steps.verify_version.outputs.tag }}
+        run: |
+          $stageDir = Join-Path (Get-Location) 'artifacts/release'
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -Recurse -Force -LiteralPath $stageDir
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $nsisFiles = @(Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/nsis' -Filter '*.exe' -File -ErrorAction Stop)
+          if ($nsisFiles.Count -eq 0) {
+            throw 'Expected NSIS installer .exe under src-tauri/target/release/bundle/nsis'
+          }
+
+          $stagedFiles = @()
+          foreach ($file in $nsisFiles) {
+            $dest = Join-Path $stageDir $file.Name
+            Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+            $stagedFiles += Get-Item -LiteralPath $dest
+          }
+
+          $mainBin = Get-Item -LiteralPath 'src-tauri/target/release/zterm.exe' -ErrorAction Stop
+          $destBin = Join-Path $stageDir $mainBin.Name
+          Copy-Item -LiteralPath $mainBin.FullName -Destination $destBin -Force
+          $stagedFiles += Get-Item -LiteralPath $destBin
+
+          $sortedFiles = $stagedFiles | Sort-Object Name
+          $sumLines = @()
+          $artifactEntries = @()
+          foreach ($item in $sortedFiles) {
+            $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumLines += "$hash  $($item.Name)"
+            $artifactEntries += [ordered]@{
+              name   = $item.Name
+              size   = $item.Length
+              sha256 = $hash
+            }
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $sumsContent = ($sumLines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $stageDir 'SHA256SUMS.txt'), $sumsContent, $utf8NoBom)
+
+          $pkgVersion = $env:MANIFEST_VERSION
+          $tag = if ([string]::IsNullOrWhiteSpace($env:RESOLVED_TAG)) { $null } else { $env:RESOLVED_TAG }
+          $provenance = [ordered]@{
+            repository       = $env:GITHUB_REPOSITORY
+            version          = $pkgVersion
+            tag              = $tag
+            ref              = $env:GITHUB_REF
+            commit           = $env:GITHUB_SHA
+            workflowRunId    = $env:GITHUB_RUN_ID
+            workflowAttempt  = $env:GITHUB_RUN_ATTEMPT
+            builtAtUtc       = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            rustFlags        = $env:RUSTFLAGS
+            artifacts        = $artifactEntries
+          }
+          $json = (($provenance | ConvertTo-Json -Depth 5) -replace "`r`n", "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $stageDir 'build-provenance.json'), $json, $utf8NoBom)
+
+          $safeVersion = ($pkgVersion -replace '[^0-9A-Za-z._-]', '-')
+          $artifactName = "zterm-windows-v$safeVersion-run-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "artifact_name=$artifactName"
+
+          Write-Host 'Generated SHA256SUMS.txt:'
+          Get-Content -Path (Join-Path $stageDir 'SHA256SUMS.txt')
+
+      - name: Upload Windows release candidate artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stage.outputs.artifact_name }}
+          path: artifacts/release/
+          retention-days: 14
+          if-no-files-found: error

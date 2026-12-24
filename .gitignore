@@ -18,3 +18,4 @@ artifacts/
 # Cargo.lock IS committed on purpose: reproducible builds per Tauri docs.
 src-tauri/target/
 src-tauri/gen/
+.worktrees/
