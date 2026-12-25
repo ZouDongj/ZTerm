@@ -1,5 +1,5 @@
 // End-to-end R1B renderer lifecycle tests for SSH connect snapshots,
-// single-point credential registration, endpoint-change blocking, and unified
+// single-point credential registration, profile-endpoint sync, and unified
 // dual-arrival failure handling. Loads REAL ssh-attempts.js,
 // ssh-connect-orchestrator.js, ssh-display.js, tab-serialize.js, tabs.js,
 // ipc.js, and ssh.js in one VM.
@@ -96,10 +96,20 @@ test('renderer.html loads ssh-connect-orchestrator.js after ssh-attempts.js and 
     }
 });
 
-test('orchestrator pure invariants: endpoint matching, frozen scripts, and error classification', () => {
+test('orchestrator pure invariants: endpoint matching, port preservation, frozen scripts, and error classification', () => {
+    assert.equal(SshConnectOrchestrator.normalizePort(undefined), 22);
+    assert.equal(SshConnectOrchestrator.normalizePort(''), 22);
     assert.equal(SshConnectOrchestrator.normalizePort('2222'), 2222);
-    assert.equal(SshConnectOrchestrator.normalizePort(0), 22);
-    assert.equal(SshConnectOrchestrator.normalizePort('99999'), 22);
+    assert.equal(SshConnectOrchestrator.normalizePort(0), 0);
+    assert.equal(SshConnectOrchestrator.normalizePort(70000), 70000);
+    assert.equal(SshConnectOrchestrator.normalizePort('99999'), 99999);
+    assert.equal(SshConnectOrchestrator.normalizePort('abc'), 0);
+    const badPortSnap = SshConnectOrchestrator.resolveConnectSnapshot(
+        { host: '10.0.0.10', port: 22, username: 'ops', profileId: 'prof_bad' },
+        [makeProfile({ id: 'prof_bad', port: 70000 })],
+    );
+    assert.equal(badPortSnap.port, 70000, 'out-of-range port is preserved for backend validation');
+    assert.equal(badPortSnap.credentialMode, 'none', 'out-of-range port skips credential registration');
     assert.equal(
         SshConnectOrchestrator.endpointsMatch(
             { host: '  PROD.Example.COM ', port: '22', username: 'alice' },
@@ -133,7 +143,10 @@ test('orchestrator pure invariants: endpoint matching, frozen scripts, and error
         { port: 2222, sshProfileId: 'prof_1' },
         [makeProfile({ port: 22 })],
     );
-    assert.equal(portOnlySaved.blocked, true, 'port-only mismatch in saved restore entry must fail closed');
+    assert.equal(portOnlySaved.endpointChanged, true, 'port-only mismatch in saved restore entry is flagged as endpoint change');
+    assert.equal(portOnlySaved.host, '10.0.0.10');
+    assert.equal(portOnlySaved.port, 22);
+    assert.equal(portOnlySaved.username, 'ops');
 
     assert.equal(
         SshConnectOrchestrator.canUpgradeProfileAuth({ host: '', port: 22, username: 'ops' }, makeProfile()),
@@ -233,9 +246,9 @@ test('passwordless connectSSHProfile creates tab synchronously with zero registe
     assert.equal(vmEnv.connects()[0].payload.profile.credentialId, null);
 });
 
-// ── 3. Endpoint-change refusal across all 7 SSH paths ───────────────────────
+// ── 3. Profile-endpoint edits atomically sync owner & credentials ────────────
 
-test('endpoint change (host/port/username) blocks credentials & connect across reconnect, split, clone, retry, and restore', async () => {
+test('profile endpoint changes (host/port/username) sync owner, rotate credentials, clear stale cwd, and revoke old handles across all 7 SSH paths', async () => {
     // A. reconnectTab (mutating host, port, and username separately)
     for (const [label, mutation] of [
         ['host changed', { host: 'other.example' }],
@@ -243,91 +256,162 @@ test('endpoint change (host/port/username) blocks credentials & connect across r
         ['username changed', { username: 'other_user' }],
     ]) {
         const vmEnv = loadLifecycleVm();
-        const prof = makeProfile();
-        vmEnv.ctx.TabManager.sshProfiles = [prof];
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile()];
         const tab = wiredTab(vmEnv.ctx, 't_rc_' + label, 'ssh_live', '', {
             type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops',
-            sshProfileId: prof.id, _credId: 'cred_old', connected: false,
+            sshProfileId: 'prof_1', _credId: 'cred_old', connected: false,
+            _termLastCwd: { path: '/var/log/app', endpoint: 'prof_1|ops@10.0.0.10:22' },
         });
-        vmEnv.ctx.TabManager.sshProfiles = [makeProfile(mutation)];
+        const nextProf = makeProfile({
+            ...mutation,
+            encryptedPassword: 'dpapi:new-endpoint-secret',
+            loginScripts: [{ expect: 'otp:', send: '999999', isRegex: false, optional: false }],
+        });
+        vmEnv.ctx.TabManager.sshProfiles = [nextProf];
 
         vmEnv.ctx.TabManager.reconnectTab(tab.id);
         vmEnv.ctx.__tq.advance(500);
         await flushAsync();
 
-        assert.equal(vmEnv.regs().length, 0, `reconnectTab (${label}): zero register-credential`);
-        assert.equal(vmEnv.connects().length, 0, `reconnectTab (${label}): zero ssh-connect`);
-        assert.equal(tab.connected, false);
-        assert.equal(tab._sshErrored, true);
-        assert.ok(termText(tab.term).includes('SSH Error'), `reconnectTab (${label}): error written to terminal`);
-        assert.ok(vmEnv.toasts.some(t => t.isError && t.msg.includes(SshConnectOrchestrator.ENDPOINT_MISMATCH_MSG)));
+        assert.equal(tab.host, nextProf.host, `reconnectTab (${label}): syncs host`);
+        assert.equal(tab.port, nextProf.port, `reconnectTab (${label}): syncs port`);
+        assert.equal(tab.user, nextProf.username, `reconnectTab (${label}): syncs username`);
+        assert.equal(tab._termLastCwd, undefined, `reconnectTab (${label}): clears stale cwd bound to old endpoint`);
+        assert.equal(vmEnv.revokes('cred_old').length, 1, `reconnectTab (${label}): detaches & revokes old credId immediately`);
+        assert.equal(vmEnv.regs().length, 1, `reconnectTab (${label}): registers credential once`);
+        assert.equal(vmEnv.regs()[0].payload.encryptedPassword, 'dpapi:new-endpoint-secret');
 
-        // Advance well past all retry backoff windows -> zero automatic retries.
-        vmEnv.ctx.__tq.advance(20000);
+        const freshCred = 'cred_new_' + label.replace(/\s+/g, '_');
+        vmEnv.regs()[0].resolve({ credId: freshCred });
         await flushAsync();
-        assert.equal(vmEnv.connects().length, 0, `reconnectTab (${label}): zero auto-retries`);
+
+        assert.equal(tab._credId, freshCred);
+        assert.equal(vmEnv.connects().length, 1, `reconnectTab (${label}): connects to updated endpoint`);
+        const sent = vmEnv.connects()[0].payload;
+        assert.equal(sent.profile.host, nextProf.host);
+        assert.equal(sent.profile.port, nextProf.port);
+        assert.equal(sent.profile.username, nextProf.username);
+        assert.equal(sent.profile.credentialId, freshCred);
+        assert.equal(sent.startDir ?? null, null, `reconnectTab (${label}): never forwards stale startDir across endpoint change`);
+        assert.deepEqual(toPlain(sent.profile.loginScripts), [{ expect: 'otp:', send: '999999', isRegex: false, optional: false }]);
     }
 
-    // B. _reconnectPane
+    // A2. When endpoint changed and new registration fails, old credId is still detached & revoked (never connects to old or new host)
+    {
+        const vmEnv = loadLifecycleVm();
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({
+            host: 'repointed.example',
+            encryptedPassword: 'dpapi:new-fail-secret',
+        })];
+        const tab = wiredTab(vmEnv.ctx, 't_rc_fail', 'ssh_live', '', {
+            type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops',
+            sshProfileId: 'prof_1', _credId: 'cred_old_fail', connected: false,
+        });
+
+        vmEnv.ctx.TabManager.reconnectTab(tab.id);
+        vmEnv.ctx.__tq.advance(500);
+        await flushAsync();
+        assert.equal(tab.host, 'repointed.example');
+        assert.equal(tab._credId, null, 'old credId detached before re-registration completes');
+        assert.equal(vmEnv.revokes('cred_old_fail').length, 1, 'old credId revoked even before registration settles');
+
+        vmEnv.regs()[0].reject(new Error('vault unavailable'));
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 0);
+        assert.equal(tab._credId, null);
+        assert.equal(tab._sshErrored, true);
+    }
+
+    // B. _reconnectPane (including ordinary split promotion clearing tab._credId & container status sync)
     {
         const vmEnv = loadLifecycleVm();
         vmEnv.ctx.TabManager.sshProfiles = [makeProfile()];
         const tab = wiredTab(vmEnv.ctx, 't_sp_rc', 'ssh_A', '', {
             type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops',
-            sshProfileId: 'prof_1', _credId: 'cred_old', connected: true,
+            sshProfileId: 'prof_1', _credId: 'cred_tab_old', connected: true,
         });
         vmEnv.ctx.TabManager.addPaneRelativeTo(tab, 'r');
-        const p1 = vmEnv.ctx.getAllPanes(tab)[0];
-        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ host: 'moved.example' })];
+        assert.equal(tab._credId, null, 'split promotion clears container _credId so panes exclusively own handles');
+        const [p1, p2] = vmEnv.ctx.getAllPanes(tab);
+        p1._termLastCwd = { path: '/srv/old', endpoint: 'prof_1|ops@10.0.0.10:22' };
+        assert.equal(vmEnv.regs().length, 1, 'initial split pane registers fresh credential');
+        vmEnv.regs()[0].resolve({ credId: 'cred_tab_new_initial' });
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 1, 'initial split pane connects once credential registration resolves');
+        vmEnv.connects()[0].resolve({ tabId: 'ssh_B' });
+        await flushAsync();
+
+        // Now p2 dropped 'cred_tab_old' (Wait: first split copied 'cred_tab_old' onto both panes,
+        // and p2 already rotated to 'cred_tab_new_initial' so only p1 still holds 'cred_tab_old').
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ host: 'moved.example', encryptedPassword: 'dpapi:moved-secret' })];
         const regsBefore = vmEnv.regs().length;
         const connectsBefore = vmEnv.connects().length;
 
         vmEnv.ctx.TabManager._reconnectPane(tab.id, p1.id);
         vmEnv.ctx.__tq.advance(500);
         await flushAsync();
-        assert.equal(vmEnv.regs().length, regsBefore, '_reconnectPane: zero register-credential');
-        assert.equal(vmEnv.connects().length, connectsBefore, '_reconnectPane: zero ssh-connect');
-        assert.equal(p1.connected, false);
-        assert.equal(p1._sshErrored, true);
-        assert.ok(termText(p1.term).includes('SSH Error'));
+        assert.equal(p1._sshHost, 'moved.example');
+        assert.equal(tab.host, 'moved.example', 'container tab.host syncs so status bar does not display stale host');
+        assert.equal(p1._termLastCwd, undefined);
+        assert.equal(vmEnv.revokes('cred_tab_old').length, 1, 'old split secret is revoked as soon as last pane moves off it');
+        assert.equal(vmEnv.regs().length, regsBefore + 1);
+
+        vmEnv.regs()[regsBefore].resolve({ credId: 'cred_pane_new' });
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, connectsBefore + 1);
+        assert.equal(vmEnv.connects()[connectsBefore].payload.profile.host, 'moved.example');
+        assert.equal(vmEnv.connects()[connectsBefore].payload.profile.credentialId, 'cred_pane_new');
+        assert.equal(vmEnv.connects()[connectsBefore].payload.startDir ?? null, null);
     }
 
     // C. addPaneRelativeTo split after profile endpoint edited
     {
         const vmEnv = loadLifecycleVm();
-        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ host: 'edited.example' })];
-        const tab = wiredTab(vmEnv.ctx, 't_split_blk', 'ssh_A', '', {
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ host: 'edited.example', encryptedPassword: 'dpapi:split-new' })];
+        const tab = wiredTab(vmEnv.ctx, 't_split_follow', 'ssh_A', '', {
             type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops',
-            sshProfileId: 'prof_1', _credId: 'cred_old', connected: true,
+            sshProfileId: 'prof_1', _credId: 'cred_src_alive', connected: true,
         });
 
         vmEnv.ctx.TabManager.addPaneRelativeTo(tab, 'b');
         await flushAsync();
-        const newPane = vmEnv.ctx.getAllPanes(tab)[1];
-        assert.equal(vmEnv.regs().length, 0, 'split: zero register-credential on mismatch');
-        assert.equal(vmEnv.connects().length, 0, 'split: zero ssh-connect on mismatch');
-        assert.equal(newPane.connected, false);
-        assert.equal(newPane._sshErrored, true);
-        assert.equal(newPane._sessionFailed, true);
+        const [origPane, newPane] = vmEnv.ctx.getAllPanes(tab);
+        assert.equal(origPane._sshCredId, 'cred_src_alive', 'existing live pane keeps its own handle');
+        assert.equal(newPane._sshHost, 'edited.example', 'new split pane syncs to updated profile endpoint');
+        assert.equal(newPane._sshCredId, null, 'new split pane drops inherited stale credId before re-registering');
+        assert.equal(vmEnv.revokes('cred_src_alive').length, 0, 'does not revoke handle still referenced by sibling');
+        assert.equal(vmEnv.regs().length, 1);
+
+        vmEnv.regs()[0].resolve({ credId: 'cred_split_new' });
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 1);
+        assert.equal(vmEnv.connects()[0].payload.profile.host, 'edited.example');
+        assert.equal(vmEnv.connects()[0].payload.profile.credentialId, 'cred_split_new');
     }
 
     // D. cloneTab after profile endpoint edited
     {
         const vmEnv = loadLifecycleVm();
-        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ port: 2202 })];
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ port: 2202, encryptedPassword: 'dpapi:clone-new' })];
         const src = wiredTab(vmEnv.ctx, 't_clone_src', 'ssh_live', '', {
             type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops',
-            sshProfileId: 'prof_1', _credId: 'cred_old', connected: true,
+            sshProfileId: 'prof_1', _credId: 'cred_src_clone', connected: true,
         });
 
         const cloneId = vmEnv.ctx.TabManager.cloneTab(src.id);
         await flushAsync();
         const cloned = vmEnv.ctx.TabManager.tabs.find(t => t.id === cloneId);
         assert.ok(cloned, 'cloned tab created');
-        assert.equal(vmEnv.regs().length, 0, 'cloneTab: zero register-credential');
-        assert.equal(vmEnv.connects().length, 0, 'cloneTab: zero ssh-connect');
-        assert.equal(cloned.connected, false);
-        assert.equal(cloned._sshErrored, true);
+        assert.equal(cloned.port, 2202);
+        assert.equal(cloned._credId, null);
+        assert.equal(vmEnv.revokes('cred_src_clone').length, 0, 'source tab keeps its own handle');
+        assert.equal(vmEnv.regs().length, 1);
+
+        vmEnv.regs()[0].resolve({ credId: 'cred_clone_new' });
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 1);
+        assert.equal(vmEnv.connects()[0].payload.profile.port, 2202);
+        assert.equal(vmEnv.connects()[0].payload.profile.credentialId, 'cred_clone_new');
     }
 
     // E. Single-tab init restore after profile endpoint edited
@@ -338,20 +422,21 @@ test('endpoint change (host/port/username) blocks credentials & connect across r
         assert.ok(profilesFn);
         await profilesFn({}, {
             profiles: [],
-            sshProfiles: [makeProfile({ username: 'admin' })],
+            sshProfiles: [makeProfile({ username: 'admin', encryptedPassword: 'dpapi:admin-pw' })],
             lastTabs: [{ name: 'Prod Box', type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops', sshProfileId: 'prof_1' }],
         });
         await flushAsync();
         const tab = vmEnv.ctx.TabManager.tabs.find(t => t.type === 'ssh');
-        assert.equal(vmEnv.regs().length, 0, 'single-tab restore: zero register-credential');
-        assert.equal(vmEnv.connects().length, 0, 'single-tab restore: zero ssh-connect');
-        assert.equal(tab.connected, false);
-        assert.equal(tab._sshErrored, true);
-        assert.equal(tab._sessionFailed, true);
-        assert.ok(vmEnv.toasts.some(t => t.isError && t.msg.includes(SshConnectOrchestrator.ENDPOINT_MISMATCH_MSG)));
+        assert.equal(tab.user, 'admin');
+        assert.equal(vmEnv.regs().length, 1);
+        vmEnv.regs()[0].resolve({ credId: 'cred_restore_admin' });
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 1);
+        assert.equal(vmEnv.connects()[0].payload.profile.username, 'admin');
+        assert.equal(vmEnv.connects()[0].payload.profile.credentialId, 'cred_restore_admin');
     }
 
-    // F. Single-tab restore without saved port (defaults to 22) blocks when profile port changed to 2222
+    // F. Single-tab restore without saved port follows profile port updated to 2222
     {
         const vmEnv = loadLifecycleVm();
         vmEnv.ctx.TabManager.init();
@@ -363,11 +448,13 @@ test('endpoint change (host/port/username) blocks credentials & connect across r
         });
         await flushAsync();
         const tab = vmEnv.ctx.TabManager.tabs.find(t => t.type === 'ssh');
-        assert.equal(vmEnv.regs().length, 0, 'legacy-port restore mismatch: zero register-credential');
-        assert.equal(vmEnv.connects().length, 0, 'legacy-port restore mismatch: zero ssh-connect');
-        assert.equal(tab.connected, false);
-        assert.equal(tab._sshErrored, true);
-        assert.ok(vmEnv.toasts.some(t => t.isError && t.msg.includes(SshConnectOrchestrator.ENDPOINT_MISMATCH_MSG)));
+        assert.equal(tab.port, 2222);
+        assert.equal(vmEnv.regs().length, 1);
+        vmEnv.regs()[0].resolve({ credId: 'cred_restore_2222' });
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 1);
+        assert.equal(vmEnv.connects()[0].payload.profile.port, 2222);
+        assert.equal(vmEnv.connects()[0].payload.profile.credentialId, 'cred_restore_2222');
     }
 
     // G. Split-pane _restoreSplitTab after profile endpoint edited
@@ -392,14 +479,16 @@ test('endpoint change (host/port/username) blocks credentials & connect across r
         });
         await flushAsync();
         const p1 = vmEnv.ctx.getAllPanes(tab)[0];
-        assert.equal(vmEnv.regs().length, 0, 'split restore: zero register-credential');
-        assert.equal(vmEnv.connects().length, 0, 'split restore: zero ssh-connect');
-        assert.equal(p1.connected, false);
-        assert.equal(p1._sshErrored, true);
-        assert.equal(p1._sessionFailed, true);
+        assert.equal(p1._sshHost, 'different.example');
+        assert.equal(vmEnv.regs().length, 1);
+        vmEnv.regs()[0].resolve({ credId: 'cred_split_restore' });
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 1);
+        assert.equal(vmEnv.connects()[0].payload.profile.host, 'different.example');
+        assert.equal(vmEnv.connects()[0].payload.profile.credentialId, 'cred_split_restore');
     }
 
-    // H. Handshake auto-retry backoff interrupted by profile endpoint edit
+    // H. Handshake auto-retry backoff switches cleanly to edited profile endpoint and clears stale cwd
     {
         const vmEnv = loadLifecycleVm();
         const prof = makeProfile({ encryptedPassword: '', privateKeyPath: '' });
@@ -408,6 +497,7 @@ test('endpoint change (host/port/username) blocks credentials & connect across r
         await flushAsync();
         assert.equal(vmEnv.connects().length, 1);
         const tab = vmEnv.ctx.TabManager.tabs[0];
+        tab._termLastCwd = { path: '/home/ops', endpoint: 'prof_1|ops@10.0.0.10:22' };
         const att1 = tab._pendingAttempt;
 
         vmEnv.ctx.__emit('ssh-error', {
@@ -418,16 +508,33 @@ test('endpoint change (host/port/username) blocks credentials & connect across r
         await flushAsync();
         assert.equal(tab._sshRetried, 1);
 
-        // User edits profile host during 2s backoff: scheduled retry must abort safely.
-        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ host: 'new-target.example', encryptedPassword: '', privateKeyPath: '' })];
+        // User edits profile host + credentials during 2s backoff: retry follows new endpoint+creds and drops old cwd.
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({
+            host: 'new-target.example',
+            port: 2200,
+            username: 'ops2',
+            encryptedPassword: 'dpapi:retry-new-secret',
+            privateKeyPath: '',
+        })];
         vmEnv.ctx.__tq.advance(2100);
         await flushAsync();
-        assert.equal(vmEnv.connects().length, 1, 'auto-retry aborts when endpoint changed during backoff');
-        assert.equal(tab._sshErrored, true);
-        assert.ok(termText(tab.term).includes(SshConnectOrchestrator.ENDPOINT_MISMATCH_MSG));
+        assert.equal(vmEnv.regs().length, 1, 'auto-retry registers updated profile credentials once');
+        assert.equal(tab.host, 'new-target.example');
+        assert.equal(tab.port, 2200);
+        assert.equal(tab.user, 'ops2');
+        assert.equal(tab._termLastCwd, undefined);
+
+        vmEnv.regs()[0].resolve({ credId: 'cred_retry_target' });
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 2, 'auto-retry connects to updated endpoint');
+        assert.equal(vmEnv.connects()[1].payload.profile.host, 'new-target.example');
+        assert.equal(vmEnv.connects()[1].payload.profile.port, 2200);
+        assert.equal(vmEnv.connects()[1].payload.profile.username, 'ops2');
+        assert.equal(vmEnv.connects()[1].payload.profile.credentialId, 'cred_retry_target');
+        assert.equal(vmEnv.connects()[1].payload.startDir ?? null, null);
     }
 
-    // I. Degraded _restoreSplitTab (empty split tree -> !tab.splitRoot) blocks endpoint mismatch
+    // I. Degraded _restoreSplitTab (empty split tree -> !tab.splitRoot) follows updated profile endpoint
     {
         const vmEnv = loadLifecycleVm();
         vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ username: 'changed_user' })];
@@ -442,15 +549,16 @@ test('endpoint change (host/port/username) blocks credentials & connect across r
         });
         await flushAsync();
         assert.equal(tab.splitRoot, null);
-        assert.equal(vmEnv.regs().length, 0, 'degraded split restore: zero register-credential on mismatch');
-        assert.equal(vmEnv.connects().length, 0, 'degraded split restore: zero ssh-connect on mismatch');
-        assert.equal(tab.connected, false);
-        assert.equal(tab._sshErrored, true);
-        assert.equal(tab._sessionFailed, true);
-        assert.ok(vmEnv.toasts.some(t => t.isError && t.msg.includes(SshConnectOrchestrator.ENDPOINT_MISMATCH_MSG)));
+        assert.equal(tab.user, 'changed_user');
+        assert.equal(vmEnv.regs().length, 1);
+        vmEnv.regs()[0].resolve({ credId: 'cred_degraded_follow' });
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 1);
+        assert.equal(vmEnv.connects()[0].payload.profile.username, 'changed_user');
+        assert.equal(vmEnv.connects()[0].payload.profile.credentialId, 'cred_degraded_follow');
     }
 
-    // J. _cloneSplitTab blocks panes whose bound profile endpoint changed
+    // J. _cloneSplitTab syncs cloned panes to updated profile endpoint & credentials
     {
         const vmEnv = loadLifecycleVm();
         vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ host: 'retargeted.example', encryptedPassword: '', privateKeyPath: '' })];
@@ -458,16 +566,144 @@ test('endpoint change (host/port/username) blocks credentials & connect across r
             type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops', sshProfileId: 'prof_1', connected: true,
         });
         vmEnv.ctx.TabManager.addPaneRelativeTo(src, 'b');
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 1);
+        vmEnv.connects()[0].resolve({ tabId: 'ssh_split_init' });
+        await flushAsync();
+
         const cloneId = vmEnv.ctx.TabManager.cloneTab(src.id);
         await flushAsync();
+        assert.equal(vmEnv.connects().length, 2, 'first cloned pane enqueued after initial split slot drained');
+        vmEnv.connects()[1].resolve({ tabId: 'ssh_clone_p1' });
+        await flushAsync();
+
         const cloned = vmEnv.ctx.TabManager.tabs.find(t => t.id === cloneId);
         assert.ok(cloned && cloned.splitRoot, 'split clone created');
         assert.equal(vmEnv.regs().length, 0);
-        assert.equal(vmEnv.connects().length, 0, 'split clone with changed endpoint never calls ssh-connect');
+        assert.equal(vmEnv.connects().length, 3, 'initial split pane + both cloned panes connect to retargeted endpoint');
         for (const p of vmEnv.ctx.getAllPanes(cloned)) {
-            assert.equal(p.connected, false);
-            assert.equal(p._sshErrored, true);
+            assert.equal(p._sshHost, 'retargeted.example');
         }
+        for (const c of vmEnv.connects()) {
+            assert.equal(c.payload.profile.host, 'retargeted.example');
+        }
+    }
+
+    // K. Container fallback & pane isolation regressions
+    // K1: Legacy/tab-held _credId split container clears tab._credId, syncs tab.host, and revokes old container credId
+    {
+        const vmEnv = loadLifecycleVm();
+        const { tab, p1 } = vmEnv.ctx.wiredSplitTab
+            ? {}
+            : (() => {
+                const t = wiredTab(vmEnv.ctx, 't_leg_sp', null, '', {
+                    type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops',
+                    sshProfileId: 'prof_1', _credId: 'cred_container_old', connected: false,
+                });
+                const pane1 = { id: 'p_leg_1', requestId: 'p_leg_1', type: 'ssh', connected: false, focused: true,
+                    _sshHost: '10.0.0.10', _sshPort: 22, _sshUser: 'ops', _sshProfileId: 'prof_1', _sshCredId: 'cred_container_old' };
+                const pane2 = { id: 'p_leg_2', requestId: 'p_leg_2', type: 'local', connected: true, focused: false, _command: 'pwsh.exe', _args: [] };
+                t.splitRoot = { orientation: 'h', ratios: [0.5, 0.5], children: [pane1, pane2] };
+                return { tab: t, p1: pane1 };
+            })();
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ host: 'new.example', encryptedPassword: 'dpapi:new-k1' })];
+        vmEnv.ctx.TabManager._reconnectPane(tab.id, p1.id);
+        vmEnv.ctx.__tq.advance(500);
+        await flushAsync();
+
+        assert.equal(tab._credId, null, 'legacy split container _credId cleared on pane sync');
+        assert.equal(tab.host, 'new.example', 'legacy split container host synced for status bar');
+        assert.equal(vmEnv.revokes('cred_container_old').length, 1, 'old container credId revoked immediately');
+        vmEnv.regs()[0].resolve({ credId: 'cred_k1_new' });
+        await flushAsync();
+        assert.equal(vmEnv.connects()[0].payload.profile.host, 'new.example');
+        assert.equal(vmEnv.connects()[0].payload.profile.credentialId, 'cred_k1_new');
+    }
+
+    // K2: Ad-hoc no-profile pane inside a profile-backed split tab NEVER inherits tab.sshProfileId or tab._credId (even when sshProfiles holds that profile)
+    {
+        const vmEnv = loadLifecycleVm();
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({
+            id: 'prof-prod', host: 'prod.example', port: 2222, username: 'alice', encryptedPassword: 'dpapi:prod-secret',
+        })];
+        const tab = wiredTab(vmEnv.ctx, 't_adhoc_in_prof', null, '', {
+            type: 'ssh', host: 'prod.example', port: 2222, user: 'alice',
+            sshProfileId: 'prof-prod', _credId: 'cred_prod', connected: true,
+        });
+        const adhocPane = {
+            id: 'p_adhoc', requestId: 'p_adhoc', type: 'ssh', connected: false, focused: true,
+            _sshHost: 'adhoc.example', _sshPort: undefined, _sshUser: 'ops',
+            _sshProfileId: undefined, _sshCredId: undefined,
+        };
+        const profPane = {
+            id: 'p_prof', requestId: 'p_prof', type: 'ssh', connected: true, focused: false,
+            tabId: 'ssh_prof_live', _sshHost: 'prod.example', _sshPort: 2222, _sshUser: 'alice',
+            _sshProfileId: 'prof-prod', _sshCredId: 'cred_prod',
+        };
+        tab.splitRoot = { orientation: 'h', ratios: [0.5, 0.5], children: [adhocPane, profPane] };
+
+        vmEnv.ctx.TabManager._reconnectPane(tab.id, adhocPane.id);
+        vmEnv.ctx.__tq.advance(500);
+        await flushAsync();
+        assert.equal(vmEnv.regs().length, 0, 'ad-hoc pane inside profile-backed tab skips profile credential registration');
+        assert.equal(vmEnv.connects().length, 1);
+        assert.equal(vmEnv.connects()[0].payload.profile.host, 'adhoc.example');
+        assert.equal(vmEnv.connects()[0].payload.profile.port, 22);
+        assert.equal(vmEnv.connects()[0].payload.profile.username, 'ops');
+        assert.equal(vmEnv.connects()[0].payload.profile.credentialId, null, 'never leaks container cred_prod onto ad-hoc pane');
+        assert.equal(adhocPane._sshHost, 'adhoc.example');
+        assert.equal(adhocPane._sshProfileId, undefined);
+        vmEnv.connects()[0].resolve({ tabId: 'ssh_adhoc_1' });
+        await flushAsync();
+
+        // Splitting from the focused ad-hoc pane also preserves ad-hoc isolation.
+        vmEnv.ctx.TabManager.addPaneRelativeTo(tab, 'b');
+        await flushAsync();
+        const splitFromAdhoc = vmEnv.ctx.getAllPanes(tab).find(p => p !== adhocPane && p !== profPane);
+        assert.equal(splitFromAdhoc._sshHost, 'adhoc.example');
+        assert.equal(splitFromAdhoc._sshProfileId, undefined);
+        assert.equal(vmEnv.regs().length, 0);
+        assert.equal(vmEnv.connects().length, 2);
+        assert.equal(vmEnv.connects()[1].payload.profile.host, 'adhoc.example');
+        assert.equal(vmEnv.connects()[1].payload.profile.credentialId, null);
+    }
+
+    // K3: Credential-less pane whose profile is deleted + split collapse never sends or resurrects stale container tab._credId
+    {
+        const vmEnv = loadLifecycleVm();
+        vmEnv.ctx.TabManager.sshProfiles = [];
+        const tab = wiredTab(vmEnv.ctx, 't_k3', null, '', {
+            type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops',
+            sshProfileId: 'prof_deleted', _credId: 'cred_old_container', connected: false,
+        });
+        const p1 = {
+            id: 'p_k3_1', requestId: 'p_k3_1', type: 'ssh', connected: false, focused: true,
+            _sshHost: 'new-ep.example', _sshPort: 22, _sshUser: 'ops',
+            _sshProfileId: 'prof_deleted', _sshCredId: null,
+        };
+        const p2 = { id: 'p_k3_2', requestId: 'p_k3_2', type: 'local', connected: true, focused: false, _command: 'pwsh.exe', _args: [] };
+        tab.splitRoot = { orientation: 'h', ratios: [0.5, 0.5], children: [p1, p2] };
+
+        vmEnv.ctx._sshConnectWithCredentials(tab, p1);
+        await flushAsync();
+        assert.equal(vmEnv.connects().length, 1);
+        assert.equal(vmEnv.connects()[0].payload.profile.credentialId, null, 'explicit null _sshCredId never falls back to container _credId');
+        vmEnv.connects()[0].resolve({ tabId: 'ssh_k3_1' });
+        await flushAsync();
+
+        vmEnv.ctx._adoptPaneFieldsIntoTab(tab, p1);
+        assert.equal(tab._credId, null, 'split collapse preserves explicit null _sshCredId without resurrecting container _credId');
+    }
+
+    // L. Invalid profile port (e.g. 70000) reaches _enqueueSshConnect intact without registering credentials or rewriting to 22
+    {
+        const vmEnv = loadLifecycleVm();
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ port: 70000 })];
+        vmEnv.ctx.connectSSHProfile('prof_1');
+        await flushAsync();
+        assert.equal(vmEnv.regs().length, 0, 'invalid port skips credential registration');
+        assert.equal(vmEnv.connects().length, 1);
+        assert.equal(vmEnv.connects()[0].payload.profile.port, 70000, 'invalid port preserved for backend rejection');
     }
 });
 
@@ -635,7 +871,7 @@ test('single-tab and split-pane restore register credential ONCE per SSH owner a
         assert.equal(vmEnv.connects()[0].payload.profile.credentialId, 'cred_key_only');
     }
 
-    // Split restore symmetry: ad-hoc passwordless SSH pane & deleted-profile empty-_sshHost pane stay idle (never auto-connect or fall back to tab.host).
+    // Split restore symmetry & restore notices: ad-hoc passwordless SSH pane & deleted-profile empty-_sshHost pane stay idle (never auto-connect or fall back to tab.host) and write clear terminal reasons.
     {
         const vmEnv = loadLifecycleVm();
         vmEnv.ctx.TabManager.sshProfiles = [];
@@ -659,9 +895,54 @@ test('single-tab and split-pane restore register credential ONCE per SSH owner a
         assert.equal(vmEnv.regs().length, 0);
         assert.equal(vmEnv.connects().length, 0, 'neither ad-hoc nor deleted-profile split pane auto-connects');
         assert.equal(adHocPane.connected, false);
+        assert.ok(!adHocPane._sshErrored, 'ad-hoc pane stays idle without error flag');
+        assert.ok(termText(adHocPane.term).includes('未找到关联的 SSH 配置'), 'ad-hoc pane explains skipped auto-connect in terminal');
         assert.equal(deletedProfPane.connected, false);
-        assert.ok(!deletedProfPane._sshErrored, 'deleted-profile pane with empty _sshHost must not spuriously error via tab.host');
+        assert.equal(deletedProfPane._sshHost, '', 'deleted-profile pane with empty _sshHost must never inherit tab.host');
+        assert.equal(deletedProfPane._sshErrored, true);
+        assert.equal(deletedProfPane._sessionFailed, true);
+        assert.ok(termText(deletedProfPane.term).includes('关联的 SSH 配置已删除'), 'deleted-profile pane explains missing profile in terminal');
         assert.equal(vmEnv.toasts.filter(t => t.isError).length, 0);
+    }
+
+    // Restore credential failures (decrypt error vs general registration error) and missing profile host write clear notices into the terminal.
+    {
+        const vmEnv = loadLifecycleVm();
+        vmEnv.ctx.TabManager.init();
+        const profilesFn = vmEnv.onceHandlers.get('profiles');
+        await profilesFn({}, {
+            profiles: [],
+            sshProfiles: [
+                makeProfile({ id: 'prof_dec', name: 'DecryptFail' }),
+                makeProfile({ id: 'prof_reg', name: 'RegFail' }),
+                makeProfile({ id: 'prof_incomplete', name: 'NoHost', host: '' }),
+            ],
+            lastTabs: [
+                { name: 'DecryptFail', type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops', sshProfileId: 'prof_dec' },
+                { name: 'RegFail', type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops', sshProfileId: 'prof_reg' },
+                { name: 'NoHost', type: 'ssh', host: '', port: 22, user: 'ops', sshProfileId: 'prof_incomplete' },
+                { name: 'DeletedSingle', type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops', sshProfileId: 'prof_gone' },
+            ],
+        });
+        assert.equal(vmEnv.regs().length, 2, 'incomplete/deleted profiles skip credential registration');
+        vmEnv.regs()[0].resolve({ errorKind: 'credential-decrypt-failed', error: 'dpapi decrypt failed' });
+        vmEnv.regs()[1].reject(new Error('keychain locked'));
+        await flushAsync();
+
+        const [tabDec, tabReg, tabIncomplete, tabDeleted] = vmEnv.ctx.TabManager.tabs;
+        assert.equal(tabDec._sshErrored, true);
+        assert.equal(tabDec._sessionFailed, true);
+        assert.ok(termText(tabDec.term).includes(SshConnectOrchestrator.CRED_DECRYPT_FAIL_MSG));
+        assert.equal(tabReg.connected, false);
+        assert.ok(!tabReg._sshErrored, 'non-decrypt registration failure keeps tab plain disconnected');
+        assert.ok(termText(tabReg.term).includes('凭据注册失败: keychain locked'));
+        assert.equal(tabIncomplete._sshErrored, true);
+        assert.equal(tabIncomplete._sessionFailed, true);
+        assert.ok(termText(tabIncomplete.term).includes('SSH 配置缺少主机或用户名'));
+        assert.equal(tabDeleted._sshErrored, true);
+        assert.equal(tabDeleted._sessionFailed, true);
+        assert.ok(termText(tabDeleted.term).includes('关联的 SSH 配置已删除'));
+        assert.equal(vmEnv.connects().length, 0);
     }
 
     // Retry-token liveness race: manual reconnect starts & fails before slow restore register-credential finishes.

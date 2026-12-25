@@ -396,21 +396,58 @@ function _registerRestoreCredential({ encryptedPassword, privateKeyPath, isAlive
     });
 }
 
+function _writeRestoreNotice(tab, pane, text, isError) {
+    const owner = pane || tab;
+    if (!owner || !text) return;
+    if (!owner.term) {
+        if (pane && typeof wireTerminalToPane === 'function') wireTerminalToPane(tab, pane);
+        else if (!pane && typeof wireTerminal === 'function') wireTerminal(tab, null);
+    }
+    if (!owner.term) return;
+    const line = isError ? `\r\n\x1b[31m[SSH] ${text}\x1b[0m\r\n` : `\r\n\x1b[33m[SSH] ${text}\x1b[0m\r\n`;
+    if (typeof _writeTerm === 'function') _writeTerm(owner.term, line);
+    else if (typeof _writeOrQueueTerm === 'function') _writeOrQueueTerm(owner.term, line);
+    else owner.term.write(line);
+}
+
+function _syncOwnerEndpoint(tab, pane, snapshot) {
+    if (!snapshot || !snapshot.profileFound || !snapshot.host) return false;
+    if (pane) {
+        const changed = pane._sshHost !== snapshot.host
+            || pane._sshPort !== snapshot.port
+            || pane._sshUser !== snapshot.username;
+        if (changed) {
+            pane._sshHost = snapshot.host;
+            pane._sshPort = snapshot.port;
+            pane._sshUser = snapshot.username;
+        }
+        return changed;
+    }
+    if (tab) {
+        const changed = tab.host !== snapshot.host
+            || tab.port !== snapshot.port
+            || tab.user !== snapshot.username;
+        if (changed) {
+            tab.host = snapshot.host;
+            tab.port = snapshot.port;
+            tab.user = snapshot.username;
+        }
+        return changed;
+    }
+    return false;
+}
+
 function _sshConnectWithCredentials(tab, pane, preSnapshot) {
     const isPane = !!pane;
     // One NEW attempt per initiated connect: reconnect/retry callers cancel
     // the previous attempt by identity before reaching here. The token is
     // bound to the wrapper that awaits it and follows it through migrations.
     const token = sshAttempts.createAttempt(pane || tab);
-    if (preSnapshot && (preSnapshot.blocked || preSnapshot.credentialMode === 'pre-registered' || preSnapshot.credentialMode === 'none')) {
-        if (preSnapshot.blocked) {
-            sshAttempts.onRpcTerminal(token, 'failed', null, preSnapshot.message, { retryable: false });
-            return;
-        }
+    if (preSnapshot && (preSnapshot.credentialMode === 'pre-registered' || preSnapshot.credentialMode === 'none')) {
         const startDir = _sshReconnectStartDir(tab, pane, !!preSnapshot.followCwd);
         _enqueueSshConnect({
             host: preSnapshot.host,
-            port: preSnapshot.port || 22,
+            port: preSnapshot.port ?? 22,
             username: preSnapshot.username,
             credentialId: preSnapshot.credentialId || null,
             followCwd: !!preSnapshot.followCwd,
@@ -419,11 +456,12 @@ function _sshConnectWithCredentials(tab, pane, preSnapshot) {
         return;
     }
 
-    const host = isPane ? (pane._sshHost || tab.host) : tab.host;
-    const port = isPane ? (pane._sshPort || tab.port) : tab.port;
-    const user = isPane ? (pane._sshUser || tab.user) : tab.user;
-    const credId = isPane ? (pane._sshCredId || tab._credId) : tab._credId;
-    const pId = isPane ? (pane._sshProfileId || tab.sshProfileId) : tab.sshProfileId;
+    const paneHasOwnEndpoint = isPane && !!(pane._sshHost || pane._sshUser || pane._sshProfileId);
+    const host = isPane ? (paneHasOwnEndpoint ? pane._sshHost : tab.host) : tab.host;
+    const port = isPane ? (paneHasOwnEndpoint ? pane._sshPort : tab.port) : tab.port;
+    const user = isPane ? (paneHasOwnEndpoint ? pane._sshUser : tab.user) : tab.user;
+    const credId = isPane ? (paneHasOwnEndpoint ? pane._sshCredId : (pane._sshCredId || tab._credId)) : tab._credId;
+    const pId = isPane ? (paneHasOwnEndpoint ? pane._sshProfileId : (pane._sshProfileId || tab.sshProfileId)) : tab.sshProfileId;
     const snapshot = SshConnectOrchestrator.resolveConnectSnapshot({
         host,
         port,
@@ -431,15 +469,49 @@ function _sshConnectWithCredentials(tab, pane, preSnapshot) {
         profileId: pId,
         existingCredId: credId,
     }, TabManager.sshProfiles || []);
-    if (snapshot.blocked) {
-        sshAttempts.onRpcTerminal(token, 'failed', null, snapshot.message, { retryable: false });
-        return;
+    let activeCredId = credId;
+    let endpointSynced = _syncOwnerEndpoint(tab, pane, snapshot);
+    if (isPane && snapshot.profileFound && snapshot.profileId && tab.sshProfileId === snapshot.profileId) {
+        if (!SshConnectOrchestrator.endpointsMatch({ host: tab.host, port: tab.port, username: tab.user }, snapshot)) {
+            tab.host = snapshot.host;
+            tab.port = snapshot.port;
+            tab.user = snapshot.username;
+            endpointSynced = true;
+        }
+        if (tab.splitRoot && tab._credId && (
+            endpointSynced || snapshot.credentialMode === 'profile-register' || snapshot.credentialMode === 'none'
+        )) {
+            const oldTabCredId = tab._credId;
+            tab._credId = null;
+            if (oldTabCredId !== activeCredId && !_credIdStillReferenced(TabManager.tabs, oldTabCredId)) {
+                ipcRenderer.send('revoke-credential', { credId: oldTabCredId });
+            }
+        }
+    }
+    // An endpoint change invalidates the previous endpoint's credential handle
+    // immediately so an unreferenced old secret never lingers if re-registration
+    // fails or is superseded.
+    if (snapshot.endpointChanged && activeCredId) {
+        const o = pane || tab;
+        if (o._sshHost !== undefined || o._sshCredId !== undefined) {
+            if (o._sshCredId === activeCredId) o._sshCredId = null;
+        } else {
+            o._credId = null;
+        }
+        if (!_credIdStillReferenced(TabManager.tabs, activeCredId, pane)) {
+            ipcRenderer.send('revoke-credential', { credId: activeCredId });
+        }
+        activeCredId = null;
+    }
+    if (endpointSynced && typeof TabManager !== 'undefined') {
+        if (typeof TabManager.updateStatus === 'function') TabManager.updateStatus();
+        if (typeof TabManager._scheduleSaveConfig === 'function') TabManager._scheduleSaveConfig();
     }
     const startDir = _sshReconnectStartDir(tab, pane, snapshot.followCwd);
     const send = (cid) => {
         _enqueueSshConnect({
             host: snapshot.host,
-            port: snapshot.port || 22,
+            port: snapshot.port ?? 22,
             username: snapshot.username,
             credentialId: cid || null,
             followCwd: snapshot.followCwd,
@@ -493,9 +565,9 @@ function _sshConnectWithCredentials(tab, pane, preSnapshot) {
                 // ids): revoking a shared handle would kill their reconnects.
                 // The owner already points at newCredId here, so the check
                 // measures only OTHER holders.
-                if (credId && credId !== newCredId
-                    && !_credIdStillReferenced(TabManager.tabs, credId, pane)) {
-                    ipcRenderer.send('revoke-credential', { credId });
+                if (activeCredId && activeCredId !== newCredId
+                    && !_credIdStillReferenced(TabManager.tabs, activeCredId, pane)) {
+                    ipcRenderer.send('revoke-credential', { credId: activeCredId });
                 }
             }
             send(newCredId);
@@ -518,17 +590,17 @@ function _sshConnectWithCredentials(tab, pane, preSnapshot) {
         // class as reconnecting with an edited one. Drop this wrapper's
         // reference and connect bare; revoke the handle only once nothing
         // else holds it.
-        if (credId) {
+        if (activeCredId) {
             const o = pane || tab;
             if (o._sshHost !== undefined || o._sshCredId !== undefined) {
-                if (o._sshCredId === credId) o._sshCredId = null;
+                if (o._sshCredId === activeCredId) o._sshCredId = null;
                 // Inherited from the tab: leave tab._credId for the siblings;
                 // the reference check below keeps the handle alive for them.
             } else {
                 o._credId = null;
             }
-            if (!_credIdStillReferenced(TabManager.tabs, credId, pane)) {
-                ipcRenderer.send('revoke-credential', { credId });
+            if (!_credIdStillReferenced(TabManager.tabs, activeCredId, pane)) {
+                ipcRenderer.send('revoke-credential', { credId: activeCredId });
             }
         }
         send(null);
@@ -1135,6 +1207,7 @@ const TabManager = {
                 .filter(t => t && typeof t === 'object' && t.type !== 'settings');
             if (tabsToRestore.length === 0) tabsToRestore.push(getDefaultLocalProfile());
 
+            let anyEndpointChanged = false;
             tabsToRestore.forEach(t => {
                 // Tabs with split data go through the full restore path
                 if (t.splitRoot) {
@@ -1145,13 +1218,13 @@ const TabManager = {
                 let restoreSnapshot = null;
                 if (t.type === 'ssh') {
                     restoreSnapshot = SshConnectOrchestrator.resolveRestoreSnapshot(t, this.sshProfiles || []);
+                    if (restoreSnapshot.endpointChanged) anyEndpointChanged = true;
                     sshOpts = {
                         host: restoreSnapshot.host,
                         port: restoreSnapshot.port,
                         user: restoreSnapshot.username,
                         privateKey: restoreSnapshot.privateKeyPath,
                         sshProfileId: t.sshProfileId,
-                        _skipAutoConnect: true,
                     };
                 }
                 const tid = this.createTabSilent(t.name, t.command || 'powershell.exe', t.type || 'local', sshOpts, t.args);
@@ -1190,6 +1263,7 @@ const TabManager = {
             // before this point would write the still-empty tab list over the
             // user's saved session, wiping it.
             this._restored = true;
+            if (anyEndpointChanged) this._scheduleSaveConfig();
             this.render();
             if (this.tabs.length > 0) {
                 this.switchTo(this.tabs[0].id);
@@ -1219,14 +1293,8 @@ const TabManager = {
             });
         }
         this.tabs.push(tab);
-        if (isSSH) {
-            // Enqueue here only when the restore callback won't: profiles with
-            // BOTH a password and a key would otherwise connect twice (the
-            // first session succeeds and is orphaned by the second).
-            if (sshOpts && !sshOpts._skipAutoConnect && sshOpts.host && (sshOpts.credId || sshOpts.privateKey) && !sshOpts._encryptedPwd) {
-                _sshConnectWithCredentials(tab, null);
-            }
-        } else {
+        // SSH restore connections are orchestrated by _restoreSshOwner after tab creation.
+        if (!isSSH) {
             ipcRenderer.send('pty-create', _ptyCreatePayload(tab.command, tab.args, _settingsConfig.startupDir, id));
         }
         return id;
@@ -2624,6 +2692,7 @@ const TabManager = {
             // is later closed.
             _clearRetiredOwnerInkAndCaret(tab);
             const newPane = this._newPaneData(tab);
+            tab._credId = null;
             const isH = side === 'l' || side === 'r';
             tab.splitRoot = this._createContainer(isH ? 'h' : 'v');
             this._resetSplitCapture(tab);
@@ -2657,13 +2726,14 @@ const TabManager = {
         const focused = all.find(p => p.focused) || all[all.length - 1];
         if (!focused) return;
         const newPane = this._newPaneData(tab, focused);
+        const focusedHasOwnEndpoint = !!(focused._sshHost || focused._sshUser || focused._sshProfileId);
         // Kept as a fallback: when the tab lacks a credential, inherit from focused (defensive; _newPaneData normally covers this)
         if (newPane.type === 'ssh' && !tab._credId && !newPane._sshCredId && focused._sshCredId) {
-            newPane._sshHost = focused._sshHost || tab.host;
-            newPane._sshPort = focused._sshPort || tab.port;
-            newPane._sshUser = focused._sshUser || tab.user;
+            newPane._sshHost = focusedHasOwnEndpoint ? focused._sshHost : (focused._sshHost || tab.host);
+            newPane._sshPort = focusedHasOwnEndpoint ? focused._sshPort : (focused._sshPort || tab.port);
+            newPane._sshUser = focusedHasOwnEndpoint ? focused._sshUser : (focused._sshUser || tab.user);
             newPane._sshCredId = focused._sshCredId;
-            newPane._sshProfileId = focused._sshProfileId || tab.sshProfileId;
+            newPane._sshProfileId = focusedHasOwnEndpoint ? focused._sshProfileId : (focused._sshProfileId || tab.sshProfileId);
         }
         this.add(tab, newPane, focused, side);
         all.forEach(p => p.focused = false);
@@ -3855,6 +3925,7 @@ const TabManager = {
             targetTab.fitAddon = null;
             targetTab.tabId = null;
             targetTab._smoothCursor = null; // moved onto fp — same transfer rule as addPaneRelativeTo
+            targetTab._credId = null; // moved onto fp — same transfer rule as addPaneRelativeTo
             _clearRetiredOwnerInkAndCaret(targetTab);
         }
         // targetPaneId === null → add() with relative=null repacks the root
@@ -4810,8 +4881,8 @@ const TabManager = {
 
     // Single SSH restore coordinator shared by init(), degraded split restore,
     // and split-pane restore: enforces retry-token & structural liveness,
-    // endpoint mismatch blocking, single credential registration, and
-    // consistent profile-required auto-connect symmetry.
+    // profile-endpoint sync and restore notices, single credential
+    // registration, and consistent profile-required auto-connect symmetry.
     _restoreSshOwner(tab, pane, resolved, { isAliveBase, syncUi }) {
         const owner = pane || tab;
         const initRetryToken = owner._sshRetryToken || 0;
@@ -4820,14 +4891,6 @@ const TabManager = {
             && !owner._pendingAttempt
             && !owner._reconnectPending
             && (owner._sshRetryToken || 0) === initRetryToken;
-        if (resolved.blocked) {
-            owner.connected = false;
-            owner._sshErrored = true;
-            owner._sessionFailed = true;
-            if (typeof showToast === 'function') showToast(resolved.message, true);
-            syncUi();
-            return;
-        }
         if (resolved.credentialMode === 'profile-register') {
             _registerRestoreCredential({
                 encryptedPassword: resolved.encryptedPassword,
@@ -4849,7 +4912,13 @@ const TabManager = {
                     owner.connected = false;
                     if (_isTabsCredentialDecryptFailure(res, err)) {
                         owner._sshErrored = true;
-                        if (typeof showToast === 'function') showToast(_getTabsCredDecryptFailMsg(), true);
+                        owner._sessionFailed = true;
+                        const msg = _getTabsCredDecryptFailMsg();
+                        _writeRestoreNotice(tab, pane, msg, true);
+                        if (typeof showToast === 'function') showToast(msg, true);
+                    } else {
+                        const detail = (res && res.error) || (err && err.message) || err || 'unknown';
+                        _writeRestoreNotice(tab, pane, '凭据注册失败: ' + detail, true);
                     }
                     syncUi();
                 },
@@ -4859,7 +4928,21 @@ const TabManager = {
         if (resolved.profileFound && resolved.host && resolved.username) {
             if (pane) this._spawnBackendForPane(pane, tab, resolved);
             else _sshConnectWithCredentials(tab, null, resolved);
+            return;
         }
+        owner.connected = false;
+        if (resolved.profileId && !resolved.profileFound) {
+            owner._sshErrored = true;
+            owner._sessionFailed = true;
+            _writeRestoreNotice(tab, pane, '关联的 SSH 配置已删除，请从 SSH 列表重新打开连接', true);
+        } else if (!resolved.profileFound) {
+            if (pane) _writeRestoreNotice(tab, pane, '未找到关联的 SSH 配置，未自动连接', false);
+        } else {
+            owner._sshErrored = true;
+            owner._sessionFailed = true;
+            _writeRestoreNotice(tab, pane, 'SSH 配置缺少主机或用户名，未自动连接', true);
+        }
+        syncUi();
     },
 
     _restoreSplitTab(tabData) {
@@ -4918,9 +5001,7 @@ const TabManager = {
             document.getElementById('main-area').appendChild(w);
             if (tabData.type === 'ssh') {
                 const resolved = SshConnectOrchestrator.resolveRestoreSnapshot(tabData, this.sshProfiles || []);
-                if (resolved.host && !tab.host) tab.host = resolved.host;
-                if (resolved.port && !tab.port) tab.port = resolved.port;
-                if (resolved.username && !tab.user) tab.user = resolved.username;
+                if (_syncOwnerEndpoint(tab, null, resolved)) this._scheduleSaveConfig();
                 this._restoreSshOwner(tab, null, resolved, {
                     isAliveBase: () => this.tabs.includes(tab) && !this._closingTabs.has(tab.id) && !tab.splitRoot,
                     syncUi: () => this.render(),
@@ -4951,9 +5032,12 @@ const TabManager = {
                     user: p._sshUser,
                     sshProfileId: p._sshProfileId,
                 }, this.sshProfiles || []);
-                if (resolved.host && !p._sshHost) p._sshHost = resolved.host;
-                if (resolved.port && !p._sshPort) p._sshPort = resolved.port;
-                if (resolved.username && !p._sshUser) p._sshUser = resolved.username;
+                let restoredSynced = _syncOwnerEndpoint(tab, p, resolved);
+                if (resolved.profileFound && resolved.profileId && tab.sshProfileId === resolved.profileId) {
+                    if (_syncOwnerEndpoint(tab, null, resolved)) restoredSynced = true;
+                    if (tab._credId) tab._credId = null;
+                }
+                if (restoredSynced) this._scheduleSaveConfig();
                 this._restoreSshOwner(tab, p, resolved, {
                     isAliveBase: () => this.tabs.includes(tab)
                         && !this._closingTabs.has(tab.id)

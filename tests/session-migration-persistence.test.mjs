@@ -68,6 +68,7 @@ function collapseCredentialFixture(route, survivorType, {
         type: 'ssh', host: 'container.example', port: 22, user: 'container-user',
         sshProfileId: 'container-profile', _credId: 'container-credential',
     });
+    tab._credId = 'container-credential';
     p1._sshCredId = shareContainerCredential ? 'container-credential' : 'departing-credential';
     if (survivorType === 'ssh') {
         Object.assign(p2, {

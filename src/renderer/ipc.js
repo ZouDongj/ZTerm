@@ -930,10 +930,24 @@ function _applySshFailure(attemptId, tabId, error, opts) {
         TabManager.render();
         TabManager.updateStatus();
         if (typeof SFTP !== 'undefined' && SFTP.updateTarget) SFTP.updateTarget();
+        // Manual reconnect (reconnectTab / clicking a down tab) or splitting
+        // supersedes this scheduled retry via a globally monotonic token so
+        // adopting a pane's token onto the tab during split collapse can never
+        // collide with an older tab token.
         const token = (owner._sshRetryToken = typeof nextSshRetryToken === 'function'
             ? nextSshRetryToken()
             : ((owner._sshRetryToken || 0) + 1));
+        // A split collapse during backoff adopts the failed pane back into
+        // the tab (_exitSplit: tab.term = pane.term, splitRoot = null): the
+        // pane leaves the tree while its session is still owed this retry. Term
+        // identity detects adoption; extract and cross-tab drag cannot race
+        // here because both require pane.tabId, which the retry branch cleared.
         const paneAdopted = () => !!pane && !tab.splitRoot && !!retryTerm && tab.term === retryTerm;
+        // Committed-to-close owners stay in the tabs array / split tree for
+        // their staggered doRemove fade animation, which can outlive the
+        // backoff window; firing on them would start an orphan SSH handshake.
+        // For !pane, retrying requires !tab.splitRoot because splitting moves
+        // the session onto a pane (retrying on the tab would open a second connection).
         const stillWanted = () => {
             if (owner._sshRetryToken !== token) return false;
             if (!TabManager.tabs.includes(tab) || TabManager._closingTabs.has(tab.id)) return false;

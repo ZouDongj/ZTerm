@@ -4,7 +4,6 @@
 // page order after ssh-attempts.js and exported for Node unit/integration tests.
 const SshConnectOrchestrator = (() => {
     const CRED_DECRYPT_FAIL_MSG = '已保存的密码无法在此计算机上解密，请编辑该连接并重新输入密码';
-    const ENDPOINT_MISMATCH_MSG = '该 SSH 配置的主机、端口或用户名已变更，请从 SSH 列表重新打开连接';
     const RETRY_BACKOFF_MS = Object.freeze([2000, 5000, 10000]);
     const MAX_HANDSHAKE_RETRIES = 3;
 
@@ -12,16 +11,21 @@ const SshConnectOrchestrator = (() => {
     const LEGACY_HANDSHAKE_TRANSIENT_RE = /timeout|timed out|connection (aborted|closed|refused|reset)|key exchange|network|eof|tcp\/handshake.*disconnected|os error 100(50|51|53|54|60|61)/i;
 
     function normalizePort(port) {
+        if (port == null) return 22;
         if (typeof port === 'number') {
-            return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 22;
+            return Number.isInteger(port) ? port : 0;
         }
         if (typeof port === 'string') {
             const trimmed = port.trim();
-            if (!/^\d+$/.test(trimmed)) return 22;
-            const n = Number(trimmed);
-            return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 22;
+            if (trimmed === '') return 22;
+            if (/^-?\d+$/.test(trimmed)) return Number(trimmed);
+            return 0;
         }
-        return 22;
+        return 0;
+    }
+
+    function isValidPort(port) {
+        return Number.isInteger(port) && port >= 1 && port <= 65535;
     }
 
     function normalizeEndpoint(host, port, username) {
@@ -60,13 +64,14 @@ const SshConnectOrchestrator = (() => {
         const p = profile && typeof profile === 'object' ? profile : {};
         const encryptedPassword = String(p.encryptedPassword || '');
         const privateKeyPath = String(p.privateKeyPath || '');
-        const needsRegistration = !!(encryptedPassword || privateKeyPath);
+        const port = normalizePort(p.port);
+        const needsRegistration = isValidPort(port) && !!(encryptedPassword || privateKeyPath);
         return Object.freeze({
-            blocked: false,
+            endpointChanged: false,
             profileId: p.id || null,
             name: String(p.name || '').trim(),
             host: String(p.host || '').trim(),
-            port: normalizePort(p.port),
+            port,
             username: String(p.username ?? p.user ?? '').trim(),
             followCwd: !!p.followCwd,
             loginScripts: cloneLoginScripts(p.loginScripts),
@@ -102,37 +107,22 @@ const SshConnectOrchestrator = (() => {
         const prof = profileId ? (list.find((x) => x && x.id === profileId) || null) : null;
 
         if (prof) {
+            const profHost = String(prof.host || '').trim();
+            const profPort = normalizePort(prof.port);
+            const profUser = String(prof.username ?? prof.user ?? '').trim();
             const ownerEp = normalizeEndpoint(host, port, username);
-            const profEp = normalizeEndpoint(prof.host, prof.port, prof.username ?? prof.user);
-            if (!endpointsMatch(ownerEp, profEp)) {
-                return Object.freeze({
-                    blocked: true,
-                    reason: 'endpoint-mismatch',
-                    message: ENDPOINT_MISMATCH_MSG,
-                    profileId,
-                    host,
-                    port,
-                    username,
-                    followCwd: false,
-                    loginScripts: Object.freeze([]),
-                    encryptedPassword: '',
-                    privateKeyPath: '',
-                    needsRegistration: false,
-                    credentialMode: 'blocked',
-                    credentialId: null,
-                    profileFound: true,
-                    profileMatched: false,
-                });
-            }
+            const profEp = normalizeEndpoint(profHost, profPort, profUser);
+            const endpointChanged = !endpointsMatch(ownerEp, profEp);
             const encryptedPassword = String(prof.encryptedPassword || '');
             const privateKeyPath = String(prof.privateKeyPath || '');
-            const needsRegistration = !!(encryptedPassword || privateKeyPath);
+            const hasValidEndpoint = !!(profHost && profUser && isValidPort(profPort));
+            const needsRegistration = hasValidEndpoint && !!(encryptedPassword || privateKeyPath);
             return Object.freeze({
-                blocked: false,
+                endpointChanged,
                 profileId,
-                host: host || String(prof.host || '').trim(),
-                port,
-                username: username || String(prof.username ?? prof.user ?? '').trim(),
+                host: profHost,
+                port: profPort,
+                username: profUser,
                 followCwd: !!prof.followCwd,
                 loginScripts: cloneLoginScripts(prof.loginScripts),
                 encryptedPassword,
@@ -146,7 +136,7 @@ const SshConnectOrchestrator = (() => {
         }
 
         return Object.freeze({
-            blocked: false,
+            endpointChanged: false,
             profileId,
             host,
             port,
@@ -222,7 +212,6 @@ const SshConnectOrchestrator = (() => {
 
     return {
         CRED_DECRYPT_FAIL_MSG,
-        ENDPOINT_MISMATCH_MSG,
         RETRY_BACKOFF_MS,
         MAX_HANDSHAKE_RETRIES,
         normalizePort,
