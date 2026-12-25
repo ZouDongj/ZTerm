@@ -81,7 +81,6 @@ const SshConnectOrchestrator = (() => {
             credentialMode: needsRegistration ? 'profile-register' : 'none',
             credentialId: null,
             profileFound: true,
-            profileMatched: true,
         });
     }
 
@@ -131,7 +130,6 @@ const SshConnectOrchestrator = (() => {
                 credentialMode: needsRegistration ? 'profile-register' : 'none',
                 credentialId: null,
                 profileFound: true,
-                profileMatched: true,
             });
         }
 
@@ -149,8 +147,27 @@ const SshConnectOrchestrator = (() => {
             credentialMode: existingCredId ? 'reuse-handle' : 'none',
             credentialId: existingCredId,
             profileFound: false,
-            profileMatched: false,
         });
+    }
+
+    function resolveOwnerEndpoint(tab, pane) {
+        if (pane) {
+            const hasOwnEndpoint = !!(pane._sshHost || pane._sshUser || pane._sshProfileId);
+            return {
+                host: hasOwnEndpoint ? pane._sshHost : (tab && tab.host),
+                port: hasOwnEndpoint ? pane._sshPort : (tab && tab.port),
+                username: hasOwnEndpoint ? pane._sshUser : (tab && tab.user),
+                credentialId: hasOwnEndpoint ? pane._sshCredId : (pane._sshCredId || (tab && tab._credId)),
+                profileId: hasOwnEndpoint ? pane._sshProfileId : (pane._sshProfileId || (tab && tab.sshProfileId)),
+            };
+        }
+        return {
+            host: tab && tab.host,
+            port: tab && tab.port,
+            username: tab && tab.user,
+            credentialId: tab && tab._credId,
+            profileId: tab && tab.sshProfileId,
+        };
     }
 
     function resolveRestoreSnapshot(saved, profiles) {
@@ -223,6 +240,7 @@ const SshConnectOrchestrator = (() => {
         attachRegisteredCredential,
         resolveConnectSnapshot,
         resolveRestoreSnapshot,
+        resolveOwnerEndpoint,
         isRetryableHandshakeError,
         classifyFailureDisposition,
         canUpgradeProfileAuth,

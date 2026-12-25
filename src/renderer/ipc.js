@@ -820,12 +820,13 @@ function _sshProfileUsesKeyAuth(profile) {
 
 function _upgradeStoredSshAuth(tab, pane) {
     if (!tab) return;
-    const profileId = (pane && pane._sshProfileId) || tab.sshProfileId;
+    const owner = SshConnectOrchestrator.resolveOwnerEndpoint(tab, pane);
+    const profileId = owner.profileId;
     if (!profileId) return;
     const ownerEndpoint = {
-        host: (pane && pane._sshHost) || tab.host || '',
-        port: (pane && pane._sshPort) || tab.port || 22,
-        username: (pane && pane._sshUser) || tab.user || '',
+        host: owner.host || '',
+        port: owner.port || 22,
+        username: owner.username || '',
     };
     const runUpgrade = async () => {
         const list = TabManager.sshProfiles || [];
@@ -1012,9 +1013,9 @@ ipcRenderer.on('ssh-connecting', (event, { tabId, rendererId, attemptId } = {}) 
 // ── IPC: SSH connected ──
 // SSH display name: prefer the SSH profile name over the dynamically composed tab name (split panes compose names like "A | B")
 function _sshDisplayName(tab, pane) {
-    const pId = (pane && pane._sshProfileId) || tab.sshProfileId;
-    const prof = pId ? (TabManager.sshProfiles || []).find(x => x.id === pId) : null;
-    return (prof && prof.name) || (pane && pane.name) || tab.host || tab.name;
+    const owner = SshConnectOrchestrator.resolveOwnerEndpoint(tab, pane);
+    const prof = owner.profileId ? (TabManager.sshProfiles || []).find(x => x.id === owner.profileId) : null;
+    return (prof && prof.name) || (pane && pane.name) || owner.host || (tab && tab.name);
 }
 
 ipcRenderer.on('ssh-connected', (event, { tabId, rendererId, attemptId, startDirApplied } = {}) => {

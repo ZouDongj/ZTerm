@@ -167,7 +167,7 @@ function _disposeOwnerTerminal(owner, explicitTerm) {
 
 // Look up clearOnConnect from the SSH profile (default true: clear the terminal on reconnect; false: keep previous content)
 function _clearOnConnect(tab, pane) {
-    const profileId = (pane && pane._sshProfileId) || tab.sshProfileId;
+    const profileId = SshConnectOrchestrator.resolveOwnerEndpoint(tab, pane).profileId;
     if (!profileId) return true;
     const profile = (TabManager.sshProfiles || []).find(p => p.id === profileId);
     return !profile || profile.clearOnConnect !== false;
@@ -413,13 +413,16 @@ function _writeRestoreNotice(tab, pane, text, isError) {
 function _syncOwnerEndpoint(tab, pane, snapshot) {
     if (!snapshot || !snapshot.profileFound || !snapshot.host) return false;
     if (pane) {
+        const syncProfileId = !!snapshot.profileId && !pane._sshProfileId;
         const changed = pane._sshHost !== snapshot.host
             || pane._sshPort !== snapshot.port
-            || pane._sshUser !== snapshot.username;
+            || pane._sshUser !== snapshot.username
+            || syncProfileId;
         if (changed) {
             pane._sshHost = snapshot.host;
             pane._sshPort = snapshot.port;
             pane._sshUser = snapshot.username;
+            if (syncProfileId) pane._sshProfileId = snapshot.profileId;
         }
         return changed;
     }
@@ -456,20 +459,15 @@ function _sshConnectWithCredentials(tab, pane, preSnapshot) {
         return;
     }
 
-    const paneHasOwnEndpoint = isPane && !!(pane._sshHost || pane._sshUser || pane._sshProfileId);
-    const host = isPane ? (paneHasOwnEndpoint ? pane._sshHost : tab.host) : tab.host;
-    const port = isPane ? (paneHasOwnEndpoint ? pane._sshPort : tab.port) : tab.port;
-    const user = isPane ? (paneHasOwnEndpoint ? pane._sshUser : tab.user) : tab.user;
-    const credId = isPane ? (paneHasOwnEndpoint ? pane._sshCredId : (pane._sshCredId || tab._credId)) : tab._credId;
-    const pId = isPane ? (paneHasOwnEndpoint ? pane._sshProfileId : (pane._sshProfileId || tab.sshProfileId)) : tab.sshProfileId;
+    const ownerEndpoint = SshConnectOrchestrator.resolveOwnerEndpoint(tab, pane);
     const snapshot = SshConnectOrchestrator.resolveConnectSnapshot({
-        host,
-        port,
-        username: user,
-        profileId: pId,
-        existingCredId: credId,
+        host: ownerEndpoint.host,
+        port: ownerEndpoint.port,
+        username: ownerEndpoint.username,
+        profileId: ownerEndpoint.profileId,
+        existingCredId: ownerEndpoint.credentialId,
     }, TabManager.sshProfiles || []);
-    let activeCredId = credId;
+    let activeCredId = ownerEndpoint.credentialId;
     let endpointSynced = _syncOwnerEndpoint(tab, pane, snapshot);
     if (isPane && snapshot.profileFound && snapshot.profileId && tab.sshProfileId === snapshot.profileId) {
         if (!SshConnectOrchestrator.endpointsMatch({ host: tab.host, port: tab.port, username: tab.user }, snapshot)) {
@@ -2726,15 +2724,6 @@ const TabManager = {
         const focused = all.find(p => p.focused) || all[all.length - 1];
         if (!focused) return;
         const newPane = this._newPaneData(tab, focused);
-        const focusedHasOwnEndpoint = !!(focused._sshHost || focused._sshUser || focused._sshProfileId);
-        // Kept as a fallback: when the tab lacks a credential, inherit from focused (defensive; _newPaneData normally covers this)
-        if (newPane.type === 'ssh' && !tab._credId && !newPane._sshCredId && focused._sshCredId) {
-            newPane._sshHost = focusedHasOwnEndpoint ? focused._sshHost : (focused._sshHost || tab.host);
-            newPane._sshPort = focusedHasOwnEndpoint ? focused._sshPort : (focused._sshPort || tab.port);
-            newPane._sshUser = focusedHasOwnEndpoint ? focused._sshUser : (focused._sshUser || tab.user);
-            newPane._sshCredId = focused._sshCredId;
-            newPane._sshProfileId = focusedHasOwnEndpoint ? focused._sshProfileId : (focused._sshProfileId || tab.sshProfileId);
-        }
         this.add(tab, newPane, focused, side);
         all.forEach(p => p.focused = false);
         newPane.focused = true;

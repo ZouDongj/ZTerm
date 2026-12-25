@@ -128,6 +128,8 @@ test('orchestrator pure invariants: endpoint matching, port preservation, frozen
 
     const prof = makeProfile();
     const snap = SshConnectOrchestrator.createLaunchSnapshot(prof);
+    assert.equal('profileMatched' in snap, false, 'unused profileMatched field is absent from launch snapshot');
+    assert.equal('profileMatched' in badPortSnap, false, 'unused profileMatched field is absent from connect snapshot');
     assert.equal(Object.isFrozen(snap), true);
     assert.equal(Object.isFrozen(snap.loginScripts), true);
     assert.equal(Object.isFrozen(snap.loginScripts[0]), true);
@@ -341,8 +343,8 @@ test('profile endpoint changes (host/port/username) sync owner, rotate credentia
         vmEnv.connects()[0].resolve({ tabId: 'ssh_B' });
         await flushAsync();
 
-        // Now p2 dropped 'cred_tab_old' (Wait: first split copied 'cred_tab_old' onto both panes,
-        // and p2 already rotated to 'cred_tab_new_initial' so only p1 still holds 'cred_tab_old').
+        // First split copied 'cred_tab_old' onto both panes, and p2 rotated to
+        // 'cred_tab_new_initial', leaving p1 as the sole remaining holder.
         vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ host: 'moved.example', encryptedPassword: 'dpapi:moved-secret' })];
         const regsBefore = vmEnv.regs().length;
         const connectsBefore = vmEnv.connects().length;
@@ -593,19 +595,14 @@ test('profile endpoint changes (host/port/username) sync owner, rotate credentia
     // K1: Legacy/tab-held _credId split container clears tab._credId, syncs tab.host, and revokes old container credId
     {
         const vmEnv = loadLifecycleVm();
-        const { tab, p1 } = vmEnv.ctx.wiredSplitTab
-            ? {}
-            : (() => {
-                const t = wiredTab(vmEnv.ctx, 't_leg_sp', null, '', {
-                    type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops',
-                    sshProfileId: 'prof_1', _credId: 'cred_container_old', connected: false,
-                });
-                const pane1 = { id: 'p_leg_1', requestId: 'p_leg_1', type: 'ssh', connected: false, focused: true,
-                    _sshHost: '10.0.0.10', _sshPort: 22, _sshUser: 'ops', _sshProfileId: 'prof_1', _sshCredId: 'cred_container_old' };
-                const pane2 = { id: 'p_leg_2', requestId: 'p_leg_2', type: 'local', connected: true, focused: false, _command: 'pwsh.exe', _args: [] };
-                t.splitRoot = { orientation: 'h', ratios: [0.5, 0.5], children: [pane1, pane2] };
-                return { tab: t, p1: pane1 };
-            })();
+        const tab = wiredTab(vmEnv.ctx, 't_leg_sp', null, '', {
+            type: 'ssh', host: '10.0.0.10', port: 22, user: 'ops',
+            sshProfileId: 'prof_1', _credId: 'cred_container_old', connected: false,
+        });
+        const p1 = { id: 'p_leg_1', requestId: 'p_leg_1', type: 'ssh', connected: false, focused: true,
+            _sshHost: '10.0.0.10', _sshPort: 22, _sshUser: 'ops', _sshProfileId: 'prof_1', _sshCredId: 'cred_container_old' };
+        const pane2 = { id: 'p_leg_2', requestId: 'p_leg_2', type: 'local', connected: true, focused: false, _command: 'pwsh.exe', _args: [] };
+        tab.splitRoot = { orientation: 'h', ratios: [0.5, 0.5], children: [p1, pane2] };
         vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ host: 'new.example', encryptedPassword: 'dpapi:new-k1' })];
         vmEnv.ctx.TabManager._reconnectPane(tab.id, p1.id);
         vmEnv.ctx.__tq.advance(500);
@@ -1232,5 +1229,268 @@ test('_upgradeStoredSshAuth skips rewriting profile when endpoint changed before
             'bGVnYWN5',
             'in-flight upgrade reply must not overwrite a profile whose endpoint changed',
         );
+    }
+});
+
+// ── 8. Shared owner endpoint resolution & split profile isolation ───────────
+
+test('resolveOwnerEndpoint isolates ad-hoc panes from container profile settings and keeps inherited profile bindings across reconnects', async () => {
+    // Pure resolveOwnerEndpoint contract across tab, profile pane, ad-hoc pane, and empty-field pane
+    {
+        const tab = {
+            host: 'container.example',
+            port: 2222,
+            user: 'container-user',
+            sshProfileId: 'prof_container',
+            _credId: 'cred_container',
+        };
+        assert.deepEqual(SshConnectOrchestrator.resolveOwnerEndpoint(tab, null), {
+            host: 'container.example',
+            port: 2222,
+            username: 'container-user',
+            credentialId: 'cred_container',
+            profileId: 'prof_container',
+        });
+
+        const adhocPane = {
+            _sshHost: 'adhoc.example',
+            _sshPort: undefined,
+            _sshUser: 'guest',
+            _sshProfileId: null,
+            _sshCredId: 'cred_adhoc',
+        };
+        assert.deepEqual(SshConnectOrchestrator.resolveOwnerEndpoint(tab, adhocPane), {
+            host: 'adhoc.example',
+            port: undefined,
+            username: 'guest',
+            credentialId: 'cred_adhoc',
+            profileId: null,
+        });
+
+        const emptyPane = { _sshCredId: undefined };
+        assert.deepEqual(SshConnectOrchestrator.resolveOwnerEndpoint(tab, emptyPane), {
+            host: 'container.example',
+            port: 2222,
+            username: 'container-user',
+            credentialId: 'cred_container',
+            profileId: 'prof_container',
+        });
+    }
+
+    // Empty-field pane inheriting tab.sshProfileId persists _sshProfileId so subsequent profile edits still follow
+    {
+        const vmEnv = loadLifecycleVm();
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({
+            id: 'prof_inh',
+            host: 'first.example',
+            port: 22,
+            username: 'ops',
+            encryptedPassword: '',
+            privateKeyPath: '',
+        })];
+        const tab = wiredTab(vmEnv.ctx, 't_inh', null, '', {
+            type: 'ssh', host: 'first.example', port: 22, user: 'ops',
+            sshProfileId: 'prof_inh', connected: false,
+        });
+        const emptyPane = {
+            id: 'p_empty_ssh',
+            requestId: 'p_empty_ssh',
+            type: 'ssh',
+            connected: false,
+            focused: true,
+        };
+        const sibling = {
+            id: 'p_sib_local',
+            requestId: 'p_sib_local',
+            type: 'local',
+            connected: true,
+            focused: false,
+            _command: 'pwsh.exe',
+            _args: [],
+        };
+        tab.splitRoot = { orientation: 'h', ratios: [0.5, 0.5], children: [emptyPane, sibling] };
+
+        vmEnv.ctx._sshConnectWithCredentials(tab, emptyPane);
+        await flushAsync();
+        assert.equal(emptyPane._sshHost, 'first.example');
+        assert.equal(emptyPane._sshProfileId, 'prof_inh', '_syncOwnerEndpoint preserves inherited profileId on the pane');
+        vmEnv.connects()[0].resolve({ tabId: 'ssh_inh_1' });
+        await flushAsync();
+
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({
+            id: 'prof_inh',
+            host: 'second.example',
+            port: 2202,
+            username: 'ops',
+            encryptedPassword: '',
+            privateKeyPath: '',
+        })];
+        vmEnv.ctx.TabManager._reconnectPane(tab.id, emptyPane.id);
+        vmEnv.ctx.__tq.advance(500);
+        await flushAsync();
+        assert.equal(emptyPane._sshHost, 'second.example', 'pane remains bound to profile after initial sync');
+        assert.equal(emptyPane._sshPort, 2202);
+        assert.equal(vmEnv.connects()[1].payload.profile.host, 'second.example');
+        assert.equal(vmEnv.connects()[1].payload.profile.port, 2202);
+    }
+
+    // Ad-hoc pane inside profile-backed container ignores container clearOnConnect: false and container display name/host
+    {
+        const vmEnv = loadLifecycleVm();
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({
+            id: 'prof_cont',
+            name: 'Container Profile',
+            host: 'container.example',
+            clearOnConnect: false,
+            encryptedPassword: '',
+            privateKeyPath: '',
+        })];
+        const tab = wiredTab(vmEnv.ctx, 't_adhoc_ui', null, '', {
+            type: 'ssh', host: 'container.example', port: 22, user: 'ops',
+            sshProfileId: 'prof_cont', connected: true,
+        });
+        const adhocPane = {
+            id: 'p_adhoc_ui',
+            requestId: 'p_adhoc_ui',
+            type: 'ssh',
+            name: '',
+            connected: true,
+            focused: true,
+            tabId: 'ssh_adhoc_old',
+            term: {
+                _disposed: false,
+                dispose() { this._disposed = true; },
+                write() {},
+                buffer: { active: { lines: [] } },
+            },
+            fitAddon: { fit() {} },
+            _sshHost: 'adhoc-ui.example',
+            _sshPort: 22,
+            _sshUser: 'guest',
+            _sshProfileId: null,
+        };
+        const sibling = {
+            id: 'p_cont_sib',
+            requestId: 'p_cont_sib',
+            type: 'local',
+            connected: true,
+            focused: false,
+            _command: 'pwsh.exe',
+            _args: [],
+        };
+        tab.splitRoot = { orientation: 'h', ratios: [0.5, 0.5], children: [adhocPane, sibling] };
+
+        assert.equal(vmEnv.ctx._clearOnConnect(tab, adhocPane), true, 'ad-hoc pane keeps default clearOnConnect: true');
+        assert.equal(vmEnv.ctx._sshDisplayName(tab, adhocPane), 'adhoc-ui.example', 'ad-hoc pane uses own host rather than container profile name or host');
+
+        vmEnv.ctx.TabManager._reconnectPane(tab.id, adhocPane.id);
+        assert.equal(adhocPane.term, null, 'reconnect disposes ad-hoc pane terminal instead of honoring container clearOnConnect: false');
+        vmEnv.ctx.__tq.advance(500);
+        await flushAsync();
+        const att = adhocPane._pendingAttempt;
+        const toastsBefore = vmEnv.toasts.length;
+        vmEnv.ctx.__emit('ssh-connected', { tabId: 'ssh_adhoc_new', rendererId: adhocPane.requestId, attemptId: att });
+        vmEnv.connects()[0].resolve({ tabId: 'ssh_adhoc_new' });
+        await flushAsync();
+
+        const connectToast = vmEnv.toasts.slice(toastsBefore).find(t => !t.isError && t.msg.includes('SSH'));
+        assert.ok(connectToast, 'ssh-connected emits toast');
+        assert.equal(connectToast.msg.includes('adhoc-ui.example'), true, `expected ad-hoc host in toast, got: ${connectToast.msg}`);
+        assert.equal(connectToast.msg.includes('Container Profile'), false, 'must not leak container profile name into ad-hoc pane toast');
+        assert.equal(connectToast.msg.includes('container.example'), false, 'must not leak container host into ad-hoc pane toast');
+    }
+
+    // Ad-hoc pane at the exact same endpoint as container profile never triggers container legacy auth upgrade
+    {
+        const vmEnv = loadLifecycleVm();
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({
+            id: 'prof_up_iso',
+            name: 'Shared Container',
+            host: 'shared.example',
+            port: 22,
+            username: 'guest',
+            encryptedPassword: 'bGVnYWN5',
+            privateKeyPath: '',
+        })];
+        const tab = wiredTab(vmEnv.ctx, 't_up_iso', null, '', {
+            type: 'ssh', host: 'shared.example', port: 22, user: 'guest',
+            sshProfileId: 'prof_up_iso', connected: true,
+        });
+        const adhocPane = {
+            id: 'p_up_iso',
+            requestId: 'p_up_iso',
+            type: 'ssh',
+            connected: true,
+            focused: true,
+            tabId: 'ssh_up_iso',
+            _sshHost: 'shared.example',
+            _sshPort: 22,
+            _sshUser: 'guest',
+            _sshProfileId: null,
+        };
+        const sibling = {
+            id: 'p_up_sib',
+            requestId: 'p_up_sib',
+            type: 'local',
+            connected: true,
+            focused: false,
+            _command: 'pwsh.exe',
+            _args: [],
+        };
+        tab.splitRoot = { orientation: 'h', ratios: [0.5, 0.5], children: [adhocPane, sibling] };
+
+        vmEnv.ctx._upgradeStoredSshAuth(tab, adhocPane);
+        await flushAsync();
+        assert.equal(vmEnv.upgrades().length, 0, 'ad-hoc pane with matching host/port/user skips container profile auth upgrade');
+    }
+
+    // Second split from a credential-holding pane copies its endpoint via _newPaneData and registers cleanly without touching tab._credId
+    {
+        const vmEnv = loadLifecycleVm();
+        vmEnv.ctx.TabManager.sshProfiles = [makeProfile({ id: 'prof_sp2', host: 'sp2.example', encryptedPassword: 'dpapi:sp2-secret' })];
+        const tab = wiredTab(vmEnv.ctx, 't_sp2', null, '', {
+            type: 'ssh', host: 'sp2.example', port: 22, user: 'ops',
+            sshProfileId: 'prof_sp2', _credId: null, connected: true,
+        });
+        const focused = {
+            id: 'p_sp2_1',
+            requestId: 'p_sp2_1',
+            type: 'ssh',
+            name: 'P1',
+            connected: true,
+            focused: true,
+            tabId: 'ssh_sp2_1',
+            _sshHost: 'sp2.example',
+            _sshPort: 22,
+            _sshUser: 'ops',
+            _sshProfileId: 'prof_sp2',
+            _sshCredId: 'cred_sp2_alive',
+        };
+        const sibling = {
+            id: 'p_sp2_sib',
+            requestId: 'p_sp2_sib',
+            type: 'local',
+            connected: true,
+            focused: false,
+            _command: 'pwsh.exe',
+            _args: [],
+        };
+        tab.splitRoot = { orientation: 'h', ratios: [0.5, 0.5], children: [focused, sibling] };
+
+        vmEnv.ctx.TabManager.addPaneRelativeTo(tab, 'b');
+        await flushAsync();
+        const third = vmEnv.ctx.getAllPanes(tab).find(p => p !== focused && p !== sibling);
+        assert.ok(third, 'second split created third pane');
+        assert.equal(focused._sshCredId, 'cred_sp2_alive', 'focused pane retains its live credential');
+        assert.equal(third._sshCredId, 'cred_sp2_alive', '_newPaneData copies focused credential handle directly onto new split pane');
+        assert.equal(tab._credId, null, 'container _credId remains null');
+        assert.equal(vmEnv.revokes('cred_sp2_alive').length, 0, 'does not revoke credential still held by focused pane');
+        assert.equal(vmEnv.regs().length, 1);
+        vmEnv.regs()[0].resolve({ credId: 'cred_sp2_third' });
+        await flushAsync();
+        assert.equal(third._sshCredId, 'cred_sp2_third', 'new split pane rotates to its own fresh handle once registered');
+        assert.equal(vmEnv.revokes('cred_sp2_alive').length, 0, 'focused pane still retains cred_sp2_alive after new pane rotates');
+        assert.equal(vmEnv.connects().length, 1);
+        assert.equal(vmEnv.connects()[0].payload.profile.credentialId, 'cred_sp2_third');
     }
 });
