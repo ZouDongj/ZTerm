@@ -67,13 +67,13 @@ function splitTabData(over = {}) {
 
 function sshSplitTabData(over = {}) {
     return {
-        name: 'Prod', type: 'ssh', host: 'h1', port: 22, user: 'u1',
+        name: 'Prod', type: 'ssh', host: 'h1', port: 22, user: 'u1', sshProfileId: 'p_prod',
         splitRoot: {
             orientation: 'h',
             ratios: [0.5, 0.5],
             children: [
-                { type: 'leaf', name: 'alpha', paneType: 'ssh', sshHost: 'h1', sshPort: 22, sshUser: 'u1' },
-                { type: 'leaf', name: 'beta', paneType: 'ssh', sshHost: 'h1', sshPort: 22, sshUser: 'u1' },
+                { type: 'leaf', name: 'alpha', paneType: 'ssh', sshHost: 'h1', sshPort: 22, sshUser: 'u1', sshProfileId: 'p_prod' },
+                { type: 'leaf', name: 'beta', paneType: 'ssh', sshHost: 'h1', sshPort: 22, sshUser: 'u1', sshProfileId: 'p_prod' },
             ],
         },
         ...over,
@@ -117,6 +117,7 @@ test('T06: the restored focused pane receives terminal focus when its backend ar
 
 test('T06: clicking an active disconnected restored split SSH tab reconnects the focused pane', () => {
     const ctx = loadVmWithSerialize();
+    ctx.TabManager.sshProfiles = [{ id: 'p_prod', host: 'h1', port: 22, username: 'u1' }];
     const tab = ctx.TabManager._restoreSplitTab(sshSplitTabData());
     const panes = ctx.getAllPanes(tab);
     assert.equal(tab.connected, false, 'SSH restore starts disconnected (handshake pending)');
@@ -187,7 +188,7 @@ test('T35: a first split inside reconnectTab\'s 500ms window does not silently l
     const ctx = loadVm();
     // clearOnConnect=false → keep-content mode: the kept terminal survives the
     // reconnect and can be migrated by a split inside the delay window.
-    ctx.TabManager.sshProfiles = [{ id: 'prof1', clearOnConnect: false }];
+    ctx.TabManager.sshProfiles = [{ id: 'prof1', host: 'h1', port: 22, username: 'u1', clearOnConnect: false }];
     const tab = wiredTab(ctx, 't_ssh', 'ssh_1', 'old session output', {
         type: 'ssh', host: 'h1', user: 'u1', sshProfileId: 'prof1', connected: true,
     });
@@ -222,7 +223,7 @@ test('T35: a first split inside reconnectTab\'s 500ms window does not silently l
 
 test('T35 guard: without a split in the window, the reconnect still connects the tab itself', () => {
     const ctx = loadVm();
-    ctx.TabManager.sshProfiles = [{ id: 'prof1', clearOnConnect: false }];
+    ctx.TabManager.sshProfiles = [{ id: 'prof1', host: 'h1', port: 22, username: 'u1', clearOnConnect: false }];
     const tab = wiredTab(ctx, 't_ssh', 'ssh_1', 'old session output', {
         type: 'ssh', host: 'h1', user: 'u1', sshProfileId: 'prof1', connected: true,
     });

@@ -1136,7 +1136,7 @@ function createRealXtermSftpEnv({ mainW = 1076, mainH = 600, cellW = 8, cellH = 
     ctx.SearchAddon = class { activate() {} dispose() {} onDidChangeResults() { return { dispose() {} }; } };
 
     for (const f of [
-        'split-layout.js', 'pane-fields.js', 'ssh-attempts.js', 'tab-title-utils.js',
+        'split-layout.js', 'pane-fields.js', 'ssh-attempts.js', 'ssh-connect-orchestrator.js', 'tab-title-utils.js',
         'font-governance.js', 'terminal.js', 'tabstrip-layout.js', 'sftp-transfer-guard.js', 'tabs.js', 'ipc.js', 'split.js', 'sftp.js',
     ]) {
         vm.runInContext(src(f), ctx, { filename: f });

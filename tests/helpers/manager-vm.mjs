@@ -233,6 +233,7 @@ export function runIn(ctx, code) { return vm.runInContext(code, ctx); }
 export function loadSshVm() {
     const ctx = baseCtx(mkDoc());
     vm.createContext(ctx);
+    vm.runInContext(src('ssh-connect-orchestrator.js'), ctx, { filename: 'ssh-connect-orchestrator.js' });
     vm.runInContext(src('ssh.js'), ctx, { filename: 'ssh.js' });
     return ctx;
 }

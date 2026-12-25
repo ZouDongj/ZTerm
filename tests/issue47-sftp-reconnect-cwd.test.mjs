@@ -1348,6 +1348,7 @@ test('reconnect passes startDir as a separate top-level parameter (outside profi
     vm.emit('ssh-disconnected', { tabId: 'sessF2' });
     await vm.drain();
     tabFollow.host = '10.0.0.99';
+    vm.ctx.TabManager.sshProfiles[0].host = '10.0.0.99';
     const { connCall: switchedCall } = await runRealReconnect(vm, 'tabFollow', 'sessF3', { startDirApplied: false });
     assert.equal('startDir' in switchedCall.args, false, 'startDir omitted after endpoint change');
     assert.equal(tabFollow._termLastCwd, undefined, 'stale _termLastCwd cleared on endpoint mismatch');

@@ -68,6 +68,7 @@ function collapseCredentialFixture(route, survivorType, {
         type: 'ssh', host: 'container.example', port: 22, user: 'container-user',
         sshProfileId: 'container-profile', _credId: 'container-credential',
     });
+    tab._credId = 'container-credential';
     p1._sshCredId = shareContainerCredential ? 'container-credential' : 'departing-credential';
     if (survivorType === 'ssh') {
         Object.assign(p2, {
@@ -352,7 +353,7 @@ async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate =
     vm.runInContext(source('restore-content.js'), ctx);
     ctx._settingsConfig.restoreLocalContent = true;
     ctx.applyHighlight = data => data;
-    ctx.TabManager.sshProfiles = [{ id: 'synthetic-profile', clearOnConnect }];
+    ctx.TabManager.sshProfiles = [{ id: 'synthetic-profile', host: 'synthetic.example', port: 22, username: 'synthetic', clearOnConnect }];
     const identity = { type: 'ssh', host: 'synthetic.example', user: 'synthetic', sshProfileId: 'synthetic-profile' };
     let tab, owner, sibling;
     if (split) {

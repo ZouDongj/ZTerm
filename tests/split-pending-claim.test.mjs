@@ -49,6 +49,7 @@ function fixture(over = {}) {
     };
     vm.createContext(ctx);
     vm.runInContext(src('ssh-attempts.js'), ctx);
+    vm.runInContext(src('ssh-connect-orchestrator.js'), ctx);
     ctx.sshAttempts = vm.runInContext('sshAttempts', ctx);
     if (over.type === 'ssh') tab._pendingAttempt = ctx.sshAttempts.createAttempt(tab);
     vm.runInContext(src('ipc.js'), ctx);

@@ -430,7 +430,7 @@ function createRealXtermEnv({ dpr = 1, width = 800, height = 705, lineHeight = 1
     ctx.FitAddon = ctx.FitAddon.FitAddon;
 
     for (const f of [
-        'split-layout.js', 'pane-fields.js', 'ssh-attempts.js', 'tab-title-utils.js',
+        'split-layout.js', 'pane-fields.js', 'ssh-attempts.js', 'ssh-connect-orchestrator.js', 'tab-title-utils.js',
         'font-governance.js', 'terminal.js', 'tabstrip-layout.js', 'tabs.js', 'ipc.js', 'split.js',
     ]) {
         vm.runInContext(src(f), ctx, { filename: f });

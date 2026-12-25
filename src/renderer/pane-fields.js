@@ -71,7 +71,7 @@ function adoptPaneFieldsIntoTab(tab, pane) {
         delete tab._sftpLastCwd;
         delete tab._termLastCwd;
     }
-    tab._credId = pane.type === 'ssh' ? (pane._sshCredId || tab._credId) : undefined;
+    tab._credId = pane.type === 'ssh' ? (pane._sshCredId !== undefined ? pane._sshCredId : tab._credId) : undefined;
     // Status dot and reconnect entry must describe the ADOPTED session, not
     // the container it happened to live in.
     tab.connected = paneConnectedState(pane);

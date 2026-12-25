@@ -359,12 +359,52 @@ function clearSessionSearch() {
 // this case must surface a specific reason, not a generic auth/registration
 // failure, and the stored credential must not be treated as healthy.
 function _isCredentialDecryptFailure(res, err) {
-    const kind = res && (res.errorKind || res.kind);
-    if (kind === 'credential-decrypt-failed') return true;
-    const msg = String((res && res.error) || (err && err.message) || err || '');
-    return /decrypt|解密/i.test(msg);
+    return SshConnectOrchestrator.isCredentialDecryptFailure(res, err);
 }
-const _CRED_DECRYPT_FAIL_MSG = '已保存的密码无法在此计算机上解密，请编辑该连接并重新输入密码';
+function _getCredDecryptFailMsg() {
+    return SshConnectOrchestrator.CRED_DECRYPT_FAIL_MSG;
+}
+
+function _launchSSHProfile(p) {
+    if (!p) return;
+    const snapshot = SshConnectOrchestrator.createLaunchSnapshot(p);
+    const tabName = snapshot.name || p.name;
+    if (snapshot.needsRegistration) {
+        ipcRenderer.invoke('register-credential', {
+            encryptedPassword: snapshot.encryptedPassword,
+            privateKeyPath: snapshot.privateKeyPath,
+        }).then((res) => {
+            const { credId, error } = res || {};
+            if (_isCredentialDecryptFailure(res)) {
+                if (credId) ipcRenderer.send('revoke-credential', { credId });
+                showToast(_getCredDecryptFailMsg(), true);
+                return;
+            }
+            if (error || !credId) {
+                if (credId) ipcRenderer.send('revoke-credential', { credId });
+                showToast('凭据注册失败: ' + (error || 'unknown'), true);
+                return;
+            }
+            const bound = SshConnectOrchestrator.attachRegisteredCredential(snapshot, credId);
+            TabManager.createTab({
+                name: tabName, type: 'ssh',
+                host: bound.host, port: bound.port, user: bound.username,
+                credId, sshProfileId: bound.profileId,
+                _connectSnapshot: bound,
+            });
+        }).catch((e) => {
+            if (_isCredentialDecryptFailure(null, e)) showToast(_getCredDecryptFailMsg(), true);
+            else showToast('凭据注册失败: ' + ((e && e.message) || e || 'unknown'), true);
+        });
+    } else {
+        TabManager.createTab({
+            name: tabName, type: 'ssh',
+            host: snapshot.host, port: snapshot.port, user: snapshot.username,
+            credId: null, sshProfileId: snapshot.profileId,
+            _connectSnapshot: snapshot,
+        });
+    }
+}
 
 function selectSession(sessionId) {
     const items = getSessionItems();
@@ -376,37 +416,7 @@ function selectSession(sessionId) {
     } else {
         // SSH: register the credential in the main process for a credentialId;
         // the plaintext password never comes back to the renderer
-        const p = item.sshProfile;
-        if (p.encryptedPassword || p.privateKeyPath) {
-            ipcRenderer.invoke('register-credential', {
-                encryptedPassword: p.encryptedPassword || '',
-                privateKeyPath: p.privateKeyPath || '',
-            }).then((res) => {
-                const { credId, error } = res || {};
-                if (_isCredentialDecryptFailure(res)) {
-                    showToast(_CRED_DECRYPT_FAIL_MSG, true);
-                    return;
-                }
-                if (error || !credId) {
-                    showToast('凭据注册失败: ' + (error || 'unknown'), true);
-                    return;
-                }
-                TabManager.createTab({
-                    name: p.name, type: 'ssh',
-                    host: p.host, port: p.port, user: p.username,
-                    credId, sshProfileId: p.id,
-                });
-            }).catch((e) => {
-                if (_isCredentialDecryptFailure(null, e)) showToast(_CRED_DECRYPT_FAIL_MSG, true);
-                else showToast('凭据注册失败: ' + ((e && e.message) || e || 'unknown'), true);
-            });
-        } else {
-            TabManager.createTab({
-                name: p.name, type: 'ssh',
-                host: p.host, port: p.port, user: p.username,
-                credId: null, sshProfileId: p.id,
-            });
-        }
+        _launchSSHProfile(item.sshProfile);
     }
 }
 
@@ -1978,36 +1988,7 @@ function connectSSHProfile(profileId) {
     closeAllOverlays();
     const p = (TabManager.sshProfiles || []).find(x => x.id === profileId);
     if (!p) return;
-    if (p.encryptedPassword || p.privateKeyPath) {
-        ipcRenderer.invoke('register-credential', {
-            encryptedPassword: p.encryptedPassword || '',
-            privateKeyPath: p.privateKeyPath || '',
-        }).then((res) => {
-            const { credId, error } = res || {};
-            if (_isCredentialDecryptFailure(res)) {
-                showToast(_CRED_DECRYPT_FAIL_MSG, true);
-                return;
-            }
-            if (error || !credId) {
-                showToast('凭据注册失败: ' + (error || 'unknown'), true);
-                return;
-            }
-            TabManager.createTab({
-                name: p.name, type: 'ssh',
-                host: p.host, port: p.port, user: p.username,
-                credId, sshProfileId: p.id,
-            });
-        }).catch((e) => {
-            if (_isCredentialDecryptFailure(null, e)) showToast(_CRED_DECRYPT_FAIL_MSG, true);
-            else showToast('凭据注册失败: ' + ((e && e.message) || e || 'unknown'), true);
-        });
-    } else {
-        TabManager.createTab({
-            name: p.name, type: 'ssh',
-            host: p.host, port: p.port, user: p.username,
-            credId: null, sshProfileId: p.id,
-        });
-    }
+    _launchSSHProfile(p);
 }
 
 function deleteSSHProfile(id) {
