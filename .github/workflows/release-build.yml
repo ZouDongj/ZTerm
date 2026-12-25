@@ -1,0 +1,217 @@
+# Release build & verification order (keeps published installer hashes matching CI):
+# 1. Merge the version-bump PR into tauri-release and run workflow_dispatch on tauri-release.
+# 2. Download this workflow's artifact and run local Windows WebView2 E2E using its zterm.exe
+#    (GitHub Actions Windows runners lack an interactive desktop session for WebView2).
+# 3. Publish the GitHub Release with that exact CI ZTerm_<version>_x64-setup.exe and SHA256SUMS.txt
+#    (or push tag v<version> on the same commit).
+
+name: Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional tag name (vX.Y.Z...) to verify against release manifests
+        required: false
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  build-windows:
+    name: Windows NSIS candidate build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Verify manifest version consistency and release tag
+        id: verify_version
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $inputTag = if ($env:REF_TYPE -ceq 'tag') { $env:REF_NAME } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) { $env:INPUT_TAG.Trim() } else { '' }
+          $env:ZTERM_EXPECTED_TAG = $inputTag
+          node --test tests/version-consistency.test.mjs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          $pkgVersion = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
+          $verifiedTag = ''
+          $requestedTag = ''
+
+          if ($env:REF_TYPE -ceq 'tag') {
+            $verifiedTag = $inputTag
+            Write-Host "Verified tag ref '$verifiedTag' matches manifests ($pkgVersion)."
+          } elseif ($inputTag) {
+            $lsRemote = @(& git ls-remote --tags origin "refs/tags/$inputTag" "refs/tags/$inputTag^{}")
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to query remote tags for '$inputTag' (exit $LASTEXITCODE)"
+            }
+            $peeledSha = $null
+            $directSha = $null
+            foreach ($line in $lsRemote) {
+              if ($line -match '^([0-9a-fA-F]{40})\s+(.+)$') {
+                $sha = $matches[1].ToLowerInvariant()
+                $refName = $matches[2].Trim()
+                if ($refName -ceq "refs/tags/$inputTag^{}") {
+                  $peeledSha = $sha
+                } elseif ($refName -ceq "refs/tags/$inputTag") {
+                  $directSha = $sha
+                }
+              }
+            }
+            $tagCommit = if ($peeledSha) { $peeledSha } else { $directSha }
+            if ($tagCommit) {
+              if ($tagCommit -ne $env:GITHUB_SHA.ToLowerInvariant()) {
+                throw "Existing remote tag '$inputTag' points to $tagCommit, which does not match build commit $($env:GITHUB_SHA)"
+              }
+              $verifiedTag = $inputTag
+              Write-Host "Verified existing tag '$verifiedTag' points to commit $($env:GITHUB_SHA)."
+            } else {
+              $requestedTag = $inputTag
+              Write-Host "Pre-tag manual build for requestedTag='$requestedTag' (tag does not exist on origin yet)."
+            }
+          } else {
+            Write-Host "Manual workflow_dispatch without tag input; verified manifest version $pkgVersion."
+          }
+
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$pkgVersion"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "verified_tag=$verifiedTag"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "requested_tag=$requestedTag"
+
+      - name: Rust format check
+        working-directory: src-tauri
+        run: cargo fmt -- --check
+
+      - name: Rust compile check (all targets)
+        working-directory: src-tauri
+        run: cargo check --all-targets
+
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Run frontend unit tests
+        run: npm run test:frontend
+
+      - name: Build Windows installer
+        run: npm run build
+
+      - name: Stage artifacts and generate SHA256SUMS and build provenance
+        id: stage
+        shell: pwsh
+        env:
+          MANIFEST_VERSION: ${{ steps.verify_version.outputs.version }}
+          VERIFIED_TAG: ${{ steps.verify_version.outputs.verified_tag }}
+          REQUESTED_TAG: ${{ steps.verify_version.outputs.requested_tag }}
+        run: |
+          $stageDir = Join-Path (Get-Location) 'artifacts/release'
+          if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -Recurse -Force -LiteralPath $stageDir
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $pkgVersion = $env:MANIFEST_VERSION
+          $expectedInstallerName = "ZTerm_${pkgVersion}_x64-setup.exe"
+          $nsisFiles = @(Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/nsis' -Filter '*.exe' -File -ErrorAction Stop)
+          if ($nsisFiles.Count -ne 1) {
+            $found = ($nsisFiles | ForEach-Object { $_.Name }) -join ', '
+            throw "Expected exactly 1 NSIS installer matching '$expectedInstallerName', found $($nsisFiles.Count): [$found]"
+          }
+          if ($nsisFiles[0].Name -cne $expectedInstallerName) {
+            throw "Expected NSIS installer named '$expectedInstallerName', found '$($nsisFiles[0].Name)'"
+          }
+
+          $stagedFiles = @()
+          foreach ($file in $nsisFiles) {
+            $dest = Join-Path $stageDir $file.Name
+            Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+            $stagedFiles += Get-Item -LiteralPath $dest
+          }
+
+          $mainBin = Get-Item -LiteralPath 'src-tauri/target/release/zterm.exe' -ErrorAction Stop
+          $destBin = Join-Path $stageDir $mainBin.Name
+          Copy-Item -LiteralPath $mainBin.FullName -Destination $destBin -Force
+          $stagedFiles += Get-Item -LiteralPath $destBin
+
+          $sortedFiles = $stagedFiles | Sort-Object Name
+          $sumLines = @()
+          $artifactEntries = @()
+          foreach ($item in $sortedFiles) {
+            $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumLines += "$hash  $($item.Name)"
+            $artifactEntries += [ordered]@{
+              name   = $item.Name
+              size   = $item.Length
+              sha256 = $hash
+            }
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $sumsContent = ($sumLines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $stageDir 'SHA256SUMS.txt'), $sumsContent, $utf8NoBom)
+
+          $verifiedTag = if ([string]::IsNullOrWhiteSpace($env:VERIFIED_TAG)) { $null } else { $env:VERIFIED_TAG }
+          $requestedTag = if ([string]::IsNullOrWhiteSpace($env:REQUESTED_TAG)) { $null } else { $env:REQUESTED_TAG }
+          $provenance = [ordered]@{
+            repository       = $env:GITHUB_REPOSITORY
+            version          = $pkgVersion
+            tag              = $verifiedTag
+            requestedTag     = $requestedTag
+            ref              = $env:GITHUB_REF
+            commit           = $env:GITHUB_SHA
+            workflowRunId    = $env:GITHUB_RUN_ID
+            workflowAttempt  = $env:GITHUB_RUN_ATTEMPT
+            builtAtUtc       = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            rustFlags        = $env:RUSTFLAGS
+            artifacts        = $artifactEntries
+          }
+          $json = (($provenance | ConvertTo-Json -Depth 5) -replace "`r`n", "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $stageDir 'build-provenance.json'), $json, $utf8NoBom)
+
+          $safeVersion = ($pkgVersion -replace '[^0-9A-Za-z._-]', '-')
+          $artifactName = "zterm-windows-v$safeVersion-run-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "artifact_name=$artifactName"
+
+          Write-Host 'Generated SHA256SUMS.txt:'
+          Get-Content -Path (Join-Path $stageDir 'SHA256SUMS.txt')
+
+      - name: Upload Windows release candidate artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stage.outputs.artifact_name }}
+          path: artifacts/release/
+          retention-days: 14
+          if-no-files-found: error
