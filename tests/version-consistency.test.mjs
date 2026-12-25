@@ -118,7 +118,8 @@ function readRepoManifestFiles(rootDir = ROOT_DIR) {
 
 test('all 5 release manifests (6 fields) declare an identical valid SemVer version', () => {
     const versions = collectManifestVersions(readRepoManifestFiles());
-    const resolved = assertVersionsConsistent(versions);
+    const expectedTag = process.env.ZTERM_EXPECTED_TAG || '';
+    const resolved = assertVersionsConsistent(versions, expectedTag);
     assert.ok(resolved.length > 0);
 });
 
@@ -220,5 +221,17 @@ test('assertVersionsConsistent rejects manifest drift, invalid SemVer, and tag m
     assert.throws(
         () => assertVersionsConsistent(collectManifestVersions(base), 'v1.2.6-dev.4'),
         /Release tag "v1\.2\.6-dev\.4" does not match manifest version "v1\.2\.6"/,
+    );
+
+    const prerelease = {
+        packageJson: JSON.stringify({ version: '1.2.6-dev.4' }),
+        packageLockJson: JSON.stringify({ version: '1.2.6-dev.4', packages: { '': { version: '1.2.6-dev.4' } } }),
+        tauriConfJson: JSON.stringify({ version: '1.2.6-dev.4' }),
+        cargoToml: '[package]\nname = "zterm"\nversion = "1.2.6-dev.4"\n',
+        cargoLock: '[[package]]\nname = "zterm"\nversion = "1.2.6-dev.4"\n',
+    };
+    assert.throws(
+        () => assertVersionsConsistent(collectManifestVersions(prerelease), 'v1.2.6-DEV.4'),
+        /Release tag "v1\.2\.6-DEV\.4" does not match manifest version "v1\.2\.6-dev\.4"/,
     );
 });

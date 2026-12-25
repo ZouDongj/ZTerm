@@ -1,3 +1,10 @@
+# Release build & verification order (keeps published installer hashes matching CI):
+# 1. Merge the version-bump PR into tauri-release and run workflow_dispatch on tauri-release.
+# 2. Download this workflow's artifact and run local Windows WebView2 E2E using its zterm.exe
+#    (GitHub Actions Windows runners lack an interactive desktop session for WebView2).
+# 3. Publish the GitHub Release with that exact CI ZTerm_<version>_x64-setup.exe and SHA256SUMS.txt
+#    (or push tag v<version> on the same commit).
+
 name: Release Build
 
 on:
@@ -45,10 +52,7 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Check version consistency across release manifests
-        run: node --test tests/version-consistency.test.mjs
-
-      - name: Verify release tag matches manifest version
+      - name: Verify manifest version consistency and release tag
         id: verify_version
         shell: pwsh
         env:
@@ -56,22 +60,56 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          $tag = if ($env:REF_TYPE -eq 'tag') { $env:REF_NAME } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) { $env:INPUT_TAG.Trim() } else { '' }
-          $pkgVersion = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
-          if ([string]::IsNullOrWhiteSpace($pkgVersion)) {
-            throw 'package.json version is empty'
+          $inputTag = if ($env:REF_TYPE -ceq 'tag') { $env:REF_NAME } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) { $env:INPUT_TAG.Trim() } else { '' }
+          $env:ZTERM_EXPECTED_TAG = $inputTag
+          node --test tests/version-consistency.test.mjs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
           }
-          if ($tag) {
-            $expected = "v$pkgVersion"
-            if ($tag -ne $expected) {
-              throw "Tag '$tag' does not match manifest version '$expected'"
+
+          $pkgVersion = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
+          $verifiedTag = ''
+          $requestedTag = ''
+
+          if ($env:REF_TYPE -ceq 'tag') {
+            $verifiedTag = $inputTag
+            Write-Host "Verified tag ref '$verifiedTag' matches manifests ($pkgVersion)."
+          } elseif ($inputTag) {
+            $lsRemote = @(& git ls-remote --tags origin "refs/tags/$inputTag" "refs/tags/$inputTag^{}")
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to query remote tags for '$inputTag' (exit $LASTEXITCODE)"
             }
-            Write-Host "Verified release tag '$tag' matches manifests ($pkgVersion)."
+            $peeledSha = $null
+            $directSha = $null
+            foreach ($line in $lsRemote) {
+              if ($line -match '^([0-9a-fA-F]{40})\s+(.+)$') {
+                $sha = $matches[1].ToLowerInvariant()
+                $refName = $matches[2].Trim()
+                if ($refName -ceq "refs/tags/$inputTag^{}") {
+                  $peeledSha = $sha
+                } elseif ($refName -ceq "refs/tags/$inputTag") {
+                  $directSha = $sha
+                }
+              }
+            }
+            $tagCommit = if ($peeledSha) { $peeledSha } else { $directSha }
+            if ($tagCommit) {
+              if ($tagCommit -ne $env:GITHUB_SHA.ToLowerInvariant()) {
+                throw "Existing remote tag '$inputTag' points to $tagCommit, which does not match build commit $($env:GITHUB_SHA)"
+              }
+              $verifiedTag = $inputTag
+              Write-Host "Verified existing tag '$verifiedTag' points to commit $($env:GITHUB_SHA)."
+            } else {
+              $requestedTag = $inputTag
+              Write-Host "Pre-tag manual build for requestedTag='$requestedTag' (tag does not exist on origin yet)."
+            }
           } else {
             Write-Host "Manual workflow_dispatch without tag input; verified manifest version $pkgVersion."
           }
+
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "version=$pkgVersion"
-          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "verified_tag=$verifiedTag"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "requested_tag=$requestedTag"
 
       - name: Rust format check
         working-directory: src-tauri
@@ -96,7 +134,8 @@ jobs:
         shell: pwsh
         env:
           MANIFEST_VERSION: ${{ steps.verify_version.outputs.version }}
-          RESOLVED_TAG: ${{ steps.verify_version.outputs.tag }}
+          VERIFIED_TAG: ${{ steps.verify_version.outputs.verified_tag }}
+          REQUESTED_TAG: ${{ steps.verify_version.outputs.requested_tag }}
         run: |
           $stageDir = Join-Path (Get-Location) 'artifacts/release'
           if (Test-Path -LiteralPath $stageDir) {
@@ -104,9 +143,15 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
+          $pkgVersion = $env:MANIFEST_VERSION
+          $expectedInstallerName = "ZTerm_${pkgVersion}_x64-setup.exe"
           $nsisFiles = @(Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/nsis' -Filter '*.exe' -File -ErrorAction Stop)
-          if ($nsisFiles.Count -eq 0) {
-            throw 'Expected NSIS installer .exe under src-tauri/target/release/bundle/nsis'
+          if ($nsisFiles.Count -ne 1) {
+            $found = ($nsisFiles | ForEach-Object { $_.Name }) -join ', '
+            throw "Expected exactly 1 NSIS installer matching '$expectedInstallerName', found $($nsisFiles.Count): [$found]"
+          }
+          if ($nsisFiles[0].Name -cne $expectedInstallerName) {
+            throw "Expected NSIS installer named '$expectedInstallerName', found '$($nsisFiles[0].Name)'"
           }
 
           $stagedFiles = @()
@@ -138,12 +183,13 @@ jobs:
           $sumsContent = ($sumLines -join "`n") + "`n"
           [System.IO.File]::WriteAllText((Join-Path $stageDir 'SHA256SUMS.txt'), $sumsContent, $utf8NoBom)
 
-          $pkgVersion = $env:MANIFEST_VERSION
-          $tag = if ([string]::IsNullOrWhiteSpace($env:RESOLVED_TAG)) { $null } else { $env:RESOLVED_TAG }
+          $verifiedTag = if ([string]::IsNullOrWhiteSpace($env:VERIFIED_TAG)) { $null } else { $env:VERIFIED_TAG }
+          $requestedTag = if ([string]::IsNullOrWhiteSpace($env:REQUESTED_TAG)) { $null } else { $env:REQUESTED_TAG }
           $provenance = [ordered]@{
             repository       = $env:GITHUB_REPOSITORY
             version          = $pkgVersion
-            tag              = $tag
+            tag              = $verifiedTag
+            requestedTag     = $requestedTag
             ref              = $env:GITHUB_REF
             commit           = $env:GITHUB_SHA
             workflowRunId    = $env:GITHUB_RUN_ID
