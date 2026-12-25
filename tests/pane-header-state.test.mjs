@@ -156,13 +156,14 @@ test('a header built while disconnected drops the button once the session lives 
 
 test('a restored split SSH tab withdraws the button through the handshake (U-01 C + U-06)', () => {
     const ctx = loadVmWithSerialize();
+    ctx.TabManager.sshProfiles = [{ id: 'p_srv', host: 'hst', port: 22, username: 'u' }];
     const tab = ctx.TabManager._restoreSplitTab({
-        name: 'srv', type: 'ssh', host: 'hst',
+        name: 'srv', type: 'ssh', host: 'hst', sshProfileId: 'p_srv',
         splitRoot: {
             orientation: 'h', ratios: [0.5, 0.5],
             children: [
-                { type: 'leaf', name: 'a', paneType: 'ssh', sshHost: 'hst', sshUser: 'u' },
-                { type: 'leaf', name: 'b', paneType: 'ssh', sshHost: 'hst', sshUser: 'u' },
+                { type: 'leaf', name: 'a', paneType: 'ssh', sshHost: 'hst', sshUser: 'u', sshProfileId: 'p_srv' },
+                { type: 'leaf', name: 'b', paneType: 'ssh', sshHost: 'hst', sshUser: 'u', sshProfileId: 'p_srv' },
             ],
         },
     });

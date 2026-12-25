@@ -822,11 +822,17 @@ function _upgradeStoredSshAuth(tab, pane) {
     if (!tab) return;
     const profileId = (pane && pane._sshProfileId) || tab.sshProfileId;
     if (!profileId) return;
+    const ownerEndpoint = {
+        host: (pane && pane._sshHost) || tab.host || '',
+        port: (pane && pane._sshPort) || tab.port || 22,
+        username: (pane && pane._sshUser) || tab.user || '',
+    };
     const runUpgrade = async () => {
         const list = TabManager.sshProfiles || [];
         const idx = list.findIndex(p => p.id === profileId);
         if (idx < 0) return;
         const profile = list[idx];
+        if (!SshConnectOrchestrator.canUpgradeProfileAuth(ownerEndpoint, profile)) return;
         const expected = profile.encryptedPassword || '';
         if (!expected) return;
         const wasKey = _sshProfileUsesKeyAuth(profile);
@@ -842,6 +848,7 @@ function _upgradeStoredSshAuth(tab, pane) {
         const curIdx = latest.findIndex(p => p.id === profileId);
         if (curIdx < 0) return;
         const current = latest[curIdx];
+        if (!SshConnectOrchestrator.canUpgradeProfileAuth(ownerEndpoint, current)) return;
         if ((current.encryptedPassword || '') !== expected) return;
         if ((current.authType || '') !== authType) return;
         if ((current.privateKeyPath || '') !== keyPath) return;
@@ -860,14 +867,88 @@ function _upgradeStoredSshAuth(tab, pane) {
     Promise.resolve(scheduled).catch(() => {});
 }
 
-// Failure application shared by the ssh-error event and the own invocation
-// rejection (Rust validates host/port/username/attemptId BEFORE any emit, so
-// the rejection can be the ONLY failure signal). Applies at most once.
-function _applySshFailed(attemptId, tabId, error) {
+// Unified failure disposition + UI application shared by the ssh-error event
+// and the own invocation rejection (both channels may arrive in either order,
+// or RPC rejection may arrive alone on early validation failures). Applies at
+// most once via sshAttempts.finishUi.
+function _applySshFailure(attemptId, tabId, error, opts) {
     const hit = _findSessionOwner(tabId, attemptId);
     if (!hit) return false;
     const { tab, pane } = hit;
-    if (_sshAttempts && attemptId && !_sshAttempts.finishUi(attemptId, 'failed')) return true; // other channel applied (legacy events without a token always apply)
+    if (_sshAttempts && attemptId && !_sshAttempts.finishUi(attemptId, 'failed')) return true;
+    const owner = pane || tab;
+    const disposition = SshConnectOrchestrator.classifyFailureDisposition({
+        error,
+        retryable: opts?.retryable,
+        retryCount: owner._sshRetried || 0,
+    });
+    if (disposition.action === 'retry') {
+        owner._sshRetried = disposition.nextRetryCount;
+        const backoffMs = disposition.backoffMs;
+        // Keep the terminal mounted through automatic retries: write the
+        // status line into the existing xterm instead of disposing it.
+        const retryTerm = pane ? pane.term : tab.term;
+        if (retryTerm) _writeTerm(retryTerm, `\r\n\x1b[33m[SSH] handshake dropped, retrying in ${Math.round(backoffMs / 1000)}s (${owner._sshRetried}/3)...\x1b[0m\r\n`);
+        // Always release any pending pre-claim queue slot and mark the failed
+        // attempt cancelled so duplicate/late events during backoff cannot
+        // re-claim or trigger phantom [SSH] notifications once createAttempt
+        // detaches the old owner pointer.
+        if (_sshAttempts && attemptId) _sshAttempts.cancelAttempt(attemptId);
+        if (pane) {
+            if (pane.tabId) {
+                _cancelSshAttemptOf(pane, pane.tabId, 'ssh-disconnect');
+                if (typeof _cleanupBackendSessionState === 'function') _cleanupBackendSessionState(pane.tabId);
+                else {
+                    delete ptyBuffers[pane.tabId];
+                    if (typeof clearAlternateScreen === 'function') clearAlternateScreen(pane.tabId);
+                    globalThis.__win32Input?.clearGated?.(pane.tabId);
+                }
+                delete pane._caretFilter;
+            }
+            pane.tabId = null;
+            pane._sessionFailed = true;
+            pane._sshConnecting = false;
+            pane._sshErrored = true;
+            _updatePaneDot(pane, false);
+            _aggregateSplitConnected(tab);
+        } else {
+            if (tab.tabId) {
+                _cancelSshAttemptOf(tab, tab.tabId, 'ssh-disconnect');
+                if (typeof _cleanupBackendSessionState === 'function') _cleanupBackendSessionState(tab.tabId);
+                else {
+                    delete ptyBuffers[tab.tabId];
+                    if (typeof clearAlternateScreen === 'function') clearAlternateScreen(tab.tabId);
+                    globalThis.__win32Input?.clearGated?.(tab.tabId);
+                }
+                delete tab._caretFilter;
+            }
+            tab.tabId = null;
+            tab._sessionFailed = true;
+            tab._sshConnecting = false;
+            tab._sshErrored = true;
+        }
+        TabManager.render();
+        TabManager.updateStatus();
+        if (typeof SFTP !== 'undefined' && SFTP.updateTarget) SFTP.updateTarget();
+        const token = (owner._sshRetryToken = typeof nextSshRetryToken === 'function'
+            ? nextSshRetryToken()
+            : ((owner._sshRetryToken || 0) + 1));
+        const paneAdopted = () => !!pane && !tab.splitRoot && !!retryTerm && tab.term === retryTerm;
+        const stillWanted = () => {
+            if (owner._sshRetryToken !== token) return false;
+            if (!TabManager.tabs.includes(tab) || TabManager._closingTabs.has(tab.id)) return false;
+            if (!pane) return !tab.splitRoot;
+            if (pane._closing) return false;
+            if (paneAdopted()) return (tab._sshRetryToken || 0) === token;
+            return TabManager.tabs.some(t => t.id === tab.id && getAllPanes(t).some(p => p.id === pane.id));
+        };
+        setTimeout(() => {
+            if (!stillWanted()) return;
+            _sshConnectWithCredentials(tab, paneAdopted() ? null : pane);
+        }, backoffMs);
+        return true;
+    }
+
     const msg = error || 'SSH connect failed';
     if (pane) {
         if (pane.term) {
@@ -937,10 +1018,11 @@ if (_sshAttempts) {
             _applySshConnecting(token, backendId);
             if (!_applySshConnected(token, backendId, meta)) _disposeUnclaimedSsh(backendId, token);
         } else if (kind === 'failed') {
-            // No-event failure paths (early validation, transport rejection):
-            // apply to the still-current owner at most once; the attempt
-            // record retires with this terminal state.
-            _applySshFailed(token, backendId, errText);
+            // Apply RPC-first or no-event failures through the unified state
+            // machine. Note: RPC rejections carry plain Error strings without
+            // structured `retryable: false`, relying on regex guards until typed
+            // IPC errors land.
+            _applySshFailure(token, backendId, errText, meta);
         }
         // 'cancelled': our own cancel already released everything; the
         // invocation exit is silent by design.
@@ -948,163 +1030,14 @@ if (_sshAttempts) {
 }
 
 // ── IPC: SSH error ──
-ipcRenderer.on('ssh-error', (event, { tabId, rendererId, attemptId, error, retryable }) => {
-    // Backend identity first (see _findSessionOwner): a delayed error must
-    // reach the session's current owner, never a wrapper that merely shares
-    // a display address with a different live session.
-    const hit = _findSessionOwner(tabId, attemptId);
-    const tab = hit ? hit.tab : null;
-    const pane = hit ? hit.pane : null;
-    // Stale-generation failures (the owner replaced/cancelled this attempt)
-    // surface nothing: the toast would describe a connection the user
-    // explicitly discarded, not the pending replacement.
-    if (!tab) {
-        if (_sshAttempts && attemptId ? _sshAttempts.finalState(attemptId) == null : true) showToast('[SSH] ' + error, true);
-        _disposeUnclaimedSsh(tabId, attemptId);
-        return;
+ipcRenderer.on('ssh-error', (event, { tabId, rendererId, attemptId, error, retryable } = {}) => {
+    if (!_applySshFailure(attemptId, tabId, error, { retryable })) {
+        // Stale-generation or already-applied RPC-first failures: avoid
+        // surfacing a duplicate toast or re-disposing an already failed attempt.
+        const finalState = (_sshAttempts && attemptId) ? _sshAttempts.finalState(attemptId) : null;
+        if (finalState == null) showToast('[SSH] ' + error, true);
+        if (finalState !== 'failed') _disposeUnclaimedSsh(tabId, attemptId);
     }
-    // Classify transient errors from the russh error text (timeout / connection dropped / key exchange failure)
-    // and auto-retry only those; deterministic errors like auth failure or unknown host key are not retried.
-    // The old regex /handshake|lost before/ was written for Electron ssh2 errors; regular russh errors never matched it, so transient failures were never retried
-    // Handshake-class failures include the bare russh "Disconnected" that
-    // strict sshd configs (MaxStartups-style random early drop, fail2ban)
-    // produce while several connections arrive close together — retry with
-    // backoff rides out the server-side drop instead of surfacing it.
-    // Windows io errors localize on non-English locales, so the WSA codes are
-    // matched directly: 10050 netdown / 10051 netunreach / 10053 aborted /
-    // 10054 reset / 10060 timeout / 10061 refused.
-    // Deterministic host-key verification failures (explicit retryable === false
-    // or the structured host-key prefix) must never enter handshake auto-retry,
-    // even if a hostname, profile path, or OS IO error contains words like
-    // "network", "eof", or "timeout".
-    const isHandshakeErr = retryable !== false
-        && !/^SSH host key verification\b/i.test(error || '')
-        && /timeout|timed out|connection (aborted|closed|refused|reset)|key exchange|network|eof|tcp\/handshake.*disconnected|os error 100(50|51|53|54|60|61)/i.test(error);
-    // The handshake retry budget (count + supersede token) belongs to the
-    // wrapper that owns the failing session: a split pane, or the tab for a
-    // non-split session. A shared tab-level budget let one pane's failure
-    // silently cancel a sibling's pending retry and let a sibling's success
-    // re-arm a still-failing pane.
-    const owner = pane || tab;
-    const retryCount = (owner._sshRetried || 0);
-    if (isHandshakeErr && retryCount < 3) {
-        // The failed attempt's UI side is terminal from here on (the retry
-        // line below is its own presentation); the shared failure applier is
-        // not used on this branch.
-        if (_sshAttempts && attemptId) _sshAttempts.finishUi(attemptId, 'failed');
-        owner._sshRetried = retryCount + 1;
-        const backoffMs = [2000, 5000, 10000][Math.min(retryCount, 2)];
-        // Keep the terminal mounted through automatic retries: write the
-        // status line into the existing xterm instead of disposing it. The
-        // old flow (dispose term + remove wrap) blanked the tab's whole
-        // display area for the entire backoff window and churned a fresh
-        // WebGL stack per attempt. Content accumulates so the user sees the
-        // full retry trail; a manual reconnect (reconnectTab) still honors
-        // clearOnConnect for a clean slate.
-        const retryTerm = pane ? pane.term : tab.term;
-        if (retryTerm) _writeTerm(retryTerm, `\r\n\x1b[33m[SSH] handshake dropped, retrying in ${Math.round(backoffMs / 1000)}s (${owner._sshRetried}/3)...\x1b[0m\r\n`);
-        if (pane) {
-            if (pane.tabId) {
-                // The retry REPLACES the failed generation: cancel its
-                // attempt by identity (backend id + token) — never a display
-                // address — and release its queue slot.
-                _cancelSshAttemptOf(pane, pane.tabId, 'ssh-disconnect');
-                if (typeof _cleanupBackendSessionState === 'function') _cleanupBackendSessionState(pane.tabId);
-                else {
-                    delete ptyBuffers[pane.tabId];
-                    if (typeof clearAlternateScreen === 'function') clearAlternateScreen(pane.tabId);
-                    globalThis.__win32Input?.clearGated?.(pane.tabId);
-                }
-                // Reset the caret filter explicitly: the ssh-disconnected
-                // event lookup happens after pane.tabId is nulled and would
-                // miss, leaving a filter stuck mid-sync-block on the KEPT
-                // term to swallow the reconnect's fresh output.
-                delete pane._caretFilter;
-            }
-            pane.tabId = null;
-            // The source session is known dead: pending input (e.g. an
-            // in-flight right-click paste) must be cancelled, not delivered.
-            pane._sessionFailed = true;
-            pane._sshConnecting = false;
-            pane._sshErrored = true;
-            _updatePaneDot(pane, false);
-            _aggregateSplitConnected(tab);
-        } else {
-            if (tab.tabId) {
-                _cancelSshAttemptOf(tab, tab.tabId, 'ssh-disconnect'); // same identity-exact discard
-                if (typeof _cleanupBackendSessionState === 'function') _cleanupBackendSessionState(tab.tabId);
-                else {
-                    delete ptyBuffers[tab.tabId];
-                    if (typeof clearAlternateScreen === 'function') clearAlternateScreen(tab.tabId);
-                    globalThis.__win32Input?.clearGated?.(tab.tabId);
-                }
-                delete tab._caretFilter; // same as the pane branch above
-                // The retry keeps the terminal, including its screen capture gate.
-            }
-            tab.tabId = null;
-            tab._sessionFailed = true; // same liveness marker as the pane branch
-            tab._sshConnecting = false;
-            tab._sshErrored = true;
-        }
-        // Keep the reconnect notice armed across the whole automatic retry
-        // chain: a retry that eventually succeeds must toast "reconnected",
-        // not "connected". Only a terminal failure (_applySshFailed) or a
-        // user-visible disconnect clears the flag.
-        TabManager.render();
-        TabManager.updateStatus();
-        // The discarded session no longer backs an SSH target: drop the dock
-        // binding and the bar button until the retry reconnects
-        if (typeof SFTP !== 'undefined' && SFTP.updateTarget) SFTP.updateTarget();
-        // A manual reconnect (reconnectTab / clicking a down tab) or a tab
-        // split supersedes this scheduled retry via a globally monotonic token,
-        // so adopting a pane's token onto the tab during collapse can never
-        // collide with an older tab token. Pane liveness is checked separately
-        // — closing the pane (not the tab) during the backoff must not spawn a
-        // backend for a dead pane.
-        const token = (owner._sshRetryToken = typeof nextSshRetryToken === 'function'
-            ? nextSshRetryToken()
-            : ((owner._sshRetryToken || 0) + 1));
-        // A split collapse during the backoff adopts the failed pane back
-        // into the tab (_exitSplit: tab.term = pane.term, splitRoot = null) —
-        // the pane leaves the tree, yet its session is still owed this retry.
-        // Term identity detects the adoption (a destroyed pane's terminal
-        // never matches the adopted one); extract and cross-tab drag cannot
-        // race this — both require pane.tabId, which the retry branch above
-        // already cleared.
-        const paneAdopted = () => !!pane && !tab.splitRoot && !!retryTerm && tab.term === retryTerm;
-        // Committed-to-close is dead even while the object is still in the
-        // tree: closeTab/_closePane leave their target in place for the
-        // staggered doRemove fade, which can outlive the backoff. Firing for
-        // such a tab/pane would start an orphan SSH handshake the teardown
-        // must then dispose (same guard as the reconnectTab/_reconnectPane
-        // fire-time checks).
-        const stillWanted = () => {
-            if (owner._sshRetryToken !== token) return false;
-            if (!TabManager.tabs.includes(tab) || TabManager._closingTabs.has(tab.id)) return false;
-            // A tab-level failure is only retried while the tab still owns a
-            // tab-level terminal. Splitting the tab moves that session into a
-            // pane, so connecting the tab would spawn a second backend for it
-            // and the connected transition would then dispose the newcomer.
-            if (!pane) return !tab.splitRoot;
-            if (pane._closing) return false;
-            // An adopted pane's session now lives on the tab: adoptPaneFieldsIntoTab
-            // copied this pane's globally unique token onto tab._sshRetryToken, so
-            // only a later tab-level reconnect can supersede it.
-            if (paneAdopted()) return (tab._sshRetryToken || 0) === token;
-            return TabManager.tabs.some(t => t.id === tab.id && getAllPanes(t).some(p => p.id === pane.id));
-        };
-        setTimeout(() => {
-            if (!stillWanted()) return; // superseded / tab or pane closed
-            // The retry is a NEW attempt identity (the old one was cancelled
-            // explicitly above — no implicit supersede). An adopted pane's
-            // wrapper is dead — its session fields moved onto the tab with the
-            // terminal, so the retry connects the tab instead.
-            _sshConnectWithCredentials(tab, paneAdopted() ? null : pane);
-        }, backoffMs);
-        return;
-    }
-    // Deterministic failure: the shared, once-guarded application.
-    _applySshFailed(attemptId, tabId, error);
 });
 
 // ── IPC: SSH disconnected ──

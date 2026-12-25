@@ -13,9 +13,12 @@ const flush = () => new Promise(r => setImmediate(r));
 
 function seed(profile) {
     const ctx = loadVm();
-    ctx.TabManager.sshProfiles = [profile];
-    const tab = wiredTab(ctx, 't1', 'ssh_1', '');
-    tab.sshProfileId = profile.id;
+    const withEndpoint = { host: 'h1', port: 22, username: 'u1', ...profile };
+    ctx.TabManager.sshProfiles = [withEndpoint];
+    const tab = wiredTab(ctx, 't1', 'ssh_1', '', {
+        type: 'ssh', host: withEndpoint.host, port: withEndpoint.port, user: withEndpoint.username,
+    });
+    tab.sshProfileId = withEndpoint.id;
     return { ctx, tab };
 }
 
@@ -163,13 +166,18 @@ test('C5: an unchanged reply leaves memory alone, and a rejected call stays sile
 test('C5: a split pane migrates its own profile, not the tab profile', async () => {
     const ctx = loadVm();
     ctx.TabManager.sshProfiles = [
-        { id: 'tab-profile', encryptedPassword: 'dGFi', privateKeyPath: '' },
-        { id: 'pane-profile', encryptedPassword: 'cGFuZQ==', privateKeyPath: '' },
+        { id: 'tab-profile', host: 'h-tab', port: 22, username: 'u-tab', encryptedPassword: 'dGFi', privateKeyPath: '' },
+        { id: 'pane-profile', host: 'h-pane', port: 22, username: 'u-pane', encryptedPassword: 'cGFuZQ==', privateKeyPath: '' },
     ];
-    const tab = wiredTab(ctx, 't1', 'ssh_1', '');
+    const tab = wiredTab(ctx, 't1', 'ssh_1', '', {
+        type: 'ssh', host: 'h-tab', port: 22, user: 'u-tab',
+    });
     tab.sshProfileId = 'tab-profile';
     ctx.TabManager.addPaneRelativeTo(tab, 'b');
     const pane = ctx.getAllPanes(tab)[1];
+    pane._sshHost = 'h-pane';
+    pane._sshPort = 22;
+    pane._sshUser = 'u-pane';
     pane._sshProfileId = 'pane-profile';
     const calls = [];
     ctx.ipcRenderer.invoke = (cmd, payload) => {
@@ -284,10 +292,12 @@ test('C5: background auth upgrade serializes through _serializeSSHProfileOp with
     const sshSrc = readFileSync(new URL('../src/renderer/ssh.js', import.meta.url), 'utf8');
     vm.runInContext(sshSrc, ctx, { filename: 'ssh.js' });
 
-    const p1 = { id: 'p1', name: 'one', host: 'h1', encryptedPassword: 'bGVnYWN5', privateKeyPath: '' };
-    const p2 = { id: 'p2', name: 'two', host: 'h2', encryptedPassword: 'dpapi:p2', privateKeyPath: '' };
+    const p1 = { id: 'p1', name: 'one', host: 'h1', username: 'u1', encryptedPassword: 'bGVnYWN5', privateKeyPath: '' };
+    const p2 = { id: 'p2', name: 'two', host: 'h2', username: 'u2', encryptedPassword: 'dpapi:p2', privateKeyPath: '' };
     ctx.TabManager.sshProfiles = [p1, p2];
-    const tab = wiredTab(ctx, 't1', 'ssh_1', '');
+    const tab = wiredTab(ctx, 't1', 'ssh_1', '', {
+        type: 'ssh', host: 'h1', port: 22, user: 'u1',
+    });
     tab.sshProfileId = 'p1';
 
     const order = [];

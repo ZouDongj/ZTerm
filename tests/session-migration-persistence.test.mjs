@@ -352,7 +352,7 @@ async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate =
     vm.runInContext(source('restore-content.js'), ctx);
     ctx._settingsConfig.restoreLocalContent = true;
     ctx.applyHighlight = data => data;
-    ctx.TabManager.sshProfiles = [{ id: 'synthetic-profile', clearOnConnect }];
+    ctx.TabManager.sshProfiles = [{ id: 'synthetic-profile', host: 'synthetic.example', port: 22, username: 'synthetic', clearOnConnect }];
     const identity = { type: 'ssh', host: 'synthetic.example', user: 'synthetic', sshProfileId: 'synthetic-profile' };
     let tab, owner, sibling;
     if (split) {
