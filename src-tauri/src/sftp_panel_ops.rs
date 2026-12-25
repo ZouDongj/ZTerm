@@ -77,7 +77,7 @@ pub fn mutation_outcome_payload(
 ) -> Result<(bool, serde_json::Value), String> {
     match outcome {
         SftpOpOutcome::Done(_, rebuilt) => Ok((rebuilt, serde_json::json!({ "ok": true }))),
-        SftpOpOutcome::Uncertain { message, .. } => Ok((
+        SftpOpOutcome::Uncertain(message) => Ok((
             false,
             serde_json::json!({ "error": message, "uncertain": true }),
         )),
@@ -91,32 +91,25 @@ pub fn mutation_outcome_payload(
 pub enum SftpOpOutcome<T> {
     Done(T, bool),
     Failed(String),
-    Uncertain { message: String, rebuilt: bool },
+    Uncertain(String),
     NoChannel(String),
 }
 
 /// Format an explicit uncertainty error when a mutation fails after leaving the
 /// client (`Timeout`, I/O error, or dropped channel mid-flight).
-pub fn format_uncertain_mutation_error(
-    op_name: &str,
-    first_err: &str,
-    reopen_err: Option<&str>,
-) -> String {
-    let base = format!(
+pub fn format_uncertain_mutation_error(op_name: &str, first_err: &str) -> String {
+    format!(
         "{op_name} outcome uncertain (request may already have reached the remote server): {first_err}"
-    );
-    match reopen_err {
-        Some(err) if !err.trim().is_empty() => format!("{base}; rebuild failed: {err}"),
-        _ => base,
-    }
+    )
 }
 
 /// Run an SFTP operation against `cached`, rebuilding the channel once when it
 /// fails at the transport level. Reads always retry once on the rebuilt channel;
-/// mutations retry ONLY when `provably_unsent` holds, otherwise returning
-/// `SftpOpOutcome::Uncertain` after evicting and best-effort reopening the channel.
-/// Any dead `cached` or `fresh` channel observed at transport failure is passed
-/// to `evict` so callers never leave a dead channel cached.
+/// mutations retry ONLY when `provably_unsent` holds, otherwise immediately
+/// evicting `cached` and returning `SftpOpOutcome::Uncertain` without waiting
+/// on an extra `reopen` round-trip (the next operation reopens lazily). Any
+/// dead `cached` or `fresh` channel observed at transport failure is passed to
+/// `evict` so callers never leave a dead channel cached.
 pub async fn run_sftp_op_with_rebuild<T, F, Fut, R, RFut>(
     kind: SftpOpKind,
     op_name: &str,
@@ -142,20 +135,7 @@ where
     evict(&cached);
 
     if kind == SftpOpKind::Mutate && !first.provably_unsent {
-        return match reopen().await {
-            Ok(_) => SftpOpOutcome::Uncertain {
-                message: format_uncertain_mutation_error(op_name, &first.message, None),
-                rebuilt: true,
-            },
-            Err(reopen_err) => SftpOpOutcome::Uncertain {
-                message: format_uncertain_mutation_error(
-                    op_name,
-                    &first.message,
-                    Some(&reopen_err),
-                ),
-                rebuilt: false,
-            },
-        };
+        return SftpOpOutcome::Uncertain(format_uncertain_mutation_error(op_name, &first.message));
     }
 
     let fresh = match reopen().await {
@@ -169,10 +149,7 @@ where
                 evict(&fresh);
             }
             if kind == SftpOpKind::Mutate && e.channel_dead && !e.provably_unsent {
-                SftpOpOutcome::Uncertain {
-                    message: format_uncertain_mutation_error(op_name, &e.message, None),
-                    rebuilt: false,
-                }
+                SftpOpOutcome::Uncertain(format_uncertain_mutation_error(op_name, &e.message))
             } else {
                 SftpOpOutcome::Failed(e.message)
             }
@@ -246,7 +223,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mutate_timeout_evicts_reopens_and_never_replays() {
+    async fn mutate_timeout_evicts_and_returns_uncertain_without_reopen_or_replay() {
         let cached = dummy_session().await;
         let fresh = dummy_session().await;
         let calls = Arc::new(AtomicUsize::new(0));
@@ -282,15 +259,18 @@ mod tests {
         .await;
 
         assert!(evicted.load(Ordering::SeqCst));
-        assert_eq!(reopens.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            reopens.load(Ordering::SeqCst),
+            0,
+            "must return Uncertain without blocking on reopen"
+        );
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
             "mutation must never replay after Timeout"
         );
         match outcome {
-            SftpOpOutcome::Uncertain { message, rebuilt } => {
-                assert!(rebuilt);
+            SftpOpOutcome::Uncertain(message) => {
                 assert!(message.contains("remove"));
                 assert!(message.contains("Timeout"));
             }
@@ -299,7 +279,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mutate_ambiguous_post_send_errors_return_uncertain_without_replay() {
+    async fn mutate_ambiguous_post_send_errors_return_uncertain_without_reopen_or_replay() {
         for err in [
             SftpError::IO("unexpected eof".into()),
             SftpError::UnexpectedBehavior("sender dropped".into()),
@@ -307,14 +287,22 @@ mod tests {
             let cached = dummy_session().await;
             let fresh = dummy_session().await;
             let calls = Arc::new(AtomicUsize::new(0));
+            let evicted = Arc::new(AtomicBool::new(false));
+            let reopens = Arc::new(AtomicUsize::new(0));
             let outcome = run_sftp_op_with_rebuild(
                 SftpOpKind::Mutate,
                 "rename",
                 cached,
-                |_| {},
-                || {
+                |_| {
+                    evicted.store(true, Ordering::SeqCst);
+                },
+                {
+                    let reopens = reopens.clone();
                     let fresh = fresh.clone();
-                    async move { Ok::<_, String>(fresh) }
+                    move || async move {
+                        reopens.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, String>(fresh)
+                    }
                 },
                 {
                     let calls = calls.clone();
@@ -329,48 +317,10 @@ mod tests {
                 },
             )
             .await;
+            assert!(evicted.load(Ordering::SeqCst));
+            assert_eq!(reopens.load(Ordering::SeqCst), 0);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
-            assert!(matches!(
-                outcome,
-                SftpOpOutcome::Uncertain { rebuilt: true, .. }
-            ));
-        }
-    }
-
-    #[tokio::test]
-    async fn mutate_timeout_when_reopen_fails_still_reports_uncertain() {
-        let cached = dummy_session().await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let evicted = Arc::new(AtomicBool::new(false));
-        let outcome = run_sftp_op_with_rebuild(
-            SftpOpKind::Mutate,
-            "mkdir",
-            cached,
-            |_| {
-                evicted.store(true, Ordering::SeqCst);
-            },
-            || async { Err("subsystem closed".to_string()) },
-            {
-                let calls = calls.clone();
-                move |_| {
-                    let calls = calls.clone();
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        Err::<(), _>(SftpOpFailure::sftp(SftpError::Timeout))
-                    }
-                }
-            },
-        )
-        .await;
-
-        assert!(evicted.load(Ordering::SeqCst));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        match outcome {
-            SftpOpOutcome::Uncertain { message, rebuilt } => {
-                assert!(!rebuilt);
-                assert!(message.contains("subsystem closed"));
-            }
-            other => panic!("expected Uncertain with rebuilt=false, got {other:?}"),
+            assert!(matches!(outcome, SftpOpOutcome::Uncertain(_)));
         }
     }
 
@@ -412,7 +362,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // If the first transmission on the rebuilt channel then times out,
-        // evict the fresh dead channel too and return Uncertain with rebuilt=false.
+        // evict the fresh dead channel too and return Uncertain.
         let fresh_retry = dummy_session().await;
         let retry_calls = Arc::new(AtomicUsize::new(0));
         let evicted_ptrs = std::sync::Mutex::new(Vec::<usize>::new());
@@ -459,13 +409,11 @@ mod tests {
             ]
         );
         match outcome_retry_timeout {
-            SftpOpOutcome::Uncertain { message, rebuilt } => {
-                assert!(!rebuilt);
+            SftpOpOutcome::Uncertain(message) => {
                 assert!(message.contains("remove"));
                 assert!(message.contains("Timeout"));
-                assert!(!message.contains("rebuild failed:"));
             }
-            other => panic!("expected Uncertain with rebuilt=false, got {other:?}"),
+            other => panic!("expected Uncertain, got {other:?}"),
         }
     }
 
@@ -553,11 +501,7 @@ mod tests {
         assert_eq!(payload_done, serde_json::json!({ "ok": true }));
 
         let (emit_uncertain, payload_uncertain) =
-            mutation_outcome_payload(SftpOpOutcome::Uncertain {
-                message: "remove uncertain".into(),
-                rebuilt: true,
-            })
-            .unwrap();
+            mutation_outcome_payload(SftpOpOutcome::Uncertain("remove uncertain".into())).unwrap();
         assert!(!emit_uncertain);
         assert_eq!(
             payload_uncertain,

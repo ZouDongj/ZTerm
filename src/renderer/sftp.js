@@ -1043,16 +1043,16 @@ const SFTP = {
                 if (info) this._clearOwnerReconnectPath(info.owner, failedPath);
             }
         }
-        const suppressToast = !!(opts && opts.suppressErrorToast);
+        const failToast = (opts && typeof opts.failToast === 'string' && opts.failToast) ? opts.failToast : null;
         if (channelFailure && !this._sessionDead && this._isSubsystemRefusal(msg) && this._resolveLiveSshOwner(this._tabId)) {
             this._files = [];
             this._listed = false;
-            if (!suppressToast) showToast(SFTP_SUBSYSTEM_UNAVAILABLE_TOAST, true);
+            showToast(failToast || SFTP_SUBSYSTEM_UNAVAILABLE_TOAST, true);
             this._renderSubsystemError(this._tabId, this._viewEpoch, seq);
             return;
         }
         if (channelFailure && !this._sessionDead && this._isSubsystemTimeout(msg)) {
-            if (!suppressToast) showToast(SFTP_UNRESPONSIVE_MESSAGE, true);
+            showToast(failToast || SFTP_UNRESPONSIVE_MESSAGE, true);
             if (!this._listed) {
                 document.getElementById('sftp-body').innerHTML = `<div class="sftp-empty">${SFTP_UNRESPONSIVE_MESSAGE}</div>`;
             } else {
@@ -1060,7 +1060,7 @@ const SFTP = {
             }
             return;
         }
-        if (!suppressToast) showToast('无法访问: ' + msg, true);
+        showToast(failToast || ('无法访问: ' + msg), true);
         if (!this._listed) {
             document.getElementById('sftp-body').innerHTML = '<div class="sftp-empty">加载失败</div>';
         } else {
@@ -2086,11 +2086,12 @@ const SFTP = {
     },
 
     async _handleMutationUncertain(opLabel, errorMsg, sameView) {
+        if (errorMsg) console.warn('[sftp] mutation outcome uncertain:', opLabel, errorMsg);
         const canRefresh = !!(sameView && this.isOpen && this._listed && !this._viewReq && !this._sessionDead);
         const actionHint = canRefresh ? '正在刷新核对' : '请刷新核对远端状态';
-        showToast(`${opLabel}状态未确认（可能已在远端生效），${actionHint}: ${errorMsg || '连接超时或中断'}`, true);
+        showToast(`${opLabel}状态未确认（可能已在远端生效），${actionHint}`, true);
         if (canRefresh) {
-            await this.refresh({ suppressErrorToast: true });
+            await this.refresh({ failToast: `${opLabel}状态未确认，刷新核对失败，当前列表可能不是最新` });
         }
     },
 

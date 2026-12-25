@@ -11,6 +11,9 @@ async function loadMenuVm() {
     const vmx = await loadSftpVm();
     vm.runInContext(CONTEXT_MENU_SRC, vmx.ctx, { filename: 'context-menu.js' });
     vmx.ctx.ContextMenu = vm.runInContext('ContextMenu', vmx.ctx);
+    const warnings = [];
+    vmx.ctx.console.warn = (...args) => warnings.push(args.map(a => String(a)).join(' '));
+    vmx.warnings = warnings;
     return vmx;
 }
 
@@ -71,10 +74,10 @@ async function triggerMkdirUncertainSetup(vmx, dirName = 'newdir') {
     return call;
 }
 
-test('sftp-remove (file and directory) uncertain result warns and refreshes read-only in same view', async () => {
-    for (const [entryName, isDir, labelRe] of [
-        ['target.txt', false, /删除文件状态未确认.*正在刷新核对/],
-        ['subdir', true, /删除目录状态未确认.*正在刷新核对/],
+test('sftp-remove (file and directory) uncertain result warns in concise Chinese, logs detail, and refreshes read-only in same view', async () => {
+    for (const [entryName, isDir, label] of [
+        ['target.txt', false, '删除文件'],
+        ['subdir', true, '删除目录'],
     ]) {
         const vmx = await loadMenuVm();
         await openOn(vmx, 'sessA', '/srv/app', [F('keep.txt'), F(entryName, isDir)]);
@@ -102,12 +105,14 @@ test('sftp-remove (file and directory) uncertain result warns and refreshes read
 
         assert.equal(vmx.toasts.length, 1);
         assert.equal(vmx.toasts[0].isErr, true);
-        assert.match(vmx.toasts[0].msg, labelRe);
+        assert.equal(vmx.toasts[0].msg, `${label}状态未确认（可能已在远端生效），正在刷新核对`);
+        assert.ok(!vmx.toasts[0].msg.includes('Timeout'), 'English technical error stays out of toast');
+        assert.ok(vmx.warnings.some(w => w.includes('Timeout')), 'technical error logged via console.warn');
         assert.deepEqual(vmx.SFTP._files.map(f => f.name), ['keep.txt']);
     }
 });
 
-test('sftp-rename uncertain result warns user and triggers read-only refresh', async () => {
+test('sftp-rename uncertain result warns in Chinese, logs English error, and triggers read-only refresh', async () => {
     const vmx = await loadMenuVm();
     await openOn(vmx, 'sessA', '/srv/app', [F('old.txt')]);
 
@@ -133,11 +138,12 @@ test('sftp-rename uncertain result warns user and triggers read-only refresh', a
 
     assert.equal(vmx.toasts.length, 1);
     assert.equal(vmx.toasts[0].isErr, true);
-    assert.match(vmx.toasts[0].msg, /重命名状态未确认.*正在刷新核对/);
+    assert.equal(vmx.toasts[0].msg, '重命名状态未确认（可能已在远端生效），正在刷新核对');
+    assert.ok(vmx.warnings.some(w => w.includes('rename outcome uncertain')));
     assert.deepEqual(vmx.SFTP._files.map(f => f.name), ['new.txt']);
 });
 
-test('sftp-mkdir uncertain result warns user and triggers read-only refresh', async () => {
+test('sftp-mkdir uncertain result warns in Chinese and triggers read-only refresh', async () => {
     const vmx = await loadMenuVm();
     await openOn(vmx, 'sessA', '/srv/app', []);
 
@@ -153,7 +159,8 @@ test('sftp-mkdir uncertain result warns user and triggers read-only refresh', as
 
     assert.equal(vmx.toasts.length, 1);
     assert.equal(vmx.toasts[0].isErr, true);
-    assert.match(vmx.toasts[0].msg, /创建目录状态未确认.*正在刷新核对/);
+    assert.equal(vmx.toasts[0].msg, '创建目录状态未确认（可能已在远端生效），正在刷新核对');
+    assert.ok(vmx.warnings.some(w => w.includes('mkdir outcome uncertain')));
     assert.deepEqual(vmx.SFTP._files.map(f => f.name), ['newdir']);
 });
 
@@ -215,7 +222,7 @@ test('uncertain mutation skips refresh and shows manual-refresh hint when path c
         await vmx.drain();
         assert.equal(vmx.of('sftp-readdir').length, 0);
         assert.equal(vmx.of('sftp-open').length, 1);
-        assert.match(vmx.toasts[0].msg, /请刷新核对远端状态/);
+        assert.equal(vmx.toasts[0].msg, '创建目录状态未确认（可能已在远端生效），请刷新核对远端状态');
     }
 
     // 2. Panel closed while in flight
@@ -227,7 +234,7 @@ test('uncertain mutation skips refresh and shows manual-refresh hint when path c
         vmx.settle(mkdirCall, { error: 'Timeout', uncertain: true });
         await vmx.drain();
         assert.equal(vmx.of('sftp-readdir').length, 0);
-        assert.match(vmx.toasts[0].msg, /请刷新核对远端状态/);
+        assert.equal(vmx.toasts[0].msg, '创建目录状态未确认（可能已在远端生效），请刷新核对远端状态');
     }
 
     // 3. Tab/session switched while in flight
@@ -244,7 +251,7 @@ test('uncertain mutation skips refresh and shows manual-refresh hint when path c
         vmx.settle(mkdirCall, { error: 'Timeout', uncertain: true });
         await vmx.drain();
         assert.equal(vmx.of('sftp-readdir').length, 0);
-        assert.match(vmx.toasts[0].msg, /请刷新核对远端状态/);
+        assert.equal(vmx.toasts[0].msg, '创建目录状态未确认（可能已在远端生效），请刷新核对远端状态');
     }
 });
 
@@ -262,7 +269,7 @@ test('uncertain mutation skips refresh on in-flight view request, unlisted state
         vmx.settle(mkdirCall, { error: 'Timeout', uncertain: true });
         await vmx.drain();
         assert.equal(vmx.of('sftp-readdir').length, 1, 'no extra refresh while _viewReq is unsettled');
-        assert.match(vmx.toasts[0].msg, /请刷新核对远端状态/);
+        assert.equal(vmx.toasts[0].msg, '创建目录状态未确认（可能已在远端生效），请刷新核对远端状态');
 
         vmx.settle(navReaddir, { files: [] });
         await vmx.drain();
@@ -289,7 +296,7 @@ test('uncertain mutation skips refresh on in-flight view request, unlisted state
         assert.equal(vmx.of('sftp-readdir').length, 1, 'must not call extra sftp-readdir when _listed is false');
         assert.ok(vmx.els.body.children.some(c => c.classList && c.classList.contains('sftp-error-state')), 'subsystem error UI must remain intact');
         assert.equal(vmx.toasts.length, toastCountBefore + 1);
-        assert.match(vmx.toasts.at(-1).msg, /请刷新核对远端状态/);
+        assert.equal(vmx.toasts.at(-1).msg, '创建目录状态未确认（可能已在远端生效），请刷新核对远端状态');
     }
 
     // 3. Real ssh-disconnect-reason marks session dead while mutation is in flight
@@ -305,24 +312,29 @@ test('uncertain mutation skips refresh on in-flight view request, unlisted state
         vmx.settle(mkdirCall, { error: 'Timeout', uncertain: true });
         await vmx.drain();
         assert.equal(vmx.of('sftp-readdir').length, 0);
-        assert.match(vmx.toasts[0].msg, /请刷新核对远端状态/);
+        assert.equal(vmx.toasts[0].msg, '创建目录状态未确认（可能已在远端生效），请刷新核对远端状态');
     }
 });
 
-test('follow-up refresh failures after uncertain mutation preserve warning toast across rejection, subsystem refusal, and JSON error', async () => {
+test('follow-up refresh failure emits combined uncertain+refresh-failed warning toast across rejection, subsystem refusal, timeout, and JSON error', async () => {
+    const refreshFailToast = '创建目录状态未确认，刷新核对失败，当前列表可能不是最新';
+    const expectedFirstToast = '创建目录状态未确认（可能已在远端生效），正在刷新核对';
+
     // 1. Generic invoke rejection (reopen failed / NoChannel)
     {
         const vmx = await loadMenuVm();
         await openOn(vmx, 'sessA', '/srv/app', [F('existing.txt')]);
         const mkdirCall = await triggerMkdirUncertainSetup(vmx, 'd1');
-        vmx.settle(mkdirCall, { error: 'Timeout; rebuild failed: SFTP closed', uncertain: true });
+        vmx.settle(mkdirCall, { error: 'Timeout', uncertain: true });
         await vmx.drain();
 
         vmx.fail(vmx.pending('sftp-readdir')[0], new Error('SFTP closed'));
         await vmx.drain();
 
-        assert.equal(vmx.toasts.length, 1, 'refresh rejection must not overwrite warning toast');
-        assert.match(vmx.toasts[0].msg, /创建目录状态未确认.*正在刷新核对/);
+        assert.equal(vmx.toasts.length, 2);
+        assert.equal(vmx.toasts[0].msg, expectedFirstToast);
+        assert.equal(vmx.toasts[1].isErr, true);
+        assert.equal(vmx.toasts[1].msg, refreshFailToast);
         assert.ok(!String(vmx.els.body.innerHTML).includes('加载中…'), 'DOM error listing restored, not stuck loading');
     }
 
@@ -337,12 +349,15 @@ test('follow-up refresh failures after uncertain mutation preserve warning toast
         vmx.fail(vmx.pending('sftp-readdir')[0], new Error('SFTP subsystem not enabled on the server: the server rejected the "sftp" subsystem request'));
         await vmx.drain();
 
-        assert.equal(vmx.toasts.length, 1, 'subsystem refusal must not overwrite uncertain toast');
-        assert.match(vmx.toasts[0].msg, /创建目录状态未确认.*正在刷新核对/);
+        assert.equal(vmx.toasts.length, 2);
+        assert.equal(vmx.toasts[0].msg, expectedFirstToast);
+        assert.equal(vmx.toasts[1].isErr, true);
+        assert.equal(vmx.toasts[1].msg, refreshFailToast);
+        assert.ok(vmx.els.body.children.some(c => c.classList && c.classList.contains('sftp-error-state')));
         assert.ok(!String(vmx.els.body.innerHTML).includes('加载中…'));
     }
 
-    // 3. Structured JSON { error } on follow-up refresh
+    // 3. 10s subsystem timeout on follow-up refresh -> old listing re-rendered AND explicit combined warning shown
     {
         const vmx = await loadMenuVm();
         await openOn(vmx, 'sessA', '/srv/app', [F('existing.txt')]);
@@ -350,11 +365,32 @@ test('follow-up refresh failures after uncertain mutation preserve warning toast
         vmx.settle(mkdirCall, { error: 'Timeout', uncertain: true });
         await vmx.drain();
 
+        vmx.fail(vmx.pending('sftp-readdir')[0], new Error('SFTP subsystem not enabled on the server: no reply to the subsystem request within 10s'));
+        await vmx.drain();
+
+        assert.equal(vmx.toasts.length, 2);
+        assert.equal(vmx.toasts[0].msg, expectedFirstToast);
+        assert.equal(vmx.toasts[1].isErr, true);
+        assert.equal(vmx.toasts[1].msg, refreshFailToast);
+        assert.ok(entryRow(vmx, 'existing.txt'), 'previous listing restored cleanly');
+        assert.ok(!String(vmx.els.body.innerHTML).includes('加载中…'));
+    }
+
+    // 4. Structured JSON { error } on follow-up refresh
+    {
+        const vmx = await loadMenuVm();
+        await openOn(vmx, 'sessA', '/srv/app', [F('existing.txt')]);
+        const mkdirCall = await triggerMkdirUncertainSetup(vmx, 'd4');
+        vmx.settle(mkdirCall, { error: 'Timeout', uncertain: true });
+        await vmx.drain();
+
         vmx.settle(vmx.pending('sftp-readdir')[0], { error: 'Permission denied' });
         await vmx.drain();
 
-        assert.equal(vmx.toasts.length, 1, 'JSON error refresh failure must not overwrite uncertain toast');
-        assert.match(vmx.toasts[0].msg, /创建目录状态未确认.*正在刷新核对/);
+        assert.equal(vmx.toasts.length, 2);
+        assert.equal(vmx.toasts[0].msg, expectedFirstToast);
+        assert.equal(vmx.toasts[1].isErr, true);
+        assert.equal(vmx.toasts[1].msg, refreshFailToast);
         assert.ok(!String(vmx.els.body.innerHTML).includes('加载中…'));
     }
 });

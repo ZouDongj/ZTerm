@@ -8836,10 +8836,7 @@ pub async fn sftp_open(
             Ok(json!({ "path": path, "files": sftp_dir_files_json(entries) }))
         }
         SftpOpOutcome::Failed(m) => Ok(json!({ "error": m })),
-        SftpOpOutcome::Uncertain { message, rebuilt } => {
-            emit_sftp_channel_rebuilt(&app, tab_id, rebuilt);
-            Ok(json!({ "error": message }))
-        }
+        SftpOpOutcome::Uncertain(message) => Ok(json!({ "error": message })),
         SftpOpOutcome::NoChannel(m) => Err(m),
     }
 }
@@ -8868,10 +8865,7 @@ pub async fn sftp_readdir(
             Ok(json!({ "files": sftp_dir_files_json(entries) }))
         }
         SftpOpOutcome::Failed(m) => Ok(json!({ "error": m })),
-        SftpOpOutcome::Uncertain { message, rebuilt } => {
-            emit_sftp_channel_rebuilt(&app, tab_id, rebuilt);
-            Ok(json!({ "error": message }))
-        }
+        SftpOpOutcome::Uncertain(message) => Ok(json!({ "error": message })),
         SftpOpOutcome::NoChannel(m) => Err(m),
     }
 }
@@ -23453,7 +23447,6 @@ mod tests {
 
         let cached_slot: Arc<Mutex<Option<Arc<russh_sftp::client::SftpSession>>>> =
             Arc::new(Mutex::new(Some(Arc::new(sftp))));
-        let rebuilt_failures: Arc<Mutex<Option<SftpFailures>>> = Arc::new(Mutex::new(None));
         let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reopens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -23475,16 +23468,11 @@ mod tests {
             },
             || {
                 let reopens = reopens.clone();
-                let root = dir.clone();
-                let cached_slot = Arc::clone(&cached_slot);
-                let rebuilt_failures = Arc::clone(&rebuilt_failures);
                 async move {
                     reopens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let (s, f2) = test_sftp_session(root).await;
-                    let s = Arc::new(s);
-                    *rebuilt_failures.lock() = Some(f2);
-                    *cached_slot.lock() = Some(Arc::clone(&s));
-                    Ok::<_, String>(s)
+                    Err::<Arc<russh_sftp::client::SftpSession>, _>(
+                        "reopen must not block Uncertain return".into(),
+                    )
                 }
             },
             |s| async move { panel_remove_op(s, "target.txt".to_string(), false).await },
@@ -23495,22 +23483,15 @@ mod tests {
             .expect("recreate task timed out")
             .unwrap();
 
-        assert!(matches!(
-            outcome,
-            SftpOpOutcome::Uncertain { rebuilt: true, .. }
-        ));
+        assert!(matches!(outcome, SftpOpOutcome::Uncertain(_)));
         assert!(evicted.load(std::sync::atomic::Ordering::Relaxed));
-        assert_eq!(reopens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(cached_slot.lock().is_none());
+        assert_eq!(reopens.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(failures.remove_calls().len(), 1);
-        assert!(rebuilt_failures
-            .lock()
-            .as_ref()
-            .unwrap()
-            .remove_calls()
-            .is_empty());
         assert_eq!(std::fs::read(dir.join("target.txt")).unwrap(), b"recreated");
-        let rebuilt = cached_slot.lock().clone().unwrap();
-        let md = rebuilt.symlink_metadata("target.txt").await.unwrap();
+        // Follow-up refresh opens a new channel lazily via ensure_sftp.
+        let (lazy_reopened, _) = test_sftp_session(dir.clone()).await;
+        let md = lazy_reopened.symlink_metadata("target.txt").await.unwrap();
         assert!(!md.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -23525,7 +23506,8 @@ mod tests {
 
         let cached_slot: Arc<Mutex<Option<Arc<russh_sftp::client::SftpSession>>>> =
             Arc::new(Mutex::new(Some(Arc::new(sftp))));
-        let rebuilt_failures: Arc<Mutex<Option<SftpFailures>>> = Arc::new(Mutex::new(None));
+        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reopens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let failures_wait = failures.clone();
         let dir_recreate = dir.clone();
         let recreate_task = tokio::spawn(async move {
@@ -23538,17 +23520,15 @@ mod tests {
             SftpOpKind::Mutate,
             "rename",
             cached,
-            |_dead| *cached_slot.lock() = None,
+            |_dead| {
+                evicted.store(true, std::sync::atomic::Ordering::Relaxed);
+                *cached_slot.lock() = None;
+            },
             || {
-                let root = dir.clone();
-                let cached_slot = Arc::clone(&cached_slot);
-                let rebuilt_failures = Arc::clone(&rebuilt_failures);
+                let reopens = reopens.clone();
                 async move {
-                    let (s, f2) = test_sftp_session(root).await;
-                    let s = Arc::new(s);
-                    *rebuilt_failures.lock() = Some(f2);
-                    *cached_slot.lock() = Some(Arc::clone(&s));
-                    Ok::<_, String>(s)
+                    reopens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err::<Arc<russh_sftp::client::SftpSession>, _>("must not reopen".into())
                 }
             },
             |s| async move { panel_rename_op(s, "old.txt".into(), "new.txt".into()).await },
@@ -23559,24 +23539,18 @@ mod tests {
             .expect("recreate task timed out")
             .unwrap();
 
-        assert!(matches!(
-            outcome,
-            SftpOpOutcome::Uncertain { rebuilt: true, .. }
-        ));
+        assert!(matches!(outcome, SftpOpOutcome::Uncertain(_)));
+        assert!(evicted.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(cached_slot.lock().is_none());
+        assert_eq!(reopens.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(failures.rename_calls().len(), 1);
-        assert!(rebuilt_failures
-            .lock()
-            .as_ref()
-            .unwrap()
-            .rename_calls()
-            .is_empty());
         assert_eq!(std::fs::read(dir.join("new.txt")).unwrap(), b"v1");
         assert_eq!(std::fs::read(dir.join("old.txt")).unwrap(), b"v2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn sftp_mkdir_timeout_never_replays_when_channel_reopens() {
+    async fn sftp_mkdir_timeout_never_replays_without_blocking_on_reopen() {
         let dir = config_test_dir("sftp-mkdir-timeout-no-replay");
         let (sftp, failures) = test_sftp_session(dir.clone()).await;
         sftp.set_timeout(1);
@@ -23584,7 +23558,6 @@ mod tests {
 
         let cached_slot: Arc<Mutex<Option<Arc<russh_sftp::client::SftpSession>>>> =
             Arc::new(Mutex::new(Some(Arc::new(sftp))));
-        let rebuilt_failures: Arc<Mutex<Option<SftpFailures>>> = Arc::new(Mutex::new(None));
         let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reopens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cached = cached_slot.lock().clone().unwrap();
@@ -23598,68 +23571,21 @@ mod tests {
             },
             || {
                 let reopens = reopens.clone();
-                let root = dir.clone();
-                let cached_slot = Arc::clone(&cached_slot);
-                let rebuilt_failures = Arc::clone(&rebuilt_failures);
                 async move {
                     reopens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let (s, f2) = test_sftp_session(root).await;
-                    let s = Arc::new(s);
-                    *rebuilt_failures.lock() = Some(f2);
-                    *cached_slot.lock() = Some(Arc::clone(&s));
-                    Ok::<_, String>(s)
+                    Err::<Arc<russh_sftp::client::SftpSession>, _>("must not reopen".into())
                 }
             },
             |s| async move { panel_mkdir_op(s, "made_dir".into()).await },
         )
         .await;
 
-        assert!(matches!(
-            outcome,
-            SftpOpOutcome::Uncertain { rebuilt: true, .. }
-        ));
+        assert!(matches!(outcome, SftpOpOutcome::Uncertain(_)));
         assert!(evicted.load(std::sync::atomic::Ordering::Relaxed));
-        assert_eq!(reopens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(cached_slot.lock().is_none());
+        assert_eq!(reopens.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(failures.mkdir_calls(), vec!["made_dir".to_string()]);
-        assert!(rebuilt_failures
-            .lock()
-            .as_ref()
-            .unwrap()
-            .mkdir_calls()
-            .is_empty());
         assert!(dir.join("made_dir").is_dir());
-        assert!(cached_slot.lock().is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn sftp_mutate_timeout_when_reopen_fails_preserves_uncertain_outcome() {
-        let dir = config_test_dir("sftp-mutate-timeout-reopen-fail");
-        std::fs::write(dir.join("gone.txt"), b"x").unwrap();
-        let (sftp, failures) = test_sftp_session(dir.clone()).await;
-        sftp.set_timeout(1);
-        failures.arm_post_mutation_delay(std::time::Duration::from_millis(2500));
-
-        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let outcome = run_sftp_op_with_rebuild(
-            SftpOpKind::Mutate,
-            "remove",
-            Arc::new(sftp),
-            |_dead| evicted.store(true, std::sync::atomic::Ordering::Relaxed),
-            || async { Err("SFTP subsystem closed".to_string()) },
-            |s| async move { panel_remove_op(s, "gone.txt".into(), false).await },
-        )
-        .await;
-
-        assert!(evicted.load(std::sync::atomic::Ordering::Relaxed));
-        assert_eq!(failures.remove_calls().len(), 1);
-        match outcome {
-            SftpOpOutcome::Uncertain { message, rebuilt } => {
-                assert!(!rebuilt);
-                assert!(message.contains("SFTP subsystem closed"));
-            }
-            other => panic!("expected Uncertain, got {other:?}"),
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -23673,7 +23599,8 @@ mod tests {
 
         let cached_slot: Arc<Mutex<Option<Arc<russh_sftp::client::SftpSession>>>> =
             Arc::new(Mutex::new(Some(Arc::new(sftp))));
-        let rebuilt_failures: Arc<Mutex<Option<SftpFailures>>> = Arc::new(Mutex::new(None));
+        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reopens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let failures_wait = failures.clone();
         let dir_recreate = dir.clone();
         let recreate_task = tokio::spawn(async move {
@@ -23686,17 +23613,15 @@ mod tests {
             SftpOpKind::Mutate,
             "remove",
             cached,
-            |_dead| *cached_slot.lock() = None,
+            |_dead| {
+                evicted.store(true, std::sync::atomic::Ordering::Relaxed);
+                *cached_slot.lock() = None;
+            },
             || {
-                let root = dir.clone();
-                let cached_slot = Arc::clone(&cached_slot);
-                let rebuilt_failures = Arc::clone(&rebuilt_failures);
+                let reopens = reopens.clone();
                 async move {
-                    let (s, f2) = test_sftp_session(root).await;
-                    let s = Arc::new(s);
-                    *rebuilt_failures.lock() = Some(f2);
-                    *cached_slot.lock() = Some(Arc::clone(&s));
-                    Ok::<_, String>(s)
+                    reopens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err::<Arc<russh_sftp::client::SftpSession>, _>("must not reopen".into())
                 }
             },
             |s| async move { panel_remove_op(s, "victim_dir".into(), true).await },
@@ -23707,17 +23632,11 @@ mod tests {
             .expect("recreate task timed out")
             .unwrap();
 
-        assert!(matches!(
-            outcome,
-            SftpOpOutcome::Uncertain { rebuilt: true, .. }
-        ));
+        assert!(matches!(outcome, SftpOpOutcome::Uncertain(_)));
+        assert!(evicted.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(cached_slot.lock().is_none());
+        assert_eq!(reopens.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(failures.rmdir_calls(), vec!["victim_dir".to_string()]);
-        assert!(rebuilt_failures
-            .lock()
-            .as_ref()
-            .unwrap()
-            .rmdir_calls()
-            .is_empty());
         assert!(dir.join("victim_dir").is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
