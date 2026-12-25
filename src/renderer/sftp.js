@@ -1043,15 +1043,16 @@ const SFTP = {
                 if (info) this._clearOwnerReconnectPath(info.owner, failedPath);
             }
         }
+        const failToast = (opts && typeof opts.failToast === 'string' && opts.failToast) ? opts.failToast : null;
         if (channelFailure && !this._sessionDead && this._isSubsystemRefusal(msg) && this._resolveLiveSshOwner(this._tabId)) {
             this._files = [];
             this._listed = false;
-            showToast(SFTP_SUBSYSTEM_UNAVAILABLE_TOAST, true);
+            showToast(failToast || SFTP_SUBSYSTEM_UNAVAILABLE_TOAST, true);
             this._renderSubsystemError(this._tabId, this._viewEpoch, seq);
             return;
         }
         if (channelFailure && !this._sessionDead && this._isSubsystemTimeout(msg)) {
-            showToast(SFTP_UNRESPONSIVE_MESSAGE, true);
+            showToast(failToast || SFTP_UNRESPONSIVE_MESSAGE, true);
             if (!this._listed) {
                 document.getElementById('sftp-body').innerHTML = `<div class="sftp-empty">${SFTP_UNRESPONSIVE_MESSAGE}</div>`;
             } else {
@@ -1059,7 +1060,7 @@ const SFTP = {
             }
             return;
         }
-        showToast('无法访问: ' + msg, true);
+        showToast(failToast || ('无法访问: ' + msg), true);
         if (!this._listed) {
             document.getElementById('sftp-body').innerHTML = '<div class="sftp-empty">加载失败</div>';
         } else {
@@ -1518,15 +1519,16 @@ const SFTP = {
         this.navigate('/' + parts.join('/'));
     },
 
-    async refresh() {
+    async refresh(opts) {
         if (!this._tabId || this._sessionDead) return;
+        const navOpts = Object.assign({ refresh: true }, opts || {});
         // A failed initial open has no directory to re-list; retry the bind so
         // the backend resolves home/tracked cwd instead of the placeholder "/".
         if (!this._listed && this.isOpen) {
-            await this._bind(this._tabId, { refresh: true });
+            await this._bind(this._tabId, navOpts);
             return;
         }
-        await this.navigate(this._path, { refresh: true });
+        await this.navigate(this._path, navOpts);
     },
 
     // Upload-triggered refreshes are background cleanup of the unchanged view:
@@ -1818,6 +1820,14 @@ const SFTP = {
                 showToast('创建失败: ' + (e && e.message || e || '会话不可用'), true);
                 return;
             }
+            if (result && result.uncertain) {
+                await this._handleMutationUncertain(
+                    '创建目录',
+                    result.error,
+                    this._tabId === snap.tabId && this._path === snap.base,
+                );
+                return;
+            }
             const { error } = result;
             if (error) { showToast('创建失败: ' + error, true); return; }
             showToast('目录已创建');
@@ -2004,6 +2014,14 @@ const SFTP = {
                 showToast('重命名失败: ' + (err && err.message || err || '会话不可用'), true);
                 return;
             }
+            if (result && result.uncertain) {
+                await self._handleMutationUncertain(
+                    '重命名',
+                    result.error,
+                    self._tabId === snap.tabId && self._path === snap.base,
+                );
+                return;
+            }
             if (result && result.error) {
                 showToast('重命名失败: ' + result.error, true);
                 return;
@@ -2067,12 +2085,30 @@ const SFTP = {
         }, '删除');
     },
 
+    async _handleMutationUncertain(opLabel, errorMsg, sameView) {
+        if (errorMsg) console.warn('[sftp] mutation outcome uncertain:', opLabel, errorMsg);
+        const canRefresh = !!(sameView && this.isOpen && this._listed && !this._viewReq && !this._sessionDead);
+        const actionHint = canRefresh ? '正在刷新核对' : '请刷新核对远端状态';
+        showToast(`${opLabel}状态未确认（可能已在远端生效），${actionHint}`, true);
+        if (canRefresh) {
+            await this.refresh({ failToast: `${opLabel}状态未确认，刷新核对失败，当前列表可能不是最新` });
+        }
+    },
+
     async _removeEntry(op) {
         let result;
         try {
             result = await ipcRenderer.invoke('sftp-remove', { tabId: op.tabId, path: op.target, isDir: !!op.isDir });
         } catch (err) {
             showToast('删除失败: ' + (err && err.message || err || '会话不可用'), true);
+            return;
+        }
+        if (result && result.uncertain) {
+            await this._handleMutationUncertain(
+                op.isDir ? '删除目录' : '删除文件',
+                result.error,
+                this._tabId === op.tabId && this._path === op.base,
+            );
             return;
         }
         if (result && result.error) {
