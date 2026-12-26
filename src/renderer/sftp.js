@@ -966,7 +966,7 @@ const SFTP = {
             }
             if (seq !== SFTP._reqSeq || this._tabId !== myTab || !SFTP.isOpen) return;
             if (opts && opts.follow && this._isPinned(myTab)) { this._dropFollow(); return; }
-            const { files, error } = result;
+            const { files, error, path: resolvedPath } = result;
             if (error) {
                 // Structured { error } comes from SftpOpOutcome::Failed on a live channel
                 // (e.g. deleted directory or permission denied): fall back once to sftp-open
@@ -978,12 +978,13 @@ const SFTP = {
                 this._navFailed(error, opts, false);
                 return;
             }
-            this._path = path;
+            const effectivePath = (typeof resolvedPath === 'string' && resolvedPath) ? resolvedPath : path;
+            this._path = effectivePath;
             delete this._reconnectRestore[myTab];
             // Per-session directory memory: only a listing the panel actually
             // rendered counts, so suspended/superseded in-flight results never
             // corrupt it.
-            this._recordSessionPath(myTab, path);
+            this._recordSessionPath(myTab, effectivePath);
             // directories first, then alphabetical by name within each kind
             this._files = (files || []).sort((a, b) => {
                 if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
