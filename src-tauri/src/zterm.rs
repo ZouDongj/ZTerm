@@ -3275,7 +3275,8 @@ async fn ensure_sftp_transfer(
 }
 
 use crate::sftp_panel_ops::{
-    mutation_outcome_payload, run_sftp_op_with_rebuild, SftpOpFailure, SftpOpKind, SftpOpOutcome,
+    dir_read_outcome_payload, mutation_outcome_payload, run_sftp_op_with_rebuild, SftpOpFailure,
+    SftpOpKind, SftpOpOutcome,
 };
 
 /// Evict the dead channel from the session's caches, guarded by identity
@@ -8770,7 +8771,7 @@ pub async fn upgrade_ssh_profile_auth(args: Vec<Value>) -> Result<Value, String>
 // ── SFTP commands ──
 
 /// The panel's directory listing rows (sftp_open / sftp_readdir share the shape).
-fn sftp_dir_files_json(entries: russh_sftp::client::fs::ReadDir) -> Vec<Value> {
+fn sftp_dir_files_json(entries: russh_sftp::client::fs::ReadDir) -> Value {
     let mut files: Vec<Value> = Vec::new();
     for e in entries {
         let name = e.file_name();
@@ -8790,7 +8791,7 @@ fn sftp_dir_files_json(entries: russh_sftp::client::fs::ReadDir) -> Vec<Value> {
             "mode": 0,
         }));
     }
-    files
+    Value::Array(files)
 }
 
 /// Emit the panel's channel-rebuilt notice after a mid-session recovery (4a).
@@ -8798,6 +8799,27 @@ fn emit_sftp_channel_rebuilt(app: &AppHandle, tab_id: &str, rebuilt: bool) {
     if rebuilt {
         let _ = app.emit("sftp-channel-rebuilt", json!({ "tabId": tab_id }));
     }
+}
+
+fn panel_dir_read_outcome_json(
+    app: &AppHandle,
+    tab_id: &str,
+    outcome: SftpOpOutcome<(String, russh_sftp::client::fs::ReadDir)>,
+) -> Result<Value, String> {
+    let (emit_rebuilt, payload) = dir_read_outcome_payload(outcome, sftp_dir_files_json)?;
+    emit_sftp_channel_rebuilt(app, tab_id, emit_rebuilt);
+    Ok(payload)
+}
+
+async fn panel_readdir_op(
+    sftp: Arc<russh_sftp::client::SftpSession>,
+    path: String,
+) -> Result<(String, russh_sftp::client::fs::ReadDir), SftpOpFailure> {
+    let resolved_path = crate::sftp_path::resolve_sftp_readdir_path(&sftp, &path).await?;
+    sftp.read_dir(&resolved_path)
+        .await
+        .map(|entries| (resolved_path, entries))
+        .map_err(SftpOpFailure::sftp)
 }
 
 #[tauri::command]
@@ -8816,11 +8838,13 @@ pub async fn sftp_open(
             _ => None,
         }
     };
-    match panel_sftp_read(&state, tab_id, "open", move |sftp| {
+    let outcome = panel_sftp_read(&state, tab_id, "open", move |sftp| {
         let tracked_cwd = tracked_cwd.clone();
         async move {
             let path = match tracked_cwd {
                 Some(c) if !c.is_empty() => c,
+                // Initial panel open falls back to "/" when canonicalize(".") fails;
+                // explicit user "~" navigation in sftp_readdir fails loudly instead of silently listing "/".
                 _ => sftp.canonicalize(".").await.unwrap_or_else(|_| "/".into()),
             };
             sftp.read_dir(&path)
@@ -8829,16 +8853,8 @@ pub async fn sftp_open(
                 .map_err(SftpOpFailure::sftp)
         }
     })
-    .await
-    {
-        SftpOpOutcome::Done((path, entries), rebuilt) => {
-            emit_sftp_channel_rebuilt(&app, tab_id, rebuilt);
-            Ok(json!({ "path": path, "files": sftp_dir_files_json(entries) }))
-        }
-        SftpOpOutcome::Failed(m) => Ok(json!({ "error": m })),
-        SftpOpOutcome::Uncertain(message) => Ok(json!({ "error": message })),
-        SftpOpOutcome::NoChannel(m) => Err(m),
-    }
+    .await;
+    panel_dir_read_outcome_json(&app, tab_id, outcome)
 }
 
 #[tauri::command]
@@ -8854,20 +8870,11 @@ pub async fn sftp_readdir(
         .and_then(|v| v.as_str())
         .unwrap_or(".")
         .to_string();
-    match panel_sftp_read(&state, tab_id, "readdir", move |sftp| {
-        let path = path.clone();
-        async move { sftp.read_dir(path).await.map_err(SftpOpFailure::sftp) }
+    let outcome = panel_sftp_read(&state, tab_id, "readdir", move |sftp| {
+        panel_readdir_op(sftp, path.clone())
     })
-    .await
-    {
-        SftpOpOutcome::Done(entries, rebuilt) => {
-            emit_sftp_channel_rebuilt(&app, tab_id, rebuilt);
-            Ok(json!({ "files": sftp_dir_files_json(entries) }))
-        }
-        SftpOpOutcome::Failed(m) => Ok(json!({ "error": m })),
-        SftpOpOutcome::Uncertain(message) => Ok(json!({ "error": message })),
-        SftpOpOutcome::NoChannel(m) => Err(m),
-    }
+    .await;
+    panel_dir_read_outcome_json(&app, tab_id, outcome)
 }
 
 #[tauri::command]
@@ -12719,6 +12726,10 @@ mod tests {
         post_mutation_delay: Arc<Mutex<Option<std::time::Duration>>>,
         post_mutation_notify: Arc<tokio::sync::Notify>,
         post_mutation_reached: Arc<std::sync::atomic::AtomicBool>,
+        realpath_calls: Arc<Mutex<Vec<String>>>,
+        home_dir: Arc<Mutex<Option<String>>>,
+        realpath_status: Arc<Mutex<Option<russh_sftp::protocol::StatusCode>>>,
+        realpath_delay: Arc<Mutex<Option<std::time::Duration>>>,
     }
 
     /// Which attribute groups a SETSTAT carried. OpenSSH's sftp-server rejects
@@ -12953,6 +12964,41 @@ mod tests {
                 notified.await;
             }
         }
+
+        fn set_home_dir(&self, home: &str) {
+            *self.home_dir.lock() = Some(home.to_string());
+        }
+
+        fn home_dir(&self) -> String {
+            self.home_dir
+                .lock()
+                .clone()
+                .unwrap_or_else(|| "/".to_string())
+        }
+
+        fn record_realpath(&self, path: &str) {
+            self.realpath_calls.lock().push(path.to_string());
+        }
+
+        fn realpath_calls(&self) -> Vec<String> {
+            self.realpath_calls.lock().clone()
+        }
+
+        fn fail_realpath(&self, code: russh_sftp::protocol::StatusCode) {
+            *self.realpath_status.lock() = Some(code);
+        }
+
+        fn realpath_error(&self) -> Option<russh_sftp::protocol::StatusCode> {
+            *self.realpath_status.lock()
+        }
+
+        fn delay_next_realpath(&self, delay: std::time::Duration) {
+            *self.realpath_delay.lock() = Some(delay);
+        }
+
+        fn take_realpath_delay(&self) -> Option<std::time::Duration> {
+            self.realpath_delay.lock().take()
+        }
     }
 
     async fn maybe_delay_post_mutation(failures: &SftpFailures) {
@@ -12965,6 +13011,7 @@ mod tests {
     struct TestSftpHandler {
         root: PathBuf,
         handles: HashMap<String, std::fs::File>,
+        dir_handles: HashMap<String, Option<Vec<russh_sftp::protocol::File>>>,
         next_handle: u32,
         failures: SftpFailures,
     }
@@ -12974,6 +13021,7 @@ mod tests {
             Self {
                 root,
                 handles: HashMap::new(),
+                dir_handles: HashMap::new(),
                 next_handle: 0,
                 failures,
             }
@@ -13051,10 +13099,70 @@ mod tests {
             id: u32,
             handle: String,
         ) -> Result<russh_sftp::protocol::Status, Self::Error> {
-            self.handles
-                .remove(&handle)
-                .ok_or(russh_sftp::protocol::StatusCode::Failure)?;
+            if self.handles.remove(&handle).is_none() && self.dir_handles.remove(&handle).is_none()
+            {
+                return Err(russh_sftp::protocol::StatusCode::Failure);
+            }
             Ok(sftp_ok_status(id))
+        }
+
+        async fn opendir(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Handle, Self::Error> {
+            let dir = std::fs::read_dir(self.path(&path)).map_err(io_error_to_sftp_status)?;
+            let mut files = Vec::new();
+            for entry in dir {
+                let entry = entry.map_err(io_error_to_sftp_status)?;
+                let meta =
+                    std::fs::symlink_metadata(entry.path()).map_err(io_error_to_sftp_status)?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                files.push(russh_sftp::protocol::File::new(
+                    name,
+                    russh_sftp::protocol::FileAttributes::from(&meta),
+                ));
+            }
+            self.next_handle += 1;
+            let handle = format!("d{}", self.next_handle);
+            self.dir_handles.insert(handle.clone(), Some(files));
+            Ok(russh_sftp::protocol::Handle { id, handle })
+        }
+
+        async fn readdir(
+            &mut self,
+            id: u32,
+            handle: String,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            let slot = self
+                .dir_handles
+                .get_mut(&handle)
+                .ok_or(russh_sftp::protocol::StatusCode::Failure)?;
+            match slot.take() {
+                Some(files) if !files.is_empty() => Ok(russh_sftp::protocol::Name { id, files }),
+                _ => Err(russh_sftp::protocol::StatusCode::Eof),
+            }
+        }
+
+        async fn realpath(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Name, Self::Error> {
+            self.failures.record_realpath(&path);
+            if let Some(delay) = self.failures.take_realpath_delay() {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(code) = self.failures.realpath_error() {
+                return Err(code);
+            }
+            if path != "." {
+                return Err(russh_sftp::protocol::StatusCode::OpUnsupported);
+            }
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::dummy(self.failures.home_dir())],
+            })
         }
 
         async fn fstat(
@@ -23638,6 +23746,208 @@ mod tests {
         assert_eq!(reopens.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(failures.rmdir_calls(), vec!["victim_dir".to_string()]);
         assert!(dir.join("victim_dir").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sftp_readdir_resolves_tilde_paths_and_returns_entries() {
+        let dir = config_test_dir("sftp-readdir-tilde");
+        std::fs::create_dir_all(dir.join("home/alice/rpmbuild/SPECS")).unwrap();
+        std::fs::write(dir.join("home/alice/bashrc"), b"export PATH").unwrap();
+        std::fs::write(dir.join("home/alice/rpmbuild/app.spec"), b"Name: app").unwrap();
+        std::fs::create_dir_all(dir.join("home/alice/a/b")).unwrap();
+        std::fs::write(dir.join("home/alice/a/b/nested.txt"), b"ok").unwrap();
+
+        let (session, failures) = test_sftp_session(dir.clone()).await;
+        failures.set_home_dir("/home/alice");
+        let sftp = Arc::new(session);
+
+        for (raw, expected_path, expected_names) in [
+            ("~", "/home/alice", vec!["bashrc", "rpmbuild", "a"]),
+            ("~/", "/home/alice", vec!["bashrc", "rpmbuild", "a"]),
+            (
+                "~/rpmbuild/",
+                "/home/alice/rpmbuild",
+                vec!["SPECS", "app.spec"],
+            ),
+            ("~//a/b///", "/home/alice/a/b", vec!["nested.txt"]),
+        ] {
+            let outcome = run_sftp_op_with_rebuild(
+                SftpOpKind::Read,
+                "readdir",
+                Arc::clone(&sftp),
+                |_dead| panic!("live channel must not be evicted"),
+                || async { Err("must not reopen".into()) },
+                |s| panel_readdir_op(s, raw.to_string()),
+            )
+            .await;
+            let (rebuilt, payload) =
+                dir_read_outcome_payload(outcome, sftp_dir_files_json).unwrap();
+            assert!(!rebuilt);
+            assert_eq!(payload["path"], expected_path);
+            let names: Vec<String> = payload["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["name"].as_str().unwrap().to_string())
+                .collect();
+            for name in expected_names {
+                assert!(
+                    names.iter().any(|n| n == name),
+                    "raw={raw} missing {name} in {names:?}"
+                );
+            }
+        }
+        assert_eq!(failures.realpath_calls(), vec![".", ".", ".", "."]);
+
+        // Chroot home "/" resolves "~" -> "/" and "~/rpmbuild/" -> "/rpmbuild".
+        std::fs::create_dir_all(dir.join("rpmbuild")).unwrap();
+        std::fs::write(dir.join("rpmbuild/chroot.spec"), b"chroot").unwrap();
+        failures.set_home_dir("/");
+        for (raw, expected_path) in [("~", "/"), ("~/", "/"), ("~/rpmbuild/", "/rpmbuild")] {
+            let outcome = run_sftp_op_with_rebuild(
+                SftpOpKind::Read,
+                "readdir",
+                Arc::clone(&sftp),
+                |_dead| panic!("live channel must not be evicted"),
+                || async { Err("must not reopen".into()) },
+                |s| panel_readdir_op(s, raw.to_string()),
+            )
+            .await;
+            let (_, payload) = dir_read_outcome_payload(outcome, sftp_dir_files_json).unwrap();
+            assert_eq!(payload["path"], expected_path);
+            if raw == "~/rpmbuild/" {
+                assert_eq!(payload["files"][0]["name"], "chroot.spec");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sftp_readdir_rebuilds_once_when_channel_dies_during_canonicalize() {
+        let dir = config_test_dir("sftp-readdir-canonicalize-rebuild");
+        std::fs::create_dir_all(dir.join("home/alice/rpmbuild")).unwrap();
+        std::fs::write(dir.join("home/alice/rpmbuild/app.spec"), b"spec").unwrap();
+
+        // Case 1: channel times out mid-RPC during canonicalize(".").
+        let (stale_sftp, stale_failures) = test_sftp_session(dir.clone()).await;
+        stale_sftp.set_timeout(1);
+        stale_failures.set_home_dir("/home/alice");
+        stale_failures.delay_next_realpath(std::time::Duration::from_millis(1500));
+
+        let cached_slot: Arc<Mutex<Option<Arc<russh_sftp::client::SftpSession>>>> =
+            Arc::new(Mutex::new(Some(Arc::new(stale_sftp))));
+        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reopens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let cached = cached_slot.lock().clone().unwrap();
+        let outcome = run_sftp_op_with_rebuild(
+            SftpOpKind::Read,
+            "readdir",
+            cached,
+            |_dead| {
+                evicted.store(true, std::sync::atomic::Ordering::SeqCst);
+                *cached_slot.lock() = None;
+            },
+            || {
+                let dir = dir.clone();
+                let reopens = Arc::clone(&reopens);
+                let cached_slot = Arc::clone(&cached_slot);
+                async move {
+                    reopens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (fresh, fresh_failures) = test_sftp_session(dir).await;
+                    fresh_failures.set_home_dir("/home/alice");
+                    let fresh = Arc::new(fresh);
+                    *cached_slot.lock() = Some(Arc::clone(&fresh));
+                    Ok::<_, String>(fresh)
+                }
+            },
+            |s| panel_readdir_op(s, "~/rpmbuild/".to_string()),
+        )
+        .await;
+
+        assert!(evicted.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(reopens.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(stale_failures.realpath_calls(), vec!["."]);
+        let (rebuilt, payload) = dir_read_outcome_payload(outcome, sftp_dir_files_json).unwrap();
+        assert!(rebuilt);
+        assert_eq!(payload["path"], "/home/alice/rpmbuild");
+        assert_eq!(payload["files"][0]["name"], "app.spec");
+
+        // Case 2: server Status failure during canonicalize(".") fails explicitly
+        // without rebuilding or falling back to "/".
+        let (status_sftp, status_failures) = test_sftp_session(dir.clone()).await;
+        status_failures.fail_realpath(russh_sftp::protocol::StatusCode::PermissionDenied);
+        let status_outcome = run_sftp_op_with_rebuild(
+            SftpOpKind::Read,
+            "readdir",
+            Arc::new(status_sftp),
+            |_dead| panic!("status failure must not evict channel"),
+            || async { Err("must not rebuild on status failure".into()) },
+            |s| panel_readdir_op(s, "~/rpmbuild/".to_string()),
+        )
+        .await;
+        let (rebuilt, payload) =
+            dir_read_outcome_payload(status_outcome, sftp_dir_files_json).unwrap();
+        assert!(!rebuilt);
+        assert!(payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("resolve home directory"));
+
+        // Case 3: canonicalize(".") succeeds, then read_dir("~/missing/") returns
+        // Status(NoSuchFile) -> SftpOpOutcome::Failed on the live channel without
+        // evicting or rebuilding, yielding an explicit { error } payload.
+        let (missing_sftp, missing_failures) = test_sftp_session(dir.clone()).await;
+        missing_failures.set_home_dir("/home/alice");
+        let missing_outcome = run_sftp_op_with_rebuild(
+            SftpOpKind::Read,
+            "readdir",
+            Arc::new(missing_sftp),
+            |_dead| panic!("NoSuchFile status must not evict live channel"),
+            || async { Err("must not rebuild on NoSuchFile".into()) },
+            |s| panel_readdir_op(s, "~/missing/".to_string()),
+        )
+        .await;
+        assert!(matches!(missing_outcome, SftpOpOutcome::Failed(_)));
+        assert_eq!(missing_failures.realpath_calls(), vec!["."]);
+        let (rebuilt, payload) =
+            dir_read_outcome_payload(missing_outcome, sftp_dir_files_json).unwrap();
+        assert!(!rebuilt);
+        assert!(!payload["error"].as_str().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sftp_readdir_skips_canonicalize_for_non_tilde_paths() {
+        let dir = config_test_dir("sftp-readdir-non-tilde");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/entry.txt"), b"ok").unwrap();
+
+        let (session, failures) = test_sftp_session(dir.clone()).await;
+        failures.set_home_dir("/home/alice");
+        let sftp = Arc::new(session);
+
+        let outcome = run_sftp_op_with_rebuild(
+            SftpOpKind::Read,
+            "readdir",
+            Arc::clone(&sftp),
+            |_dead| panic!("live channel must not be evicted"),
+            || async { Err("must not reopen".into()) },
+            |s| panel_readdir_op(s, "/sub".to_string()),
+        )
+        .await;
+        let (rebuilt, payload) = dir_read_outcome_payload(outcome, sftp_dir_files_json).unwrap();
+        assert!(!rebuilt);
+        assert_eq!(payload["path"], "/sub");
+        assert_eq!(payload["files"][0]["name"], "entry.txt");
+        assert!(
+            failures.realpath_calls().is_empty(),
+            "non-tilde path must not trigger canonicalize('.')"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -69,6 +69,23 @@ impl SftpOpFailure {
     }
 }
 
+/// Map a panel directory read outcome `(resolved_path, entries)` to
+/// `(emit_rebuilt_event, json_payload)` or an invoke error.
+pub fn dir_read_outcome_payload<F>(
+    outcome: SftpOpOutcome<(String, F)>,
+    format_files: impl FnOnce(F) -> serde_json::Value,
+) -> Result<(bool, serde_json::Value), String> {
+    match outcome {
+        SftpOpOutcome::Done((resolved_path, entries), rebuilt) => Ok((
+            rebuilt,
+            serde_json::json!({ "path": resolved_path, "files": format_files(entries) }),
+        )),
+        SftpOpOutcome::Failed(m) => Ok((false, serde_json::json!({ "error": m }))),
+        SftpOpOutcome::Uncertain(message) => Ok((false, serde_json::json!({ "error": message }))),
+        SftpOpOutcome::NoChannel(m) => Err(m),
+    }
+}
+
 /// Map a panel mutation outcome to `(emit_rebuilt_event, json_payload)` or an
 /// invoke error. `Uncertain` suppresses `sftp-channel-rebuilt` so its frontend
 /// toast listener cannot asynchronously overwrite the uncertain warning toast.
@@ -518,6 +535,51 @@ mod tests {
 
         assert_eq!(
             mutation_outcome_payload(SftpOpOutcome::NoChannel("no sftp".into())).unwrap_err(),
+            "no sftp"
+        );
+    }
+
+    #[test]
+    fn dir_read_outcome_payload_formats_all_variants() {
+        let (emit_done, payload_done) = dir_read_outcome_payload(
+            SftpOpOutcome::Done(("/home/alice".to_string(), vec!["a.txt"]), true),
+            |files| serde_json::json!(files),
+        )
+        .unwrap();
+        assert!(emit_done);
+        assert_eq!(
+            payload_done,
+            serde_json::json!({ "path": "/home/alice", "files": ["a.txt"] })
+        );
+
+        let (emit_uncertain, payload_uncertain) = dir_read_outcome_payload(
+            SftpOpOutcome::<(String, Vec<&str>)>::Uncertain("readdir uncertain".into()),
+            |files| serde_json::json!(files),
+        )
+        .unwrap();
+        assert!(!emit_uncertain);
+        assert_eq!(
+            payload_uncertain,
+            serde_json::json!({ "error": "readdir uncertain" })
+        );
+
+        let (emit_failed, payload_failed) = dir_read_outcome_payload(
+            SftpOpOutcome::<(String, Vec<&str>)>::Failed("Permission denied".into()),
+            |files| serde_json::json!(files),
+        )
+        .unwrap();
+        assert!(!emit_failed);
+        assert_eq!(
+            payload_failed,
+            serde_json::json!({ "error": "Permission denied" })
+        );
+
+        assert_eq!(
+            dir_read_outcome_payload(
+                SftpOpOutcome::<(String, Vec<&str>)>::NoChannel("no sftp".into()),
+                |files| serde_json::json!(files),
+            )
+            .unwrap_err(),
             "no sftp"
         );
     }

@@ -7,6 +7,7 @@ mod background_e2e;
 mod execution_trust;
 mod precise_timer;
 mod sftp_panel_ops;
+mod sftp_path;
 mod system_animation;
 mod update_http;
 mod update_release;
