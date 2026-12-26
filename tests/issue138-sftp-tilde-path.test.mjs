@@ -2,25 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { loadSftpVm } from './helpers/sftp-vm.mjs';
+import {
+    loadSftpVm,
+    installRealContainerReset,
+    openOn,
+    rowItems,
+    entryRow,
+    rightClick,
+    clickMenuItem,
+} from './helpers/sftp-vm.mjs';
 
 const CONTEXT_MENU_SRC = readFileSync(new URL('../src/renderer/context-menu.js', import.meta.url), 'utf8');
 const F = (name, isDir = false) => ({ name, isDir, size: isDir ? 0 : 12, mtime: 0 });
-
-function installRealContainerReset(el) {
-    // sftp-vm.mjs models innerHTML as a plain string without clearing
-    // children[]; clear children on innerHTML assignment locally here so
-    // repeated path-bar edits, breadcrumb renders, and body renders match real DOM.
-    let html = el.innerHTML;
-    Object.defineProperty(el, 'innerHTML', {
-        get() { return html; },
-        set(v) {
-            html = String(v);
-            el.children.forEach(c => { c.parentElement = null; });
-            el.children.length = 0;
-        },
-    });
-}
 
 async function loadTildeSftpVm() {
     const vmx = await loadSftpVm();
@@ -38,16 +31,6 @@ async function loadMenuSftpVm() {
 
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
-async function openOn(vmx, tabId, path, files = []) {
-    const p = vmx.SFTP.open(tabId);
-    await vmx.drain();
-    const call = vmx.pending('sftp-open', k => k.args.tabId === tabId)[0];
-    assert.ok(call, `sftp-open dispatched for ${tabId}`);
-    vmx.settle(call, { path, files });
-    await vmx.drain();
-    await p;
-}
-
 async function editPathBarAndSubmit(vmx, typedValue) {
     const bar = vmx.ctx.document.getElementById('sftp-pathbar');
     assert.ok(bar, '#sftp-pathbar present');
@@ -58,35 +41,6 @@ async function editPathBarAndSubmit(vmx, typedValue) {
     input.value = typedValue;
     input.dispatch('keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} });
     await vmx.drain();
-}
-
-function rowItems(vmx) {
-    return vmx.els.body.children.filter(c => c.classList.contains('sftp-item'));
-}
-
-function entryRow(vmx, name, isDir = false) {
-    return rowItems(vmx).find(r => {
-        const hasDl = r.children.some(c => c.classList && c.classList.contains('sftp-item-dl'));
-        return hasDl === !isDir && String(r.innerHTML || '').includes(name);
-    });
-}
-
-function rightClick(target) {
-    target.dispatch('contextmenu', {
-        preventDefault() {},
-        stopPropagation() {},
-        clientX: 40,
-        clientY: 40,
-        target,
-    });
-}
-
-function clickMenuItem(vmx, label) {
-    const menu = vmx.ctx.document.getElementById('app-context-menu');
-    assert.ok(menu, 'context menu mounted');
-    const item = menu.children.find(c => String(c.textContent || '') === label);
-    assert.ok(item, `menu item "${label}" present`);
-    item.dispatch('click', { preventDefault() {}, stopPropagation() {} });
 }
 
 test('entering ~/rpmbuild/ via path bar adopts backend resolved path, updates breadcrumbs, and goUp goes to /home/alice', async () => {
@@ -198,7 +152,9 @@ test('upload, download, mkdir, rename, and remove after ~/rpmbuild/ target /home
     assert.equal(uploadCall.args.remotePath, '/home/alice/rpmbuild/pkg.spec');
     vmx.settle(uploadCall, {});
     await vmx.drain();
-    vmx.settle(vmx.pending('sftp-readdir')[0], {
+    const uploadRefresh = vmx.pending('sftp-readdir')[0];
+    assert.equal(uploadRefresh.args.path, '/home/alice/rpmbuild');
+    vmx.settle(uploadRefresh, {
         path: '/home/alice/rpmbuild',
         files: [F('app.spec', false), F('pkg.spec', false)],
     });
@@ -225,7 +181,9 @@ test('upload, download, mkdir, rename, and remove after ~/rpmbuild/ target /home
     assert.deepEqual(plain(mkCall.args), { tabId: 'sessA', base: '/home/alice/rpmbuild', name: 'BUILD' });
     vmx.settle(mkCall, { ok: true });
     await vmx.drain();
-    vmx.settle(vmx.pending('sftp-readdir')[0], {
+    const mkRefresh = vmx.pending('sftp-readdir')[0];
+    assert.equal(mkRefresh.args.path, '/home/alice/rpmbuild');
+    vmx.settle(mkRefresh, {
         path: '/home/alice/rpmbuild',
         files: [F('BUILD', true), F('app.spec', false), F('pkg.spec', false)],
     });
@@ -247,7 +205,9 @@ test('upload, download, mkdir, rename, and remove after ~/rpmbuild/ target /home
     });
     vmx.settle(renCall, { ok: true });
     await vmx.drain();
-    vmx.settle(vmx.pending('sftp-readdir')[0], {
+    const renRefresh = vmx.pending('sftp-readdir')[0];
+    assert.equal(renRefresh.args.path, '/home/alice/rpmbuild');
+    vmx.settle(renRefresh, {
         path: '/home/alice/rpmbuild',
         files: [F('BUILD', true), F('pkg.spec', false), F('renamed.spec', false)],
     });
@@ -270,7 +230,9 @@ test('upload, download, mkdir, rename, and remove after ~/rpmbuild/ target /home
     });
     vmx.settle(rmCall, { ok: true });
     await vmx.drain();
-    vmx.settle(vmx.pending('sftp-readdir')[0], {
+    const rmRefresh = vmx.pending('sftp-readdir')[0];
+    assert.equal(rmRefresh.args.path, '/home/alice/rpmbuild');
+    vmx.settle(rmRefresh, {
         path: '/home/alice/rpmbuild',
         files: [F('BUILD', true), F('pkg.spec', false)],
     });

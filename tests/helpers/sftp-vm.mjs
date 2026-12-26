@@ -32,6 +32,57 @@ export function drain() {
     return new Promise(r => setImmediate(r)).then(() => new Promise(r => setImmediate(r)));
 }
 
+export function installRealContainerReset(el) {
+    let html = el.innerHTML;
+    Object.defineProperty(el, 'innerHTML', {
+        get() { return html; },
+        set(v) {
+            html = String(v);
+            el.children.forEach(c => { c.parentElement = null; });
+            el.children.length = 0;
+        },
+    });
+}
+
+export async function openOn(vmx, tabId, path, files = []) {
+    const p = vmx.SFTP.open(tabId);
+    await vmx.drain();
+    const call = vmx.pending('sftp-open', k => k.args.tabId === tabId)[0];
+    if (!call) throw new Error(`expected sftp-open for ${tabId}`);
+    vmx.settle(call, { path, files });
+    await vmx.drain();
+    await p;
+}
+
+export function rowItems(vmx) {
+    return vmx.els.body.children.filter(c => c.classList.contains('sftp-item'));
+}
+
+export function entryRow(vmx, name, isDir = false) {
+    return rowItems(vmx).find(r => {
+        const hasDl = r.children.some(c => c.classList && c.classList.contains('sftp-item-dl'));
+        return hasDl === !isDir && String(r.innerHTML || '').includes(name);
+    });
+}
+
+export function rightClick(target) {
+    target.dispatch('contextmenu', {
+        preventDefault() {},
+        stopPropagation() {},
+        clientX: 40,
+        clientY: 40,
+        target,
+    });
+}
+
+export function clickMenuItem(vmx, label) {
+    const menu = vmx.ctx.document.getElementById('app-context-menu');
+    if (!menu) throw new Error('context menu not mounted');
+    const item = menu.children.find(c => String(c.textContent || '') === label);
+    if (!item) throw new Error(`menu item "${label}" not found`);
+    item.dispatch('click', { preventDefault() {}, stopPropagation() {} });
+}
+
 export async function loadSftpVm() {
     const ctx = loadVm();
 

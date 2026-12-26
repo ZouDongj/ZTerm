@@ -1,27 +1,31 @@
 use crate::sftp_panel_ops::SftpOpFailure;
 
+fn strip_tilde_home_suffix(raw_path: &str) -> Option<&str> {
+    raw_path
+        .strip_prefix('~')
+        .filter(|r| r.is_empty() || r.starts_with('/'))
+}
+
 /// Returns `true` only when `raw_path` addresses the remote user's own home
 /// directory (`"~"` or `"~/..."`). Named-user paths (`"~otheruser"`), embedded
 /// tildes (`"/tmp/~foo"`), and whitespace-padded inputs are never expanded.
 pub fn needs_tilde_home_expansion(raw_path: &str) -> bool {
-    raw_path == "~" || raw_path.starts_with("~/")
+    strip_tilde_home_suffix(raw_path).is_some()
 }
 
 /// Expands `"~"` and `"~/..."` paths against `home_dir` without introducing
 /// double slashes or trailing slashes, and leaves all other paths verbatim.
 pub fn expand_tilde_path(raw_path: &str, home_dir: &str) -> String {
-    if !needs_tilde_home_expansion(raw_path) {
+    let Some(suffix) = strip_tilde_home_suffix(raw_path) else {
         return raw_path.to_string();
-    }
+    };
     let trimmed_home = home_dir.trim_end_matches('/');
     let base = if trimmed_home.is_empty() {
         "/"
     } else {
         trimmed_home
     };
-    let remainder = raw_path
-        .strip_prefix('~')
-        .unwrap_or("")
+    let remainder = suffix
         .split('/')
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -61,7 +65,6 @@ mod tests {
     use russh_sftp::protocol::{File, Name, StatusCode};
     use std::sync::{Arc, Mutex};
 
-    #[derive(Clone)]
     struct MockRealpathServer {
         home: Option<String>,
         status_err: Option<StatusCode>,
