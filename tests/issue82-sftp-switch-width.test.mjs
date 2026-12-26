@@ -2,8 +2,9 @@
 // to a tab with SFTP open (and vice versa / SFTP-to-SFTP / split tabs) must not
 // transiently resize or re-wrap the incoming terminal and snap back ~0.5s later.
 //
-// Driven through the REAL renderer scripts (sftp.js, tabs.js, terminal.js,
-// split-layout.js, pane-fields.js, ipc.js) and the REAL vendored xterm.js +
+// Driven through the REAL renderer scripts (sftp-path.js, transfer-manager.js,
+// sftp.js, tabs.js, terminal.js, split-layout.js, pane-fields.js, ipc.js) and
+// the REAL vendored xterm.js +
 // FitAddon bundle for buffer line-wrap and scroll-sync verification.
 import test from 'node:test';
 import assert from 'node:assert/strict';

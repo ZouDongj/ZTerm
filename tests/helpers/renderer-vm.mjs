@@ -335,7 +335,7 @@ export function loadVm({ wireSmoothCursorStub = true } = {}) {
     const clip = { text: '', readText: () => clip.text, readTextAsync: () => Promise.resolve(clip.text) };
     // Document-level listeners are RECORDED (never auto-dispatched) so tests
     // can fire the real registered handlers by hand (the click-outside closer
-    // in sftp.js etc.); same convention as the recorded ResizeObservers.
+    // in transfer-manager.js etc.); same convention as the recorded ResizeObservers.
     const docListeners = new Map();
     // Window-level listeners follow the same recording convention: WebGL
     // context-loss recovery retries on real user-return signals (window focus),

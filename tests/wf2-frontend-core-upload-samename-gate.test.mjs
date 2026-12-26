@@ -10,7 +10,11 @@
 // front, and in-flight same-target entries count into the confirmation gate.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { loadSftpVm } from './helpers/sftp-vm.mjs';
+
+const require = createRequire(import.meta.url);
+const { normalizeRemotePath: cjsNormalizeRemotePath } = require('../src/renderer/sftp-path.js');
 
 const F = (name) => ({ name, isDir: false, size: 1, mtime: 0 });
 
@@ -216,19 +220,25 @@ test('normalizeRemotePath canonicalizes slashes, dot segments and trailing slash
     const vm = await loadSftpVm();
     const norm = vm.ctx.normalizeRemotePath; // top-level function declaration in the VM global
     assert.equal(typeof norm, 'function');
-    assert.equal(norm('/'), '/');
-    assert.equal(norm('//'), '/');
-    assert.equal(norm('/srv/app/'), '/srv/app');
-    assert.equal(norm('/srv/./app'), '/srv/app');
-    assert.equal(norm('//srv///app'), '/srv/app');
-    assert.equal(norm('/srv/app/../lib'), '/srv/lib');
-    assert.equal(norm('/..'), '/');
-    assert.equal(norm('/../..'), '/');
-    assert.equal(norm('/a/b/../../c'), '/c');
-    assert.equal(norm('/Srv/App'), '/Srv/App', 'case is never folded');
-    assert.equal(norm('srv/app'), 'srv/app', 'non-absolute input passes through');
-    assert.equal(norm(''), '', 'empty input passes through');
-    assert.equal(norm(undefined), undefined, 'non-string input passes through');
+    assert.equal(typeof cjsNormalizeRemotePath, 'function');
+    for (const [input, expected, label] of [
+        ['/', '/'],
+        ['//', '/'],
+        ['/srv/app/', '/srv/app'],
+        ['/srv/./app', '/srv/app'],
+        ['//srv///app', '/srv/app'],
+        ['/srv/app/../lib', '/srv/lib'],
+        ['/..', '/'],
+        ['/../..', '/'],
+        ['/a/b/../../c', '/c'],
+        ['/Srv/App', '/Srv/App', 'case is never folded'],
+        ['srv/app', 'srv/app', 'non-absolute input passes through'],
+        ['', '', 'empty input passes through'],
+        [undefined, undefined, 'non-string input passes through'],
+    ]) {
+        assert.equal(norm(input), expected, label);
+        assert.equal(cjsNormalizeRemotePath(input), expected, label);
+    }
 
     // Mutation paths preserve server-side resolution, including symlink/..
     // components. The comparison heuristic must never rewrite the upload.

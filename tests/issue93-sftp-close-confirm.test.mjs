@@ -1,6 +1,7 @@
 // Issue #93: confirm before closing tabs, panes, or the window — or
 // reconnecting an SSH session — when in-flight SFTP transfers would be
-// cancelled. Exercises the real sftp-transfer-guard.js, sftp.js, tabs.js,
+// cancelled. Exercises the real sftp-transfer-guard.js, sftp-path.js,
+// transfer-manager.js, sftp.js, tabs.js,
 // main.js (_handleBeforeQuit / saveConfig), and utils.js (showConfirm /
 // closeAllOverlays).
 import test from 'node:test';
