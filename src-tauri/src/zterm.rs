@@ -7169,7 +7169,7 @@ fn check_update_with(http: &dyn ReleaseHttp, current: &str) -> Result<Value, Str
 // Flow: check_update reports a newer release -> the user clicks download ->
 // download_update streams the x64 NSIS setup exe to %TEMP%\zterm-update and
 // verifies its sha256 against the GitHub asset digest -> apply_update launches
-// it (passive /P /UPDATE /R) and exits so the installer can overwrite us.
+// it (passive /P /UPDATE /R /AllUsers|/CurrentUser) and exits so the installer can overwrite us.
 
 /// Directory holding downloaded installers (survives an app restart, so a
 /// previously verified installer can be reused without re-downloading).
@@ -7835,17 +7835,17 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
     // install scope off the async runtime / UI thread, keeping `_handle` open
     // through launch and exit so a same-account process cannot swap the file or
     // retarget an NTFS junction before an elevated launch.
-    let (_handle, launch_path, scope) = tokio::task::spawn_blocking(move || {
+    let (_handle, launch_path, plan) = tokio::task::spawn_blocking(move || {
         if !path.is_file() {
             return Err("apply-update: installer file missing, download again".to_string());
         }
         let (handle, launch_path) = open_verified_installer(&path, &sha)?;
-        let scope = crate::update_install::detect_install_scope();
-        Ok((handle, launch_path, scope))
+        let plan = crate::update_install::detect_launch_plan();
+        Ok((handle, launch_path, plan))
     })
     .await
     .map_err(|e| format!("apply-update: verification task: {e}"))??;
-    let cmdline = crate::update_install::format_update_cmdline(&launch_path, scope);
+    let cmdline = crate::update_install::format_update_cmdline(&launch_path, plan.scope);
     if dry_run {
         drop(_handle);
         return Ok(json!({
@@ -7853,8 +7853,8 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
             "dry_run": true,
             "tag": tag,
             "cmdline": cmdline,
-            "elevated": scope.is_elevated(),
-            "install_mode": scope.mode_name(),
+            "elevated": plan.elevate,
+            "install_mode": plan.scope.mode_name(),
         }));
     }
     // Drain queued off-UI-thread config saves (bounded timeout) BEFORE
@@ -7866,7 +7866,7 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
     // webview's message thread.
     let spawn_path = launch_path.clone();
     let launched = tokio::task::spawn_blocking(move || {
-        crate::update_install::launch_update_installer(&spawn_path, scope)
+        crate::update_install::launch_update_installer(&spawn_path, plan)
     })
     .await
     .map_err(|e| format!("apply-update: launch task: {e}"))?;

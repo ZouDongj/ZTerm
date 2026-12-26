@@ -151,6 +151,15 @@ test('UPD-02 dual-install fallback uses shared explicit-mode detection in .onIni
   assert.match(detectMacro, /\$\{GetOptions\}\s+\$CMDLINE\s+"\/CurrentUser"/);
 
   const onInit = extractBlock(INSTALLER_NSI, 'Function .onInit', 'FunctionEnd');
+  const clearCompatIdx = onInit.indexOf(
+    'System::Call \'kernel32::SetEnvironmentVariableW(w "__COMPAT_LAYER", p 0)\'',
+  );
+  const firstGetOptionsIdx = onInit.indexOf('${GetOptions}');
+  assert.notEqual(clearCompatIdx, -1, '.onInit must clear inherited __COMPAT_LAYER');
+  assert.ok(
+    clearCompatIdx < firstGetOptionsIdx,
+    '.onInit clears __COMPAT_LAYER at the very top before parsing options or spawning children',
+  );
   const multiInitAt = onInit.indexOf('!insertmacro MULTIUSER_INIT');
   const initDetectAt = onInit.indexOf('!insertmacro ZTERM_HAS_EXPLICIT_INSTALL_MODE');
   assert.notEqual(multiInitAt, -1);
@@ -177,13 +186,15 @@ test('UPD-02 dual-install fallback uses shared explicit-mode detection in .onIni
   assert.match(unOnInit, /ZTERM_STRIP_TRAILING_BACKSLASH/);
   assert.match(unOnInit, /ReadRegStr\s+\$2\s+HKLM\s+"\$\{MANUPRODUCTKEY\}"\s+""/);
   assert.match(unOnInit, /ReadRegStr\s+\$3\s+HKCU\s+"\$\{MANUPRODUCTKEY\}"\s+""/);
+  assert.match(unOnInit, /ReadRegStr\s+\$R2\s+HKLM\s+"\$\{UNINSTKEY\}"\s+"UninstallString"/);
+  assert.match(unOnInit, /ReadRegStr\s+\$R3\s+HKCU\s+"\$\{UNINSTKEY\}"\s+"UninstallString"/);
   assert.match(
     unOnInit,
     /\$MultiUser\.Privileges\s*==\s*"Admin"[\s\S]*?\$MultiUser\.Privileges\s*==\s*"Power"[\s\S]*?StrCpy\s+\$R1\s+1/,
   );
   assert.match(
     unOnInit,
-    /\$\{If\}\s+\$2\s*!=\s*""[\s\S]*?\$\{AndIf\}\s+\$1\s*==\s*\$2[\s\S]*?\$\{AndIf\}\s+\$R1\s*=\s*1[\s\S]*?Call\s+un\.MultiUser\.InstallMode\.AllUsers[\s\S]*?\$\{ElseIf\}\s+\$3\s*!=\s*""[\s\S]*?\$\{AndIf\}\s+\$1\s*==\s*\$3[\s\S]*?Call\s+un\.MultiUser\.InstallMode\.CurrentUser/,
+    /\$\{If\}\s+\$2\s*!=\s*""[\s\S]*?\$\{AndIf\}\s+\$1\s*==\s*\$2[\s\S]*?\$\{AndIf\}\s+\$R1\s*=\s*1[\s\S]*?\$\{AndIf\}\s+\$R2\s*!=\s*""[\s\S]*?Call\s+un\.MultiUser\.InstallMode\.AllUsers[\s\S]*?\$\{ElseIf\}\s+\$3\s*!=\s*""[\s\S]*?\$\{AndIf\}\s+\$1\s*==\s*\$3[\s\S]*?\$\{AndIf\}\s+\$R3\s*!=\s*""[\s\S]*?Call\s+un\.MultiUser\.InstallMode\.CurrentUser/,
   );
 });
 

@@ -19,6 +19,9 @@
 ; 4. Dual-install MultiUser fallback (UPD-02): preserves AllUsers in .onInit
 ;    when both HKLM and HKCU installs exist without an explicit mode switch,
 ;    and matches $INSTDIR against HKLM/HKCU install paths in un.onInit.
+; 5. Inherited __COMPAT_LAYER cleanup in .onInit: removes RunAsInvoker from
+;    the installer's environment before RunAsUser or any child process runs
+;    so relaunched zterm.exe and local shells keep normal UAC behavior.
 ; ────────────────────────────────────────────────────────────────────────────
 Unicode true
 ManifestDPIAware true
@@ -643,6 +646,11 @@ FunctionEnd
 !insertmacro DEFINE_ZTERM_TARGET_GUARD "un."
 
 Function .onInit
+  ; ZTerm patch: clear inherited __COMPAT_LAYER (such as RunAsInvoker from
+  ; self-update) before spawning RunAsUser or any child process so relaunched
+  ; zterm.exe and local shells never inherit suppressed elevation shims.
+  System::Call 'kernel32::SetEnvironmentVariableW(w "__COMPAT_LAYER", p 0)'
+
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -691,6 +699,9 @@ Function .onInit
     ; ZTerm patch: dual-install fallback when neither /AllUsers nor /CurrentUser
     ; was passed explicitly (UPD-02). MultiUser checks HKLM "CurrentUser" and
     ; falls through to HKCU "CurrentUser" even when HKLM "AllUsers" is set.
+    ; Trade-off: an older pre-fix (v1.2.6-dev.4) per-user updater running
+    ; elevated as Admin when both installs exist will target the per-machine
+    ; copy; newer updaters pass explicit /CurrentUser or /AllUsers.
     !insertmacro ZTERM_HAS_EXPLICIT_INSTALL_MODE $0
     ${If} $0 = 0
     ${AndIf} $MultiUser.InstallMode == "CurrentUser"
@@ -942,6 +953,9 @@ Function un.onInit
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_UNINIT
     ; ZTerm patch: dual-install fallback for uninstaller matching $INSTDIR (UPD-02).
+    ; Verify UNINSTKEY UninstallString is non-empty so a leftover MANUPRODUCTKEY
+    ; from a prior uninstall (without "Delete app data") cannot steer a later
+    ; install in the same directory to the wrong registry hive.
     !insertmacro ZTERM_HAS_EXPLICIT_INSTALL_MODE $0
     ${If} $0 = 0
       StrCpy $1 $INSTDIR
@@ -950,6 +964,8 @@ Function un.onInit
       !insertmacro ZTERM_STRIP_TRAILING_BACKSLASH $2
       ReadRegStr $3 HKCU "${MANUPRODUCTKEY}" ""
       !insertmacro ZTERM_STRIP_TRAILING_BACKSLASH $3
+      ReadRegStr $R2 HKLM "${UNINSTKEY}" "UninstallString"
+      ReadRegStr $R3 HKCU "${UNINSTKEY}" "UninstallString"
       StrCpy $R1 0
       ${If} $MultiUser.Privileges == "Admin"
       ${OrIf} $MultiUser.Privileges == "Power"
@@ -958,9 +974,11 @@ Function un.onInit
       ${If} $2 != ""
       ${AndIf} $1 == $2
       ${AndIf} $R1 = 1
+      ${AndIf} $R2 != ""
         Call un.MultiUser.InstallMode.AllUsers
       ${ElseIf} $3 != ""
       ${AndIf} $1 == $3
+      ${AndIf} $R3 != ""
         Call un.MultiUser.InstallMode.CurrentUser
       ${EndIf}
     ${EndIf}

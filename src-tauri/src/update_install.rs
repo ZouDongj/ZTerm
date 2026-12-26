@@ -9,14 +9,6 @@ pub enum InstallScope {
 }
 
 impl InstallScope {
-    /// True when updating this installation requires UAC elevation.
-    pub const fn is_elevated(self) -> bool {
-        match self {
-            Self::AllUsers => true,
-            Self::CurrentUser => false,
-        }
-    }
-
     /// Explicit NSIS MultiUser command-line switch matching this scope.
     pub const fn nsis_mode_flag(self) -> &'static str {
         match self {
@@ -34,9 +26,17 @@ impl InstallScope {
     }
 }
 
-/// True when `exe` lives under any of the given Program Files roots. Only
-/// per-machine installs need elevation to update; per-user installs (e.g.
-/// %LOCALAPPDATA%\Programs) and dev builds must stay on the plain spawn path.
+/// Resolved installer mode and elevation policy for an in-app update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpdateLaunchPlan {
+    pub scope: InstallScope,
+    pub elevate: bool,
+}
+
+/// True when `exe` lives under any of the given Program Files roots. Any
+/// install located under Program Files (including per-user installs placed
+/// there) requires UAC elevation to update; installs under user-writable
+/// directories (e.g. %LOCALAPPDATA%\Programs) and dev builds stay non-elevated.
 pub(crate) fn exe_under_any_root(exe: &str, roots: &[String]) -> bool {
     let exe = exe.replace('/', "\\").to_lowercase();
     roots.iter().any(|root| {
@@ -62,9 +62,10 @@ pub(crate) fn normalize_install_dir(dir: &str) -> String {
 /// parent directory denote the same directory. Exact directory equality after
 /// normalization — a sibling like `ZTerm2` must not match `ZTerm`.
 /// Accepted residual risk: an exe launched via an 8.3 short-name or junction
-/// spelling won't string-match the NSIS-recorded path, so custom-root
-/// installs then degrade to the pre-fix env-roots fallback — a false negative
-/// only, never a false elevation.
+/// spelling won't string-match the NSIS-recorded path (without canonicalizing
+/// the path), so a custom-root AllUsers install degrades to the env-roots
+/// fallback (causing a non-elevated CurrentUser launch when outside Program
+/// Files) and an HKCU install inside Program Files falls back to AllUsers.
 pub(crate) fn install_dir_matches(recorded: &str, exe_dir: &str) -> bool {
     let recorded = normalize_install_dir(recorded);
     !recorded.is_empty() && recorded == normalize_install_dir(exe_dir)
@@ -207,19 +208,41 @@ pub fn resolve_install_scope(
     }
 }
 
+/// Pure classifier deciding both the NSIS install scope (`/AllUsers` vs
+/// `/CurrentUser`) and whether launching the installer requires UAC
+/// elevation. Keeping `elevate` independent ensures a per-user (`HKCU`)
+/// installation placed under Program Files still elevates while passing
+/// `/CurrentUser`.
+pub fn resolve_launch_plan(
+    exe_path: &str,
+    hklm_location: Option<&str>,
+    hkcu_location: Option<&str>,
+    program_files_roots: &[String],
+) -> UpdateLaunchPlan {
+    let scope = resolve_install_scope(exe_path, hklm_location, hkcu_location, program_files_roots);
+    let elevate =
+        scope == InstallScope::AllUsers || exe_under_any_root(exe_path, program_files_roots);
+    UpdateLaunchPlan { scope, elevate }
+}
+
 /// Inspect the running process path, HKLM/HKCU uninstall entries, and Program
-/// Files roots to determine the active install scope.
-pub(crate) fn detect_install_scope() -> InstallScope {
+/// Files roots to determine the active install scope and elevation plan.
+pub(crate) fn detect_launch_plan() -> UpdateLaunchPlan {
     let exe = match std::env::current_exe() {
         Ok(p) => p.to_string_lossy().into_owned(),
-        Err(_) => return InstallScope::CurrentUser,
+        Err(_) => {
+            return UpdateLaunchPlan {
+                scope: InstallScope::CurrentUser,
+                elevate: false,
+            };
+        }
     };
     let (hklm, hkcu) = read_both_install_locations();
     let roots: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
         .iter()
         .filter_map(|k| std::env::var(k).ok())
         .collect();
-    resolve_install_scope(&exe, hklm.as_deref(), hkcu.as_deref(), &roots)
+    resolve_launch_plan(&exe, hklm.as_deref(), hkcu.as_deref(), &roots)
 }
 
 /// Build the NSIS installer arguments for a passive self-updating relaunch
@@ -263,27 +286,26 @@ pub fn with_run_as_invoker_compat(existing: Option<&str>) -> String {
     tokens.join(" ")
 }
 
-/// Launch the NSIS installer for a verified update. Per-machine installs go
-/// through `ShellExecuteExW` with `"runas"` so UAC belongs to the installer,
-/// while per-user installs spawn non-elevated with `RunAsInvoker` compat and
-/// `/CurrentUser`.
+/// Launch the NSIS installer for a verified update. Launches requiring
+/// elevation go through `ShellExecuteExW` with `"runas"` so UAC belongs to the
+/// installer, while unprivileged per-user installs spawn non-elevated with
+/// `RunAsInvoker` compat and `/CurrentUser`.
 pub(crate) fn launch_update_installer(
     path: &std::path::Path,
-    scope: InstallScope,
+    plan: UpdateLaunchPlan,
 ) -> Result<(), String> {
-    let args = update_installer_args(scope);
-    match scope {
-        InstallScope::AllUsers => launch_elevated(path, &args.join(" ")),
-        InstallScope::CurrentUser => {
-            let existing_compat = std::env::var("__COMPAT_LAYER").ok();
-            let compat = with_run_as_invoker_compat(existing_compat.as_deref());
-            std::process::Command::new(path)
-                .args(args)
-                .env("__COMPAT_LAYER", compat)
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| format!("failed to launch installer: {e}"))
-        }
+    let args = update_installer_args(plan.scope);
+    if plan.elevate {
+        launch_elevated(path, &args.join(" "))
+    } else {
+        let existing_compat = std::env::var("__COMPAT_LAYER").ok();
+        let compat = with_run_as_invoker_compat(existing_compat.as_deref());
+        std::process::Command::new(path)
+            .args(args)
+            .env("__COMPAT_LAYER", compat)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to launch installer: {e}"))
     }
 }
 
@@ -328,11 +350,9 @@ mod tests {
 
     #[test]
     fn install_scope_properties() {
-        assert!(InstallScope::AllUsers.is_elevated());
         assert_eq!(InstallScope::AllUsers.nsis_mode_flag(), "/AllUsers");
         assert_eq!(InstallScope::AllUsers.mode_name(), "AllUsers");
 
-        assert!(!InstallScope::CurrentUser.is_elevated());
         assert_eq!(InstallScope::CurrentUser.nsis_mode_flag(), "/CurrentUser");
         assert_eq!(InstallScope::CurrentUser.mode_name(), "CurrentUser");
     }
@@ -549,6 +569,86 @@ mod tests {
     }
 
     #[test]
+    fn resolve_launch_plan_decouples_elevation_from_scope() {
+        let pf_roots = vec![
+            "C:\\Program Files".to_string(),
+            "C:\\Program Files (x86)".to_string(),
+        ];
+        let hklm = Some("\"C:\\Program Files\\ZTerm\"");
+        let hkcu = Some("\"C:\\Users\\alice\\AppData\\Local\\ZTerm\"");
+
+        // HKLM-only or dual HKLM match -> AllUsers + elevate.
+        assert_eq!(
+            resolve_launch_plan("C:\\Program Files\\ZTerm\\zterm.exe", hklm, hkcu, &pf_roots),
+            UpdateLaunchPlan {
+                scope: InstallScope::AllUsers,
+                elevate: true,
+            }
+        );
+
+        // Custom-root HKLM outside Program Files -> AllUsers + elevate.
+        assert_eq!(
+            resolve_launch_plan(
+                "D:\\Program Files\\ZTerm\\zterm.exe",
+                Some("\"D:\\Program Files\\ZTerm\""),
+                hkcu,
+                &pf_roots
+            ),
+            UpdateLaunchPlan {
+                scope: InstallScope::AllUsers,
+                elevate: true,
+            }
+        );
+
+        // HKCU in per-user AppData -> CurrentUser + non-elevated.
+        assert_eq!(
+            resolve_launch_plan(
+                "C:\\Users\\alice\\AppData\\Local\\ZTerm\\zterm.exe",
+                hklm,
+                hkcu,
+                &pf_roots
+            ),
+            UpdateLaunchPlan {
+                scope: InstallScope::CurrentUser,
+                elevate: false,
+            }
+        );
+
+        // Case 7: HKCU "Just for me" install placed inside Program Files ->
+        // preserves CurrentUser mode (/CurrentUser) while still elevating!
+        assert_eq!(
+            resolve_launch_plan(
+                "C:\\Program Files\\UserZTerm\\zterm.exe",
+                None,
+                Some("C:\\Program Files\\UserZTerm"),
+                &pf_roots
+            ),
+            UpdateLaunchPlan {
+                scope: InstallScope::CurrentUser,
+                elevate: true,
+            }
+        );
+
+        // Env-root fallback without registry entries -> AllUsers + elevate.
+        assert_eq!(
+            resolve_launch_plan("C:\\Program Files\\ZTerm\\zterm.exe", None, None, &pf_roots),
+            UpdateLaunchPlan {
+                scope: InstallScope::AllUsers,
+                elevate: true,
+            }
+        );
+
+        // Dev/portable build outside PF -> CurrentUser + non-elevated.
+        assert_eq!(
+            resolve_launch_plan("E:\\Portable\\ZTerm\\zterm.exe", hklm, hkcu, &pf_roots),
+            UpdateLaunchPlan {
+                scope: InstallScope::CurrentUser,
+                elevate: false,
+            }
+        );
+    }
+
+    #[test]
     fn compat_layer_appends_run_as_invoker_cleanly() {
         assert_eq!(with_run_as_invoker_compat(None), "RunAsInvoker");
         assert_eq!(with_run_as_invoker_compat(Some("")), "RunAsInvoker");
@@ -731,7 +831,7 @@ mod tests {
         let mut line = String::new();
         let mut ready = false;
         while reader.read_line(&mut line).expect("read child stdout") > 0 {
-            if line.trim() == "READY" {
+            if line.trim().ends_with("READY") {
                 ready = true;
                 break;
             }
