@@ -36,3 +36,7 @@ LangString webview2Downloading ${LANG_SIMPCHINESE} "正在下载 WebView2 引导
 LangString webview2InstallError ${LANG_SIMPCHINESE} "错误：安装 WebView2 时失败，错误代码：$1"
 LangString webview2InstallSuccess ${LANG_SIMPCHINESE} "成功安装 WebView2"
 LangString deleteAppData ${LANG_SIMPCHINESE} "删除当前账户的应用数据（自定义数据目录除外）"
+LangString waitingForAppExit ${LANG_SIMPCHINESE} "正在等待 $INSTDIR 中的 ${PRODUCTNAME} 退出..."
+LangString targetAppRunning ${LANG_SIMPCHINESE} "$INSTDIR 中的 ${PRODUCTNAME} 仍在运行。请关闭后再试。"
+LangString targetAppRunningRetry ${LANG_SIMPCHINESE} "以下目录中的 ${PRODUCTNAME} 仍在运行：$\n$INSTDIR$\n$\n请关闭该安装目录的所有窗口后点击“重试”继续，或点击“取消”中止操作。"
+LangString targetAppRunningAbort ${LANG_SIMPCHINESE} "$INSTDIR 中的 ${PRODUCTNAME} 仍在运行，操作已中止。"

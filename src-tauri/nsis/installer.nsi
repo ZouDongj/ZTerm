@@ -12,6 +12,13 @@
 ;    removes the current account's %APPDATA%\ZTerm and %LOCALAPPDATA%\ZTerm
 ;    trees alongside the WebView2 bundle cache (never following a custom
 ;    data directory pointer, and never running during updates/passive/silent).
+; 3. Target-binary lock guard (UPD-01): replaces CheckIfAppIsRunning in both
+;    Install (before NSIS_HOOK_PREINSTALL) and Uninstall (before
+;    NSIS_HOOK_PREUNINSTALL / Delete) with a directory-scoped CreateFileW
+;    sharing probe on "$INSTDIR\${MAINBINARYNAME}.exe" (zero KillProcess).
+; 4. Dual-install MultiUser fallback (UPD-02): preserves AllUsers in .onInit
+;    when both HKLM and HKCU installs exist without an explicit mode switch,
+;    and matches $INSTDIR against HKLM/HKCU install paths in un.onInit.
 ; ────────────────────────────────────────────────────────────────────────────
 Unicode true
 ManifestDPIAware true
@@ -493,6 +500,148 @@ FunctionEnd
   !include "{{this}}"
 {{/each}}
 
+; ZTerm patch: detect explicit /AllUsers or /CurrentUser CLI switches (UPD-02).
+!macro ZTERM_HAS_EXPLICIT_INSTALL_MODE OUT_VAR
+  StrCpy ${OUT_VAR} 0
+  ${GetOptions} $CMDLINE "/AllUsers" $R0
+  ${IfNot} ${Errors}
+    StrCpy ${OUT_VAR} 1
+  ${Else}
+    ${GetOptions} $CMDLINE "/CurrentUser" $R0
+    ${IfNot} ${Errors}
+      StrCpy ${OUT_VAR} 1
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+!macroend
+
+; ZTerm patch: normalize trailing backslash without stripping a drive root (UPD-02).
+!macro ZTERM_STRIP_TRAILING_BACKSLASH VAR
+  ${DoWhile} ${VAR} != ""
+    StrCpy $R9 ${VAR} 1 -1
+    ${If} $R9 != "\"
+      ${Break}
+    ${EndIf}
+    StrLen $R9 ${VAR}
+    ${If} $R9 = 3
+      StrCpy $R9 ${VAR} 2 1
+      ${If} $R9 == ":\"
+        ${Break}
+      ${EndIf}
+    ${EndIf}
+    StrCpy ${VAR} ${VAR} -1
+  ${Loop}
+!macroend
+
+; ZTerm patch: directory-scoped target-binary lock guard without KillProcess (UPD-01).
+!macro DEFINE_ZTERM_TARGET_GUARD UNPREFIX
+Function ${UNPREFIX}ZTermIsTargetBinaryLocked
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $2 0
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ; GENERIC_WRITE (0x40000000), FILE_SHARE_READ (1), OPEN_EXISTING (3), FILE_ATTRIBUTE_NORMAL (0x80).
+    ; ?e always pushes GetLastError() on the stack, so Pop $1 runs unconditionally.
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${MAINBINARYNAME}.exe", i 0x40000000, i 1, p 0, i 3, i 0x80, p 0) p .r0 ?e'
+    Pop $1
+    ${If} $0 P= -1
+      ; Only ERROR_SHARING_VIOLATION (32) proves another handle holds the binary.
+      ${If} $1 = 32
+        StrCpy $2 1
+      ${EndIf}
+    ${Else}
+      ${If} $0 P<> 0
+        System::Call 'kernel32::CloseHandle(p r0)'
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 $2
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+Function ${UNPREFIX}ZTermPollTargetUnlock
+  Exch $2
+  Push $0
+  Push $1
+  StrCpy $0 1
+  StrCpy $1 0
+  ${DoWhile} $1 < $2
+    Sleep 200
+    Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+    Pop $0
+    ${If} $0 = 0
+      ${Break}
+    ${EndIf}
+    IntOp $1 $1 + 1
+  ${Loop}
+  Pop $1
+  StrCpy $2 $0
+  Pop $0
+  Exch $2
+FunctionEnd
+
+Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
+  Push $0
+  Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+  Pop $0
+  ${If} $0 = 0
+    Goto done
+  ${EndIf}
+
+  ; In /UPDATE mode, wait up to 12s (60 x 200ms) for the exiting process in $INSTDIR.
+  ${If} $UpdateMode = 1
+    DetailPrint "$(waitingForAppExit)"
+    Push 60
+    Call ${UNPREFIX}ZTermPollTargetUnlock
+    Pop $0
+    ${If} $0 = 0
+      Goto done
+    ${EndIf}
+  ${EndIf}
+
+  prompt_loop:
+    ${If} ${Silent}
+      System::Call 'kernel32::AttachConsole(i -1) i .r0'
+      ${If} $0 <> 0
+        System::Call 'kernel32::GetStdHandle(i -11) p .r0'
+        ${If} $0 P<> 0
+        ${AndIf} $0 P<> -1
+          System::Call 'kernel32::SetConsoleTextAttribute(p r0, i 0x0004)'
+          FileWrite $0 "$(targetAppRunning)$\n"
+        ${EndIf}
+      ${EndIf}
+      Abort
+    ${EndIf}
+
+    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "$(targetAppRunningRetry)" IDRETRY retry_wait
+    Abort "$(targetAppRunningAbort)"
+
+  retry_wait:
+    Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+    Pop $0
+    ${If} $0 = 0
+      Goto done
+    ${EndIf}
+    ; Brief 1.6s grace poll (8 x 200ms) for a process already mid-shutdown.
+    Push 8
+    Call ${UNPREFIX}ZTermPollTargetUnlock
+    Pop $0
+    ${If} $0 = 0
+      Goto done
+    ${EndIf}
+    Goto prompt_loop
+
+  done:
+    Pop $0
+FunctionEnd
+!macroend
+
+!insertmacro DEFINE_ZTERM_TARGET_GUARD ""
+!insertmacro DEFINE_ZTERM_TARGET_GUARD "un."
+
 Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
@@ -539,6 +688,20 @@ Function .onInit
 
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
+    ; ZTerm patch: dual-install fallback when neither /AllUsers nor /CurrentUser
+    ; was passed explicitly (UPD-02). MultiUser checks HKLM "CurrentUser" and
+    ; falls through to HKCU "CurrentUser" even when HKLM "AllUsers" is set.
+    !insertmacro ZTERM_HAS_EXPLICIT_INSTALL_MODE $0
+    ${If} $0 = 0
+    ${AndIf} $MultiUser.InstallMode == "CurrentUser"
+      ${If} $MultiUser.Privileges == "Admin"
+      ${OrIf} $MultiUser.Privileges == "Power"
+        ReadRegStr $1 HKLM "${UNINSTKEY}" "AllUsers"
+        ${If} $1 != ""
+          Call MultiUser.InstallMode.AllUsers
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
   !endif
 FunctionEnd
 
@@ -655,13 +818,14 @@ Section WebView2
 SectionEnd
 
 Section Install
+  ; ZTerm patch: guard target binary before touching $INSTDIR or preinstall hooks (UPD-01).
+  Call ZTermWaitOrPromptTargetBinary
+
   SetOutPath $INSTDIR
 
   !ifmacrodef NSIS_HOOK_PREINSTALL
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
-
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -777,6 +941,29 @@ Function un.onInit
 
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_UNINIT
+    ; ZTerm patch: dual-install fallback for uninstaller matching $INSTDIR (UPD-02).
+    !insertmacro ZTERM_HAS_EXPLICIT_INSTALL_MODE $0
+    ${If} $0 = 0
+      StrCpy $1 $INSTDIR
+      !insertmacro ZTERM_STRIP_TRAILING_BACKSLASH $1
+      ReadRegStr $2 HKLM "${MANUPRODUCTKEY}" ""
+      !insertmacro ZTERM_STRIP_TRAILING_BACKSLASH $2
+      ReadRegStr $3 HKCU "${MANUPRODUCTKEY}" ""
+      !insertmacro ZTERM_STRIP_TRAILING_BACKSLASH $3
+      StrCpy $R1 0
+      ${If} $MultiUser.Privileges == "Admin"
+      ${OrIf} $MultiUser.Privileges == "Power"
+        StrCpy $R1 1
+      ${EndIf}
+      ${If} $2 != ""
+      ${AndIf} $1 == $2
+      ${AndIf} $R1 = 1
+        Call un.MultiUser.InstallMode.AllUsers
+      ${ElseIf} $3 != ""
+      ${AndIf} $1 == $3
+        Call un.MultiUser.InstallMode.CurrentUser
+      ${EndIf}
+    ${EndIf}
   !endif
 
   !insertmacro MUI_UNGETLANGUAGE
@@ -793,12 +980,12 @@ Function un.onInit
 FunctionEnd
 
 Section Uninstall
+  ; ZTerm patch: guard target binary before preuninstall hooks or deleting executable (UPD-01).
+  Call un.ZTermWaitOrPromptTargetBinary
 
   !ifmacrodef NSIS_HOOK_PREUNINSTALL
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
-
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Delete the app directory and its content from disk
   ; Copy main executable

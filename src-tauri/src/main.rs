@@ -9,6 +9,7 @@ mod precise_timer;
 mod sftp_panel_ops;
 mod system_animation;
 mod update_http;
+mod update_install;
 mod update_release;
 mod zterm;
 
