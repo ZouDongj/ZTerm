@@ -1,5 +1,5 @@
 // Shared renderer VM harness (factored from tests/terminal-search.test.mjs,
-// batch 04). Runs the REAL terminal.js / tabs.js / split-layout.js /
+// batch 04). Runs the REAL terminal.js / terminal-search.js / tabs.js / split-layout.js /
 // pane-fields.js / ssh-attempts.js / tab-title-utils.js / ipc.js and the REAL
 // vendored addon-search.js in one VM; faked is only the environment:
 //

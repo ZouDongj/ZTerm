@@ -37,7 +37,7 @@ import { loadVm, wiredTab, wiredSplitTab } from './helpers/renderer-vm.mjs';
 
 // Harness: tests/helpers/renderer-vm.mjs (factored in batch 04, identical
 // REAL/FAKE contract to the inline harness this file used before): the REAL
-// vendored addon-search.js plus terminal.js / tabs.js / split-layout.js /
+// vendored addon-search.js plus terminal.js / terminal-search.js / tabs.js / split-layout.js /
 // pane-fields.js / ssh-attempts.js / tab-title-utils.js / ipc.js run in one
 // VM; faked are the DOM, the queued timers, the IPC bus, the clipboard and
 // the buffer-model RealTerm (whose disposed focus() throw is a strict

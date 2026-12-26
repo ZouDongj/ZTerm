@@ -18,7 +18,7 @@
 //
 // Fixture K drives the REAL shortcuts.js dispatcher + REAL utils.js stack +
 // REAL settings.js color picker (page load order) over a fake DOM. Fixture R
-// drives the shared renderer VM (REAL terminal.js + tabs.js + vendored
+// drives the shared renderer VM (REAL terminal.js + terminal-search.js + tabs.js + vendored
 // addon-search.js) with the REAL utils.js/shortcut-utils.js/shortcuts.js
 // injected in page order. Faked in both: only DOM, timers, ipc.
 import test from 'node:test';
@@ -171,7 +171,7 @@ test('(control) nothing open, terminal focused: Esc still passes through to xter
     assert.equal(ev.propagationStopped, false);
 });
 
-// ── Fixture R: real terminal.js/tabs.js/addon-search + injected stack ───────
+// ── Fixture R: real terminal.js/terminal-search.js/tabs.js/addon-search + injected stack ─
 // loadVm() already ran the terminal stack; the REAL utils.js (modal layer
 // stack) and shortcut-utils.js + shortcuts.js (Esc dispatcher) are injected
 // afterwards in page order. The require bag hands utils.js the SAME ipc/xterm
