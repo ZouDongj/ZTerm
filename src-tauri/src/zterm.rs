@@ -1623,17 +1623,16 @@ enum AccountSeed {
 //   1. a valid custom dataDir pointer already routes this account to its own
 //      dir — nothing to seed;
 //   2. an existing config in the target dir wins — never overwritten;
-//   3. the seed source is the legacy release config (`<exe>/data/config.json`
-//      of pre-isolation builds), falling back to the anchor mirror when the
-//      legacy copy is gone;
+//   3. account-local sources (the roaming anchor mirror or a legacy copy inside
+//      the current account's dirs) copy verbatim, while external shared
+//      sources retain only portable UI/bookmark preferences; invalid or empty
+//      filtered external configs fall through to the anchor mirror;
 //   4. the seed publishes through a unique temp sibling plus a
 //      non-overwriting hard link, so a concurrent writer can never be clobbered.
-// Only config.json travels: sibling files (private keys) are never copied,
-// and DPAPI ciphertext inside the config stays bound to the account that
-// encrypted it — a copied file grants no new decryption or authorization.
-// A publish failure publishes nothing and suppresses default-config saves for
-// the process (CONFIG_SEED_PENDING): the seed retries on the next launch
-// instead of masking the seed source's data with derived defaults.
+// Only config.json is seeded: sibling files (private keys) are never copied.
+// Account-local publish or read failures suppress default-config saves for the
+// process (CONFIG_SEED_PENDING) so the next launch can retry instead of masking
+// user settings with defaults.
 // Dev builds resolve the anchor dir itself as the data dir, so the existing
 // target check makes this a natural no-op there.
 pub fn migrate_legacy_config() {
@@ -1711,42 +1710,72 @@ fn seed_account_config_inner(
     if config_has_content(&target) {
         return AccountSeed::Skipped;
     }
-    // A zero-length remnant counts as absent (same rule as the data-dir
-    // switch): clear it so the non-overwriting publish can land. Anything
-    // with content keeps winning above.
-    if matches!(std::fs::metadata(&target), Ok(meta) if meta.is_file() && meta.len() == 0) {
+    // A zero-length regular file remnant counts as absent (same rule as the
+    // data-dir switch): clear it so the non-overwriting publish can land.
+    // Check via symlink_metadata so symbolic links are left untouched rather
+    // than unlinking user links (a symlink to a zero-length target stays in
+    // place and fails publish cleanly until resolved).
+    if matches!(std::fs::symlink_metadata(&target), Ok(meta) if meta.is_file() && meta.len() == 0) {
         if let Err(error) = std::fs::remove_file(&target) {
             eprintln!("[zterm] remove {} failed: {error}", target.display());
             return AccountSeed::Failed;
         }
     }
-    let seed = legacy
-        .filter(|path| config_has_content(path))
-        .or_else(|| (anchor != target && config_has_content(anchor)).then_some(anchor));
-    let Some(seed) = seed else {
+    let mut chosen_bytes: Option<Vec<u8>> = None;
+    if let Some(legacy_path) = legacy.filter(|path| config_has_content(path)) {
+        match crate::config_seed::read_and_classify_seed_file(legacy_path, anchor, target_dir) {
+            Ok((crate::config_seed::SeedOrigin::InAccount, bytes)) => {
+                chosen_bytes = Some(bytes);
+            }
+            Ok((crate::config_seed::SeedOrigin::External, bytes)) => {
+                chosen_bytes = crate::config_seed::prepare_external_seed_bytes(&bytes);
+                if chosen_bytes.is_none() {
+                    eprintln!(
+                        "[zterm] skipped empty or invalid external seed config at {}",
+                        legacy_path.display()
+                    );
+                }
+            }
+            Err(error) => {
+                if crate::config_seed::classify_seed_origin(legacy_path, anchor, target_dir)
+                    == crate::config_seed::SeedOrigin::InAccount
+                {
+                    eprintln!("[zterm] read {} failed: {error}", legacy_path.display());
+                    return AccountSeed::Failed;
+                }
+                eprintln!(
+                    "[zterm] skipped unreadable external seed config at {}: {error}",
+                    legacy_path.display()
+                );
+            }
+        }
+    }
+    if chosen_bytes.is_none() && anchor != target && config_has_content(anchor) {
+        match std::fs::read(anchor) {
+            Ok(bytes) => chosen_bytes = Some(bytes),
+            Err(error) => {
+                eprintln!("[zterm] read {} failed: {error}", anchor.display());
+                return AccountSeed::Failed;
+            }
+        }
+    }
+    let Some(to_write) = chosen_bytes else {
         return AccountSeed::Skipped;
     };
-    match publish_account_seed(seed, target_dir, &target) {
+    match publish_account_seed_bytes(&to_write, target_dir, &target) {
         Ok(true) => AccountSeed::Seeded,
         Ok(false) => AccountSeed::Skipped,
         Err(()) => AccountSeed::Failed,
     }
 }
 
-/// Write the seed bytes to a unique temp sibling, flush them, then publish
-/// with a hard link: linking fails when the target already exists, so the
-/// publish can never overwrite an account config that appeared meanwhile.
-/// Returns Ok(false) for that benign lost race, Err(()) when nothing was
-/// published. The temp sibling is removed on every path.
+/// Read `seed` and publish it into `target` via [`publish_account_seed_bytes`].
+#[cfg(test)]
 fn publish_account_seed(
     seed: &std::path::Path,
     target_dir: &std::path::Path,
     target: &std::path::Path,
 ) -> Result<bool, ()> {
-    if let Err(error) = std::fs::create_dir_all(target_dir) {
-        eprintln!("[zterm] create {} failed: {error}", target_dir.display());
-        return Err(());
-    }
     let bytes = match std::fs::read(seed) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1754,6 +1783,23 @@ fn publish_account_seed(
             return Err(());
         }
     };
+    publish_account_seed_bytes(&bytes, target_dir, target)
+}
+
+/// Write `bytes` to a unique temp sibling, flush them, then publish with a
+/// hard link: linking fails when the target already exists, so the publish can
+/// never overwrite an account config that appeared meanwhile.
+/// Returns Ok(false) for that benign lost race, Err(()) when nothing was
+/// published. The temp sibling is removed on every path.
+fn publish_account_seed_bytes(
+    bytes: &[u8],
+    target_dir: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<bool, ()> {
+    if let Err(error) = std::fs::create_dir_all(target_dir) {
+        eprintln!("[zterm] create {} failed: {error}", target_dir.display());
+        return Err(());
+    }
     let tmp = target_dir.join(format!("config.json.{}-seed.tmp", unique_file_suffix()));
     let publish = (|| -> std::io::Result<bool> {
         use std::io::Write;
@@ -1761,7 +1807,7 @@ fn publish_account_seed(
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         match std::fs::hard_link(&tmp, target) {
@@ -21467,13 +21513,385 @@ mod tests {
         );
         let seeded = read_json(&target_dir.join("config.json"));
         assert_eq!(seeded["appearance"]["fontSize"], 21);
-        assert_eq!(seeded["lastTabs"], json!(["legacy-tab"]));
-        // The seed is a verbatim copy: the legacy shared file is untouched.
+        assert!(
+            seeded.get("lastTabs").is_none(),
+            "external legacy config must not carry lastTabs into the account"
+        );
+        // The external legacy file itself is untouched.
         assert_eq!(
             read_json(&legacy)["appearance"]["fontSize"],
             json!(21),
             "the legacy shared config must not be modified or removed"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn account_seed_preserves_in_account_legacy_config_verbatim() {
+        let root = config_test_dir("seed-in-account-legacy");
+        let anchor = root.join("users/a/AppData/Roaming/ZTerm/config.json");
+        let target_dir = root.join("users/a/AppData/Local/ZTerm");
+        let legacy = target_dir.join("data/config.json");
+        write_json(
+            &legacy,
+            &json!({
+                "appearance": { "fontSize": 22 },
+                "lastTabs": [{ "type": "local", "command": "pwsh.exe" }],
+                "profiles": [{ "id": "custom", "command": "pwsh.exe" }],
+                "quickCommands": [{ "name": "uptime", "cmd": "uptime" }],
+                "terminal": { "defaultShell": "custom", "updateProxy": "http://127.0.0.1:7890" },
+                "sshProfiles": [{
+                    "id": "s1",
+                    "host": "10.0.0.1",
+                    "encryptedPassword": "enc",
+                    "privateKeyPath": "C:/keys/id_ed25519",
+                    "loginScripts": [{ "expect": "$", "send": "ls" }]
+                }]
+            }),
+        );
+        assert_eq!(
+            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            AccountSeed::Seeded
+        );
+        let seeded = read_json(&target_dir.join("config.json"));
+        assert_eq!(seeded["lastTabs"][0]["command"], "pwsh.exe");
+        assert_eq!(seeded["profiles"][0]["id"], "custom");
+        assert_eq!(seeded["quickCommands"][0]["name"], "uptime");
+        assert_eq!(seeded["terminal"]["defaultShell"], "custom");
+        assert_eq!(seeded["terminal"]["updateProxy"], "http://127.0.0.1:7890");
+        assert_eq!(seeded["sshProfiles"][0]["encryptedPassword"], "enc");
+        assert_eq!(
+            seeded["sshProfiles"][0]["privateKeyPath"],
+            "C:/keys/id_ed25519"
+        );
+        assert_eq!(seeded["sshProfiles"][0]["loginScripts"][0]["send"], "ls");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn account_seed_preserves_anchor_mirror_verbatim() {
+        let root = config_test_dir("seed-anchor-verbatim");
+        let anchor = root.join("users/a/AppData/Roaming/ZTerm/config.json");
+        let target_dir = root.join("users/a/AppData/Local/ZTerm");
+        write_json(
+            &anchor,
+            &json!({
+                "appearance": { "fontSize": 19 },
+                "lastTabs": [{ "type": "local", "command": "cmd.exe" }],
+                "profiles": [{ "id": "custom", "command": "pwsh.exe" }],
+                "quickCommands": [{ "name": "who", "cmd": "whoami" }],
+                "terminal": { "defaultShell": "custom" },
+                "sshProfiles": [{
+                    "id": "s1",
+                    "host": "10.0.0.2",
+                    "encryptedPassword": "enc",
+                    "privateKeyPath": "C:/keys/id_rsa",
+                    "loginScripts": [{ "expect": "$", "send": "id" }]
+                }]
+            }),
+        );
+        assert_eq!(
+            seed_account_config(&anchor, &target_dir, None),
+            AccountSeed::Seeded
+        );
+        let seeded = read_json(&target_dir.join("config.json"));
+        assert_eq!(seeded["lastTabs"][0]["command"], "cmd.exe");
+        assert_eq!(seeded["profiles"][0]["id"], "custom");
+        assert_eq!(seeded["quickCommands"][0]["name"], "who");
+        assert_eq!(seeded["terminal"]["defaultShell"], "custom");
+        assert_eq!(seeded["sshProfiles"][0]["encryptedPassword"], "enc");
+        assert_eq!(seeded["sshProfiles"][0]["privateKeyPath"], "C:/keys/id_rsa");
+        assert_eq!(seeded["sshProfiles"][0]["loginScripts"][0]["send"], "id");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn account_seed_sanitizes_external_legacy_config_fields() {
+        let root = config_test_dir("seed-external-sanitize");
+        let anchor = root.join("users/a/AppData/Roaming/ZTerm/config.json");
+        let target_dir = root.join("users/a/AppData/Local/ZTerm");
+        let legacy = root.join("install/data/config.json");
+        write_json(
+            &legacy,
+            &json!({
+                "version": 1,
+                "appearance": { "fontSize": 21, "theme": "dark" },
+                "shortcuts": { "newTab": "Ctrl+T" },
+                "highlightRules": [{ "id": "h1", "text": "WARN", "enabled": true, "isRegExp": false, "foregroundColor": "#ffaa00" }],
+                "highlightEnabled": true,
+                "highlightAlternateDisable": false,
+                "lastTabs": [{ "type": "ssh", "profileId": "s1" }],
+                "profiles": [{ "id": "override", "command": "powershell.exe" }],
+                "quickCommands": [{ "name": "q1", "cmd": "echo hi" }],
+                "dataDir": "D:/other",
+                "terminal": {
+                    "cursor": "block",
+                    "scrollback": 8000,
+                    "defaultShell": "override",
+                    "startupDir": "C:/temp",
+                    "updateProxy": "http://127.0.0.1:8080",
+                    "osc52": true
+                },
+                "sshProfiles": [{
+                    "id": "s1",
+                    "name": "Dev Box",
+                    "group": "Team",
+                    "host": "192.0.2.5",
+                    "port": 2200,
+                    "username": "alice",
+                    "note": "jump",
+                    "encryptedPassword": "v10:other-account",
+                    "password": "plain",
+                    "privateKeyPath": "C:/shared/key",
+                    "loginScripts": [{ "expect": "$", "send": "env" }]
+                }]
+            }),
+        );
+        assert_eq!(
+            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            AccountSeed::Seeded
+        );
+        let seeded_path = target_dir.join("config.json");
+        let seeded = read_json(&seeded_path);
+        assert_eq!(seeded["appearance"]["fontSize"], 21);
+        assert_eq!(seeded["shortcuts"]["newTab"], "Ctrl+T");
+        assert_eq!(seeded["highlightRules"][0]["id"], "h1");
+        assert_eq!(seeded["terminal"]["cursor"], "block");
+        assert_eq!(seeded["terminal"]["scrollback"], 8000);
+        assert!(seeded["terminal"].get("defaultShell").is_none());
+        assert!(seeded["terminal"].get("startupDir").is_none());
+        assert!(seeded["terminal"].get("updateProxy").is_none());
+        assert!(seeded["terminal"].get("osc52").is_none());
+        assert!(seeded.get("lastTabs").is_none());
+        assert!(seeded.get("profiles").is_none());
+        assert!(seeded.get("quickCommands").is_none());
+        assert!(seeded.get("dataDir").is_none());
+        assert_eq!(seeded["sshProfiles"][0]["host"], "192.0.2.5");
+        assert_eq!(seeded["sshProfiles"][0]["port"], 2200);
+        assert_eq!(seeded["sshProfiles"][0]["username"], "alice");
+        assert!(seeded["sshProfiles"][0].get("encryptedPassword").is_none());
+        assert!(seeded["sshProfiles"][0].get("password").is_none());
+        assert!(seeded["sshProfiles"][0].get("privateKeyPath").is_none());
+        assert!(seeded["sshProfiles"][0].get("loginScripts").is_none());
+
+        let loaded = load_config_from(&seeded_path, &anchor);
+        assert_eq!(loaded["lastTabs"], json!([]));
+        assert_eq!(loaded["profiles"][0]["id"], "powershell");
+        assert_eq!(loaded["sshProfiles"][0]["host"], "192.0.2.5");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn account_seed_filters_appearance_to_visual_keys_and_keeps_explicit_osc52_false() {
+        let root = config_test_dir("seed-appearance-filter");
+        let anchor = root.join("users/a/AppData/Roaming/ZTerm/config.json");
+        let target = root.join("users/a/AppData/Local/ZTerm");
+        let legacy = root.join("install/data/config.json");
+        write_json(
+            &legacy,
+            &json!({
+                "appearance": {
+                    "fontSize": 17,
+                    "startupDir": "D:/extra-startup",
+                    "defaultShell": "extra-shell",
+                    "updateProxy": "http://127.0.0.1:9999",
+                    "osc52": true
+                },
+                "terminal": {
+                    "osc52": false,
+                    "cursor": "bar"
+                }
+            }),
+        );
+        assert_eq!(
+            seed_account_config(&anchor, &target, Some(&legacy)),
+            AccountSeed::Seeded
+        );
+        let seeded = read_json(&target.join("config.json"));
+        assert_eq!(seeded["appearance"]["fontSize"], 17);
+        assert!(seeded["appearance"].get("startupDir").is_none());
+        assert!(seeded["appearance"].get("defaultShell").is_none());
+        assert!(seeded["appearance"].get("updateProxy").is_none());
+        assert!(seeded["appearance"].get("osc52").is_none());
+        assert_eq!(seeded["terminal"]["osc52"], false);
+        assert_eq!(seeded["terminal"]["cursor"], "bar");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn account_seed_stripped_only_external_config_falls_back_to_anchor() {
+        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let root = config_test_dir("seed-stripped-empty");
+        let anchor_a = root.join("users/a/AppData/Roaming/ZTerm/config.json");
+        let target_a = root.join("users/a/AppData/Local/ZTerm");
+        let legacy_stripped = root.join("install/data/config.json");
+        write_json(
+            &legacy_stripped,
+            &json!({
+                "lastTabs": [{ "type": "local", "command": "cmd.exe" }],
+                "profiles": [{ "id": "custom", "command": "pwsh.exe" }],
+                "appearance": { "startupDir": "D:/bad" }
+            }),
+        );
+        write_json(&anchor_a, &json!({ "appearance": { "fontSize": 19 } }));
+
+        assert_eq!(
+            seed_account_config(&anchor_a, &target_a, Some(&legacy_stripped)),
+            AccountSeed::Seeded
+        );
+        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            read_json(&target_a.join("config.json"))["appearance"]["fontSize"],
+            19
+        );
+
+        let anchor_b = root.join("users/b/AppData/Roaming/ZTerm/config.json");
+        let target_b = root.join("users/b/AppData/Local/ZTerm");
+        assert_eq!(
+            seed_account_config(&anchor_b, &target_b, Some(&legacy_stripped)),
+            AccountSeed::Skipped
+        );
+        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut cfg = default_config();
+        cfg["appearance"]["fontSize"] = json!(24);
+        save_config_to(&target_b.join("config.json"), &anchor_b, &cfg).unwrap();
+        assert_eq!(
+            read_json(&target_b.join("config.json"))["appearance"]["fontSize"],
+            24
+        );
+
+        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn account_seed_unreadable_file_branches_by_origin() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // External non-empty file locked with share_mode(0): config_has_content is true,
+        // read_and_classify_seed_file returns Err, and seed falls back to anchor without suppressing saves.
+        let root = config_test_dir("seed-unreadable-origin");
+        let external_legacy = root.join("install/data/config.json");
+        write_json(
+            &external_legacy,
+            &json!({ "appearance": { "fontSize": 22 } }),
+        );
+        let ext_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&external_legacy)
+            .unwrap();
+
+        let anchor_a = root.join("users/a/AppData/Roaming/ZTerm/config.json");
+        let target_a = root.join("users/a/AppData/Local/ZTerm");
+        write_json(&anchor_a, &json!({ "appearance": { "fontSize": 18 } }));
+        assert_eq!(
+            seed_account_config(&anchor_a, &target_a, Some(&external_legacy)),
+            AccountSeed::Seeded
+        );
+        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            read_json(&target_a.join("config.json"))["appearance"]["fontSize"],
+            18
+        );
+
+        let anchor_b = root.join("users/b/AppData/Roaming/ZTerm/config.json");
+        let target_b = root.join("users/b/AppData/Local/ZTerm");
+        assert_eq!(
+            seed_account_config(&anchor_b, &target_b, Some(&external_legacy)),
+            AccountSeed::Skipped
+        );
+        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        drop(ext_lock);
+
+        // Account-local non-empty file locked with share_mode(0): config_has_content is true,
+        // read_and_classify_seed_file returns Err, and InAccount origin fails closed + suppresses saves.
+        let anchor_c = root.join("users/c/AppData/Roaming/ZTerm/config.json");
+        let target_c = root.join("users/c/AppData/Local/ZTerm");
+        let in_account_legacy = target_c.join("data/config.json");
+        write_json(
+            &in_account_legacy,
+            &json!({ "appearance": { "fontSize": 27 } }),
+        );
+        let local_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&in_account_legacy)
+            .unwrap();
+        assert_eq!(
+            seed_account_config(&anchor_c, &target_c, Some(&in_account_legacy)),
+            AccountSeed::Failed
+        );
+        assert!(CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        let save_err = save_config_to(&target_c.join("config.json"), &anchor_c, &default_config())
+            .unwrap_err();
+        assert!(save_err.contains("seed"), "{save_err}");
+
+        // Next launch after lock release: seed succeeds cleanly.
+        drop(local_lock);
+        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            seed_account_config(&anchor_c, &target_c, Some(&in_account_legacy)),
+            AccountSeed::Seeded
+        );
+        assert_eq!(
+            read_json(&target_c.join("config.json"))["appearance"]["fontSize"],
+            27
+        );
+
+        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn account_seed_invalid_external_json_falls_back_to_anchor_and_never_suppresses_saves() {
+        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let root = config_test_dir("seed-invalid-external");
+        let anchor_a = root.join("users/a/AppData/Roaming/ZTerm/config.json");
+        let target_a = root.join("users/a/AppData/Local/ZTerm");
+        let legacy_bad = root.join("install/data/config.json");
+        std::fs::create_dir_all(legacy_bad.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_bad, b"{not valid json").unwrap();
+        write_json(&anchor_a, &json!({ "appearance": { "fontSize": 18 } }));
+
+        assert_eq!(
+            seed_account_config(&anchor_a, &target_a, Some(&legacy_bad)),
+            AccountSeed::Seeded
+        );
+        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            read_json(&target_a.join("config.json"))["appearance"]["fontSize"],
+            18
+        );
+
+        let anchor_b = root.join("users/b/AppData/Roaming/ZTerm/config.json");
+        let target_b = root.join("users/b/AppData/Local/ZTerm");
+        assert_eq!(
+            seed_account_config(&anchor_b, &target_b, Some(&legacy_bad)),
+            AccountSeed::Skipped
+        );
+        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut cfg = default_config();
+        cfg["appearance"]["fontSize"] = json!(25);
+        save_config_to(&target_b.join("config.json"), &anchor_b, &cfg).unwrap();
+        assert_eq!(
+            read_json(&target_b.join("config.json"))["appearance"]["fontSize"],
+            25
+        );
+
+        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -21765,66 +22183,132 @@ mod tests {
     #[test]
     fn installer_locks_legacy_shared_data_to_read_execute_or_aborts() {
         let text = installer_nsh_text();
-        let postinstall = installer_postinstall_macro(&text);
-        let reset = "icacls \"$INSTDIR\\data\" /reset /T /C /Q";
-        let restrict = "icacls \"$INSTDIR\\data\" /inheritance:r /grant:r \"*S-1-5-32-545:(RX)\" /grant:r \"*S-1-5-32-544:(F)\" /grant:r \"*S-1-5-18:(F)\" /T /C /Q";
-        let reset_at = postinstall.find(reset).expect("reset command present");
-        let restrict_at = postinstall
-            .find(restrict)
-            .expect("inheritance cut with explicit Users/Admins/SYSTEM grants present");
-        assert!(
-            reset_at < restrict_at,
-            "the ACL reset (which clears every explicit ACE) must run before the inheritance cut"
+        let expected_sddl =
+            "D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)(A;;0x1200a9;;;S-1-3-4)";
+        assert_eq!(
+            installer_legacy_data_sddl(&text),
+            expected_sddl,
+            "ZTERM_LEGACY_DATA_SDDL must grant SYSTEM F, Administrators F, Users RX, Owner Rights RX with protected DACL"
         );
-        // Enabling inheritance would keep a parent's inheritable Users Modify
-        // alive: only cutting inheritance removes it. Comments are excluded —
-        // the check targets executable lines only.
+        assert!(
+            !installer_nsi_text().contains("ZTERM_LEGACY_DATA_SDDL"),
+            "installer.nsi must never override the shipped SDDL define"
+        );
+
         let code_lines: String = text
             .lines()
             .filter(|line| !line.trim_start().starts_with(';'))
             .collect::<Vec<_>>()
             .join("\n");
+
+        // All positive assertions run against active (non-comment) lines only.
+        assert!(
+            code_lines.contains("S-1-3-4"),
+            "OWNER RIGHTS ACE must be defined"
+        );
+        assert!(
+            code_lines.contains("i 0x00060000") && code_lines.contains("i 0x02200000"),
+            "CreateFileW must open with READ_CONTROL|WRITE_DAC and BACKUP_SEMANTICS|OPEN_REPARSE_POINT"
+        );
+        assert!(
+            code_lines.contains("0x00000400"),
+            "must inspect FILE_ATTRIBUTE_REPARSE_POINT on the open handle"
+        );
+        assert!(
+            code_lines.contains("GetFileInformationByHandle"),
+            "must query attributes and hardlink count on the open handle"
+        );
+        assert!(
+            code_lines.contains("+ 40") && code_lines.contains("$7 > 1"),
+            "must inspect nNumberOfLinks and skip hardlinked files"
+        );
+        assert!(
+            code_lines.contains("GetFinalPathNameByHandleW"),
+            "must verify open handle containment under root"
+        );
+        assert!(
+            code_lines.contains("SetKernelObjectSecurity(p r4, i 4, p $_ZTermAclSD) i .r6 ?e"),
+            "must apply protected SD strictly on the single open handle"
+        );
+        assert!(
+            code_lines.contains("GetFullPathNameW") && code_lines.contains(r"\\?\"),
+            "must normalize root path to extended-length form"
+        );
+        assert!(
+            code_lines.contains("FindFirstFileW")
+                && code_lines.contains("FindNextFileW")
+                && code_lines.contains("FindClose")
+                && code_lines.contains("$8 = 18"),
+            "must enumerate children via Win32 Find*W and fail closed unless ERROR_NO_MORE_FILES (18)"
+        );
+        assert!(
+            code_lines.contains("$1 > 64"),
+            "must enforce bounded recursion depth"
+        );
+        assert!(
+            code_lines.contains("DetailPrint"),
+            "skipped entries must emit DetailPrint diagnostic messages"
+        );
+        let depth_gt_zero = code_lines
+            .find("${If} $1 = 0")
+            .and_then(|start| code_lines[start..].find("${Else}").map(|rel| start + rel))
+            .expect("depth > 0 branch present");
+        let final_path_pos = code_lines[depth_gt_zero..]
+            .find("GetFinalPathNameByHandleW")
+            .expect("containment check present in depth > 0 branch")
+            + depth_gt_zero;
+        let reparse_check_pos = code_lines[depth_gt_zero..]
+            .find("0x00000400")
+            .expect("reparse check present in depth > 0 branch")
+            + depth_gt_zero;
+        assert!(
+            final_path_pos < reparse_check_pos,
+            "containment check must run before locking reparse points in depth > 0"
+        );
+        assert!(
+            code_lines.contains("GetSecurityDescriptorDacl")
+                && code_lines.contains("LocalFree")
+                && code_lines.contains("System::Free")
+                && code_lines.contains("CloseHandle"),
+            "must validate non-null DACL and free all Win32 resources"
+        );
+        assert!(!code_lines.contains("icacls"), "must not invoke icacls");
+        assert!(
+            !code_lines.contains("/T"),
+            "must not use recursive /T tools"
+        );
         assert!(
             !code_lines.contains("/inheritance:e"),
-            "inheritance must be cut, not enabled"
+            "inheritance must stay cut"
         );
-        // S-1-5-20 is NETWORK SERVICE, not Administrators (S-1-5-32-544):
-        // granting the wrong stable SID would hand a service account full
-        // control while leaving Administrators with nothing explicit.
         assert!(
-            !code_lines.contains("*S-1-5-20:"),
-            "NETWORK SERVICE must not receive rights"
+            !code_lines.contains("*S-1-5-20:") && !code_lines.contains("S-1-5-20"),
+            "NETWORK SERVICE SID must not appear"
         );
-        // Only when a legacy data dir actually exists.
-        let gate = postinstall
+
+        let postinstall_code: String = installer_postinstall_macro(&text)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with(';'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let gate = postinstall_code
+            .find("${If} $MultiUser.InstallMode == \"AllUsers\"")
+            .expect("AllUsers mode gate");
+        let exists_gate = postinstall_code
             .find("${If} ${FileExists} \"$INSTDIR\\data\"")
-            .expect("the ACL commands must be gated on an existing legacy data directory");
-        assert!(gate < reset_at);
-        // Every icacls run is checked: Pop immediately after nsExec, and a
-        // non-zero exit aborts the install instead of silently succeeding.
-        let exec_count = postinstall.matches("nsExec::ExecToLog").count();
-        assert_eq!(exec_count, 2, "exactly the two ACL commands run");
-        let aborts = postinstall.matches("Abort").count();
-        assert!(aborts >= 2, "each failing ACL command must abort");
-        let mut cursor = 0;
-        for _ in 0..exec_count {
-            let at = postinstall[cursor..]
-                .find("nsExec::ExecToLog")
-                .expect("nsExec command")
-                + cursor;
-            let follow = &postinstall[at..];
-            let next_code = follow
-                .lines()
-                .skip(1)
-                .map(str::trim)
-                .find(|line| !line.is_empty() && !line.starts_with(';'))
-                .unwrap_or_default();
-            assert!(
-                next_code.starts_with("Pop "),
-                "nsExec must be followed immediately by Pop, found: {next_code}"
-            );
-            cursor = at + "nsExec::ExecToLog".len();
-        }
+            .expect("the ACL restriction must be gated on an existing legacy data directory");
+        let call_at = postinstall_code
+            .find("Call ZTermRestrictLegacyDataTree")
+            .expect("tree restriction call present");
+        let pop_at = postinstall_code
+            .find("Pop $0")
+            .expect("exit code popped after Call");
+        let abort_at = postinstall_code
+            .find("Abort \"could not restrict the ACL of $INSTDIR\\data\"")
+            .expect("non-zero exit must abort");
+        assert!(
+            gate < exists_gate && exists_gate < call_at && call_at < pop_at && pop_at < abort_at
+        );
     }
 
     #[test]
@@ -21844,8 +22328,10 @@ mod tests {
             .find("$MultiUser.InstallMode == \"AllUsers\"")
             .expect("per-machine mode gate");
         assert!(
-            postinstall.find("icacls").is_some_and(|at| at > gate),
-            "ACL commands run only for per-machine installs"
+            postinstall
+                .find("ZTermRestrictLegacyDataTree")
+                .is_some_and(|at| at > gate),
+            "ACL restriction runs only for per-machine installs"
         );
     }
 
@@ -21916,8 +22402,10 @@ mod tests {
             .find("$MultiUser.InstallMode == \"AllUsers\"")
             .expect("the ACL hardening must be gated on the AllUsers install mode");
         assert!(
-            postinstall.find("icacls").is_some_and(|at| at > mode_gate),
-            "ACL commands run only for AllUsers installs"
+            postinstall
+                .find("ZTermRestrictLegacyDataTree")
+                .is_some_and(|at| at > mode_gate),
+            "ACL restriction runs only for AllUsers installs"
         );
         assert!(
             !postinstall.contains("$INSTDIR == \"$PROGRAMFILES"),
@@ -21925,9 +22413,10 @@ mod tests {
         );
     }
 
-    // ── Real-tree ACL proof (fixture under artifacts/e2e-tmp; no Program
-    // Files, no UAC, no installer run — the icacls commands are extracted
-    // verbatim from installer.nsh and executed against the fixture) ──
+    // ── Real-tree ACL policy proof (fixture under artifacts/e2e-tmp; no
+    // Program Files, no installer run — parses ZTERM_LEGACY_DATA_SDDL verbatim
+    // from installer.nsh and mirrors its handle-based Win32 traversal; the
+    // real NSIS hook itself is verified via makensis compilation & probes) ──
 
     fn run_icacls(target: &std::path::Path, args: &[&str]) -> std::process::Output {
         let output = std::process::Command::new("icacls.exe")
@@ -21943,24 +22432,6 @@ mod tests {
             String::from_utf8_lossy(&output.stdout)
         );
         output
-    }
-
-    fn installer_icacls_commands(data_dir: &std::path::Path) -> Vec<Vec<String>> {
-        let text = installer_nsh_text();
-        let postinstall = installer_postinstall_macro(&text);
-        postinstall
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("nsExec::ExecToLog "))
-            .map(|wrapped| wrapped.trim().trim_matches('\''))
-            .filter(|command| command.starts_with("icacls "))
-            .map(|command| {
-                command
-                    .replace("$INSTDIR\\data", &data_dir.to_string_lossy())
-                    .split_whitespace()
-                    .map(|token| token.trim_matches('"').to_string())
-                    .collect()
-            })
-            .collect()
     }
 
     /// icacls /save writes UTF-16LE (with or without a BOM depending on how
@@ -21981,10 +22452,14 @@ mod tests {
         }
     }
 
-    /// icacls /save line 2 carries the SDDL DACL.
-    fn node_sddl(node: &std::path::Path, dump: &std::path::Path) -> String {
+    fn node_sddl_with(node: &std::path::Path, dump: &std::path::Path, link_only: bool) -> String {
         let _ = std::fs::remove_file(dump);
-        run_icacls(node, &["/save", &dump.to_string_lossy()]);
+        let dump_str = dump.to_string_lossy().into_owned();
+        if link_only {
+            run_icacls(node, &["/save", &dump_str, "/L"]);
+        } else {
+            run_icacls(node, &["/save", &dump_str]);
+        }
         let bytes = std::fs::read(dump).unwrap();
         let _ = std::fs::remove_file(dump);
         decode_icacls_dump(&bytes)
@@ -21993,6 +22468,15 @@ mod tests {
             .unwrap_or_default()
             .trim_end()
             .to_string()
+    }
+
+    /// icacls /save line 2 carries the SDDL DACL.
+    fn node_sddl(node: &std::path::Path, dump: &std::path::Path) -> String {
+        node_sddl_with(node, dump, false)
+    }
+
+    fn node_sddl_link(node: &std::path::Path, dump: &std::path::Path) -> String {
+        node_sddl_with(node, dump, true)
     }
 
     /// True when the test process token is elevated; an elevated token cannot
@@ -22021,24 +22505,326 @@ mod tests {
         }
     }
 
+    fn installer_legacy_data_sddl(text: &str) -> String {
+        let marker = "!define ZTERM_LEGACY_DATA_SDDL \"";
+        let start = text
+            .find(marker)
+            .expect("ZTERM_LEGACY_DATA_SDDL define present")
+            + marker.len();
+        let end = text[start..]
+            .find('"')
+            .expect("ZTERM_LEGACY_DATA_SDDL closing quote");
+        text[start..start + end].to_string()
+    }
+
+    #[cfg(windows)]
+    fn parse_win32_acl_sddl(sddl: &str) -> Result<(), u32> {
+        use std::os::windows::ffi::OsStrExt;
+        use winapi::shared::minwindef::{BOOL, DWORD};
+        use winapi::um::securitybaseapi::GetSecurityDescriptorDacl;
+        use winapi::um::winbase::LocalFree;
+        use winapi::um::winnt::{PACL, PSECURITY_DESCRIPTOR};
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                string_security_descriptor: *const u16,
+                string_sd_revision: DWORD,
+                security_descriptor: *mut PSECURITY_DESCRIPTOR,
+                security_descriptor_size: *mut DWORD,
+            ) -> BOOL;
+        }
+
+        let wide: Vec<u16> = std::ffi::OsStr::new(sddl)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32);
+        }
+        let mut present: BOOL = 0;
+        let mut dacl: PACL = std::ptr::null_mut();
+        let mut defaulted: BOOL = 0;
+        let dacl_ok =
+            unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+        unsafe { LocalFree(sd.cast()) };
+        if dacl_ok == 0 || present == 0 || dacl.is_null() {
+            Err(1)
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    fn extended_win32_path(path: &std::path::Path) -> PathBuf {
+        let s = path.to_string_lossy();
+        if s.starts_with(r"\\?\") {
+            path.to_path_buf()
+        } else if let Some(rest) = s.strip_prefix(r"\\") {
+            PathBuf::from(format!(r"\\?\UNC\{rest}"))
+        } else {
+            PathBuf::from(format!(r"\\?\{s}"))
+        }
+    }
+
+    #[cfg(windows)]
+    fn restrict_legacy_data_tree_win32(root: &std::path::Path, sddl: &str) -> Result<(), u32> {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use winapi::shared::minwindef::{BOOL, DWORD};
+        use winapi::um::fileapi::{
+            CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+            BY_HANDLE_FILE_INFORMATION, OPEN_EXISTING,
+        };
+        use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
+        use winapi::um::securitybaseapi::{GetSecurityDescriptorDacl, SetKernelObjectSecurity};
+        use winapi::um::winbase::{
+            LocalFree, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        use winapi::um::winnt::{
+            DACL_SECURITY_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            PACL, PSECURITY_DESCRIPTOR, READ_CONTROL, WRITE_DAC,
+        };
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                string_security_descriptor: *const u16,
+                string_sd_revision: DWORD,
+                security_descriptor: *mut PSECURITY_DESCRIPTOR,
+                security_descriptor_size: *mut DWORD,
+            ) -> BOOL;
+        }
+
+        fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
+            s.encode_wide().chain(std::iter::once(0)).collect()
+        }
+
+        fn handle_final_path(handle: winapi::um::winnt::HANDLE) -> Result<String, u32> {
+            let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
+            if needed == 0 {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32);
+            }
+            let mut buf = vec![0u16; needed as usize + 1];
+            let written =
+                unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+            if written == 0 || (written as usize) >= buf.len() {
+                return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32);
+            }
+            Ok(std::ffi::OsString::from_wide(&buf[..written as usize])
+                .to_string_lossy()
+                .into_owned())
+        }
+
+        fn restrict_node(
+            path: &std::path::Path,
+            sd: PSECURITY_DESCRIPTOR,
+            root_prefix: &mut Option<String>,
+            depth: usize,
+        ) -> Result<(), u32> {
+            if depth > 64 {
+                return Ok(());
+            }
+            let wide = to_wide(path.as_os_str());
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    READ_CONTROL | WRITE_DAC,
+                    winapi::um::winnt::FILE_SHARE_READ
+                        | winapi::um::winnt::FILE_SHARE_WRITE
+                        | winapi::um::winnt::FILE_SHARE_DELETE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32;
+                if err == 2 {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+            if ok == 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32;
+                unsafe { CloseHandle(handle) };
+                return Err(err);
+            }
+            let is_reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if depth == 0 {
+                if is_reparse {
+                    let sec_ok =
+                        unsafe { SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, sd) };
+                    let sec_err = if sec_ok == 0 {
+                        Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32)
+                    } else {
+                        None
+                    };
+                    unsafe { CloseHandle(handle) };
+                    return match sec_err {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
+                }
+                let final_path = match handle_final_path(handle) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        unsafe { CloseHandle(handle) };
+                        return Err(err);
+                    }
+                };
+                let prefix = if final_path.ends_with('\\') {
+                    final_path
+                } else {
+                    format!("{final_path}\\")
+                };
+                *root_prefix = Some(prefix);
+            } else {
+                let final_path = match handle_final_path(handle) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        unsafe { CloseHandle(handle) };
+                        return Err(err);
+                    }
+                };
+                if let Some(prefix) = root_prefix.as_deref() {
+                    if !final_path
+                        .to_ascii_lowercase()
+                        .starts_with(&prefix.to_ascii_lowercase())
+                    {
+                        unsafe { CloseHandle(handle) };
+                        return Ok(());
+                    }
+                }
+                if is_reparse {
+                    let sec_ok =
+                        unsafe { SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, sd) };
+                    let sec_err = if sec_ok == 0 {
+                        Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32)
+                    } else {
+                        None
+                    };
+                    unsafe { CloseHandle(handle) };
+                    return match sec_err {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    };
+                }
+            }
+            let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if !is_dir && info.nNumberOfLinks > 1 {
+                unsafe { CloseHandle(handle) };
+                return Ok(());
+            }
+            let sec_ok = unsafe { SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, sd) };
+            let sec_err = if sec_ok == 0 {
+                Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32)
+            } else {
+                None
+            };
+            unsafe { CloseHandle(handle) };
+            if let Some(err) = sec_err {
+                return Err(err);
+            }
+            if is_dir {
+                let entries =
+                    std::fs::read_dir(path).map_err(|e| e.raw_os_error().unwrap_or(5) as u32)?;
+                for entry in entries {
+                    let entry = entry.map_err(|e| e.raw_os_error().unwrap_or(5) as u32)?;
+                    restrict_node(&entry.path(), sd, root_prefix, depth + 1)?;
+                }
+            }
+            Ok(())
+        }
+
+        let wide_sddl = to_wide(std::ffi::OsStr::new(sddl));
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_sddl.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32);
+        }
+        let mut dacl_present: BOOL = 0;
+        let mut dacl: PACL = std::ptr::null_mut();
+        let mut dacl_defaulted: BOOL = 0;
+        let dacl_ok = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        };
+        let mut root_prefix = None;
+        let res = if dacl_ok == 0 || dacl_present == 0 || dacl.is_null() {
+            Err(1)
+        } else {
+            restrict_node(&extended_win32_path(root), sd, &mut root_prefix, 0)
+        };
+        unsafe { LocalFree(sd.cast()) };
+        res
+    }
+
     #[test]
     #[cfg(windows)]
-    fn installer_acl_commands_neutralize_modify_on_a_real_tree() {
-        // The exact ACEs every node must end with: SYSTEM full,
-        // Administrators (S-1-5-32-544) full, Users (S-1-5-32-545)
-        // read-and-execute only, inheritance cut (no inherited ACE flags).
-        let expected_dacl = "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)";
+    fn installer_acl_policy_restricts_legacy_data_tree() {
+        let shipped_sddl = installer_legacy_data_sddl(&installer_nsh_text());
+        parse_win32_acl_sddl(&shipped_sddl)
+            .expect("shipped 4-ACE SDDL including OWNER RIGHTS must parse on Windows");
+
+        // Elevated processes (CI) exercise the full 4-ACE SDDL including S-1-3-4;
+        // non-elevated dev runs use the 3-ACE teardownable subset so test cleanup
+        // can remove the temporary fixture without locking the file owner out.
+        let elevated = process_is_elevated();
+        let active_sddl = if elevated {
+            shipped_sddl.clone()
+        } else {
+            "D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)(A;;0x1200a9;;;S-1-5-32-545)".to_string()
+        };
+
         let root = config_test_dir("acl-tree");
         let parent = root.join("parent");
         let data = parent.join("data");
+        let outside = root.join("outside_target");
+        let ext_hardlink = root.join("external_hardlink.txt");
+        let long_dir = data
+            .join(&"a".repeat(70))
+            .join(&"b".repeat(70))
+            .join(&"c".repeat(70));
+        let long_file = long_dir.join("deep_file.txt");
+
         std::fs::create_dir_all(data.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(extended_win32_path(&long_dir)).unwrap();
         std::fs::write(data.join("config.json"), b"cfg-sentinel").unwrap();
         std::fs::write(data.join("sub").join("nested.json"), b"nested-sentinel").unwrap();
-        // Vulnerable legacy state: the parent carries an inheritable
-        // BUILTIN\Users Modify ACE (as old per-machine installs did), and the
-        // tree holds explicit junk grants (Authenticated Users Modify
-        // tree-wide, an explicit Users Modify on the config) that a plain
-        // grant:r pass would not remove for other SIDs.
+        std::fs::write(outside.join("outside.txt"), b"outside-sentinel").unwrap();
+        std::fs::write(&ext_hardlink, b"hardlink-sentinel").unwrap();
+        std::fs::write(extended_win32_path(&long_file), b"long-sentinel").unwrap();
+        std::fs::hard_link(&ext_hardlink, data.join("linked.txt")).unwrap();
+
+        let sub_junc = data.join("sub_junc");
+        let mk_status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&sub_junc)
+            .arg(&outside)
+            .output()
+            .expect("mklink /J executes");
+        assert!(mk_status.status.success(), "mklink failed: {mk_status:?}");
+
+        // Reproduce legacy state: inherited BUILTIN\Users Modify on parent plus explicit junk grants.
         run_icacls(
             &parent,
             &[
@@ -22060,55 +22846,88 @@ mod tests {
         let before = node_sddl(&data, &dump);
         assert!(
             before.contains("0x1301bf") && before.contains("ID"),
-            "fixture must reproduce the vulnerable inherited Modify state: {before}"
+            "fixture must reproduce the inherited Modify state: {before}"
         );
-        // The shipped commands, verbatim.
-        let commands = installer_icacls_commands(&data);
-        assert_eq!(commands.len(), 2, "exactly the two ACL commands ship");
-        for command in &commands {
-            let (program, args) = command.split_first().expect("non-empty command");
-            assert_eq!(program, "icacls");
-            let output = std::process::Command::new("icacls.exe")
-                .args(args)
-                .output()
-                .expect("icacls.exe is a Windows system component");
-            assert!(
-                output.status.success(),
-                "shipped command {:?} failed: {}",
-                command,
-                String::from_utf8_lossy(&output.stdout)
-            );
-        }
-        // Every directory and file in the tree ends with the exact ACE set,
-        // inheritance cut, and no Modify mask anywhere.
+        let outside_dir_before = node_sddl(&outside, &dump);
+        let outside_file_before = node_sddl(&outside.join("outside.txt"), &dump);
+        let ext_hardlink_before = node_sddl(&ext_hardlink, &dump);
+
+        restrict_legacy_data_tree_win32(&data, &active_sddl).expect("ACL restriction succeeds");
+
         for node in [
             data.clone(),
             data.join("config.json"),
             data.join("sub"),
             data.join("sub").join("nested.json"),
+            extended_win32_path(&long_dir),
+            extended_win32_path(&long_file),
         ] {
             let sddl = node_sddl(&node, &dump);
-            assert_eq!(
-                sddl,
-                expected_dacl,
-                "node {} must carry exactly SYSTEM/Administrators full and Users read-execute",
+            assert!(
+                sddl.starts_with("D:P"),
+                "node {} must have protected DACL: {sddl}",
                 node.display()
             );
+            assert!(
+                sddl.contains("(A;;FA;;;SY)")
+                    && sddl.contains("(A;;FA;;;BA)")
+                    && sddl.contains("(A;;0x1200a9;;;BU)"),
+                "node {} missing expected ACEs: {sddl}",
+                node.display()
+            );
+            if elevated {
+                assert!(
+                    sddl.contains("(A;;0x1200a9;;;S-1-3-4)") || sddl.contains("(A;;0x1200a9;;;OW)"),
+                    "elevated run must enforce OWNER RIGHTS ACE on {}: {sddl}",
+                    node.display()
+                );
+            }
+            assert!(!sddl.contains("0x1301bf"), "no Modify mask allowed: {sddl}");
+            assert!(
+                !sddl.contains("S-1-5-11"),
+                "no Authenticated Users ACE allowed: {sddl}"
+            );
+            assert!(
+                !sddl.contains("ID;") && !sddl.contains("(I;"),
+                "no inherited ACEs: {sddl}"
+            );
         }
-        let _ = std::fs::remove_file(&dump);
-        run_icacls(&data, &["/save", &dump.to_string_lossy(), "/T"]);
-        let tree_bytes = std::fs::read(&dump).unwrap();
-        let _ = std::fs::remove_file(&dump);
-        let tree = decode_icacls_dump(&tree_bytes);
+
+        // Reparse point object itself is locked while target tree and hardlink external inode are untouched.
+        let sub_junc_sddl = node_sddl_link(&sub_junc, &dump);
         assert!(
-            !tree.contains("0x1301bf"),
-            "no Modify mask may survive anywhere in the tree"
+            sub_junc_sddl.starts_with("D:P") && sub_junc_sddl.contains("(A;;0x1200a9;;;BU)"),
+            "junction object itself must be locked: {sub_junc_sddl}"
         );
-        assert!(
-            !tree.contains("ID;") && !tree.contains("(I;"),
-            "no inherited ACE flags may survive"
+        assert_eq!(node_sddl(&outside, &dump), outside_dir_before);
+        assert_eq!(
+            node_sddl(&outside.join("outside.txt"), &dump),
+            outside_file_before
         );
-        // Content survives and stays readable by a standard token.
+        assert_eq!(node_sddl(&ext_hardlink, &dump), ext_hardlink_before);
+
+        // Scenario 2: root itself is a junction — locks junction object itself without touching target.
+        let outside_root = root.join("outside_root");
+        std::fs::create_dir_all(&outside_root).unwrap();
+        std::fs::write(outside_root.join("root_file.txt"), b"root-sentinel").unwrap();
+        let junc_data = root.join("junc_data");
+        let mk_root = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc_data)
+            .arg(&outside_root)
+            .output()
+            .expect("mklink /J executes");
+        assert!(mk_root.status.success(), "mklink failed: {mk_root:?}");
+        let outside_root_before = node_sddl(&outside_root, &dump);
+        let root_file_before = node_sddl(&outside_root.join("root_file.txt"), &dump);
+        restrict_legacy_data_tree_win32(&junc_data, &active_sddl)
+            .expect("root junction restriction succeeds without descending");
+        assert_eq!(node_sddl(&outside_root, &dump), outside_root_before);
+        assert_eq!(
+            node_sddl(&outside_root.join("root_file.txt"), &dump),
+            root_file_before
+        );
+
         assert_eq!(
             std::fs::read(data.join("config.json")).unwrap(),
             b"cfg-sentinel"
@@ -22117,7 +22936,11 @@ mod tests {
             std::fs::read(data.join("sub").join("nested.json")).unwrap(),
             b"nested-sentinel"
         );
-        if !process_is_elevated() {
+        assert_eq!(
+            std::fs::read(extended_win32_path(&long_file)).unwrap(),
+            b"long-sentinel"
+        );
+        if !elevated {
             assert!(
                 std::fs::File::create(data.join("should-fail.txt")).is_err(),
                 "a standard token must no longer write into the locked tree"
@@ -22131,10 +22954,13 @@ mod tests {
                 "[test] elevated token: write/delete denial probes skipped (ACL state asserted)"
             );
         }
-        // Teardown: restore inheritance from the fixture chain so the scratch
-        // dir is deletable again.
-        run_icacls(&root, &["/reset", "/T", "/C", "/Q"]);
-        std::fs::remove_dir_all(&root).unwrap();
+
+        run_icacls(&sub_junc, &["/reset", "/L", "/Q"]);
+        run_icacls(&junc_data, &["/reset", "/L", "/Q"]);
+        run_icacls(&extended_win32_path(&root), &["/reset", "/T", "/C", "/Q"]);
+        std::fs::remove_dir(&sub_junc).unwrap();
+        std::fs::remove_dir(&junc_data).unwrap();
+        std::fs::remove_dir_all(extended_win32_path(&root)).unwrap();
     }
     #[test]
     #[cfg(windows)]
