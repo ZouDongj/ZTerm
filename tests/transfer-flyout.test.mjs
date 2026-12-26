@@ -13,7 +13,7 @@
 // Coverage boundary: the Esc cases run the REAL shortcut-utils.js +
 // shortcuts.js keydown dispatcher in a dedicated mini-VM (the shared sftp VM
 // does not load shortcuts.js); the click cases fire the REAL document click
-// listener sftp.js registered (renderer-vm records document listeners).
+// listener transfer-manager.js registered (renderer-vm records document listeners).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
