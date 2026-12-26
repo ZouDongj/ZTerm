@@ -32,6 +32,9 @@ export function drain() {
     return new Promise(r => setImmediate(r)).then(() => new Promise(r => setImmediate(r)));
 }
 
+// loadSftpVm defaults to append-only innerHTML for older tests; opt into
+// installRealContainerReset(el) when testing repeated path-bar, breadcrumb, or
+// body re-renders that rely on innerHTML clearing existing children.
 export function installRealContainerReset(el) {
     let html = el.innerHTML;
     Object.defineProperty(el, 'innerHTML', {

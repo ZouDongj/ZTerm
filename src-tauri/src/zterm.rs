@@ -8771,7 +8771,7 @@ pub async fn upgrade_ssh_profile_auth(args: Vec<Value>) -> Result<Value, String>
 // ── SFTP commands ──
 
 /// The panel's directory listing rows (sftp_open / sftp_readdir share the shape).
-fn sftp_dir_files_json(entries: russh_sftp::client::fs::ReadDir) -> Vec<Value> {
+fn sftp_dir_files_json(entries: russh_sftp::client::fs::ReadDir) -> Value {
     let mut files: Vec<Value> = Vec::new();
     for e in entries {
         let name = e.file_name();
@@ -8791,7 +8791,7 @@ fn sftp_dir_files_json(entries: russh_sftp::client::fs::ReadDir) -> Vec<Value> {
             "mode": 0,
         }));
     }
-    files
+    Value::Array(files)
 }
 
 /// Emit the panel's channel-rebuilt notice after a mid-session recovery (4a).
@@ -8806,9 +8806,7 @@ fn panel_dir_read_outcome_json(
     tab_id: &str,
     outcome: SftpOpOutcome<(String, russh_sftp::client::fs::ReadDir)>,
 ) -> Result<Value, String> {
-    let (emit_rebuilt, payload) = dir_read_outcome_payload(outcome, |entries| {
-        Value::Array(sftp_dir_files_json(entries))
-    })?;
+    let (emit_rebuilt, payload) = dir_read_outcome_payload(outcome, sftp_dir_files_json)?;
     emit_sftp_channel_rebuilt(app, tab_id, emit_rebuilt);
     Ok(payload)
 }
@@ -23751,14 +23749,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn test_dir_read_payload(
-        outcome: SftpOpOutcome<(String, russh_sftp::client::fs::ReadDir)>,
-    ) -> Result<(bool, Value), String> {
-        dir_read_outcome_payload(outcome, |entries| {
-            Value::Array(sftp_dir_files_json(entries))
-        })
-    }
-
     #[tokio::test]
     async fn sftp_readdir_resolves_tilde_paths_and_returns_entries() {
         let dir = config_test_dir("sftp-readdir-tilde");
@@ -23791,7 +23781,8 @@ mod tests {
                 |s| panel_readdir_op(s, raw.to_string()),
             )
             .await;
-            let (rebuilt, payload) = test_dir_read_payload(outcome).unwrap();
+            let (rebuilt, payload) =
+                dir_read_outcome_payload(outcome, sftp_dir_files_json).unwrap();
             assert!(!rebuilt);
             assert_eq!(payload["path"], expected_path);
             let names: Vec<String> = payload["files"]
@@ -23823,7 +23814,7 @@ mod tests {
                 |s| panel_readdir_op(s, raw.to_string()),
             )
             .await;
-            let (_, payload) = test_dir_read_payload(outcome).unwrap();
+            let (_, payload) = dir_read_outcome_payload(outcome, sftp_dir_files_json).unwrap();
             assert_eq!(payload["path"], expected_path);
             if raw == "~/rpmbuild/" {
                 assert_eq!(payload["files"][0]["name"], "chroot.spec");
@@ -23879,7 +23870,7 @@ mod tests {
         assert!(evicted.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(reopens.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(stale_failures.realpath_calls(), vec!["."]);
-        let (rebuilt, payload) = test_dir_read_payload(outcome).unwrap();
+        let (rebuilt, payload) = dir_read_outcome_payload(outcome, sftp_dir_files_json).unwrap();
         assert!(rebuilt);
         assert_eq!(payload["path"], "/home/alice/rpmbuild");
         assert_eq!(payload["files"][0]["name"], "app.spec");
@@ -23897,7 +23888,8 @@ mod tests {
             |s| panel_readdir_op(s, "~/rpmbuild/".to_string()),
         )
         .await;
-        let (rebuilt, payload) = test_dir_read_payload(status_outcome).unwrap();
+        let (rebuilt, payload) =
+            dir_read_outcome_payload(status_outcome, sftp_dir_files_json).unwrap();
         assert!(!rebuilt);
         assert!(payload["error"]
             .as_str()
@@ -23920,7 +23912,8 @@ mod tests {
         .await;
         assert!(matches!(missing_outcome, SftpOpOutcome::Failed(_)));
         assert_eq!(missing_failures.realpath_calls(), vec!["."]);
-        let (rebuilt, payload) = test_dir_read_payload(missing_outcome).unwrap();
+        let (rebuilt, payload) =
+            dir_read_outcome_payload(missing_outcome, sftp_dir_files_json).unwrap();
         assert!(!rebuilt);
         assert!(!payload["error"].as_str().unwrap().is_empty());
 
@@ -23946,7 +23939,7 @@ mod tests {
             |s| panel_readdir_op(s, "/sub".to_string()),
         )
         .await;
-        let (rebuilt, payload) = test_dir_read_payload(outcome).unwrap();
+        let (rebuilt, payload) = dir_read_outcome_payload(outcome, sftp_dir_files_json).unwrap();
         assert!(!rebuilt);
         assert_eq!(payload["path"], "/sub");
         assert_eq!(payload["files"][0]["name"], "entry.txt");
