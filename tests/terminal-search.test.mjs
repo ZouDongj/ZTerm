@@ -1,7 +1,7 @@
 // Batch 03: terminal search correctness (count/index, navigation, empty and
 // no-match queries, close/reopen, active terminal switching and migration),
-// driven through the REAL vendored addon-search.js AND the REAL terminal.js /
-// tabs.js handlers in one VM. The addon's engine, result tracker, decoration
+// driven through the REAL vendored addon-search.js AND the REAL
+// terminal-search.js / terminal.js / tabs.js handlers in one VM. The addon's engine, result tracker, decoration
 // manager and event gating all run for real — what is faked is only the
 // environment: the DOM, the timers, the IPC bus and a buffer-model Terminal
 // that implements the exact surface the addon reads (buffer lines, cells,
@@ -9,7 +9,7 @@
 // harness emits search results directly.
 //
 // Environment fakes vs. real components:
-// - REAL: src/vendor/addon-search.js (whole bundle), terminal.js, tabs.js,
+// - REAL: src/vendor/addon-search.js (whole bundle), terminal.js, terminal-search.js, tabs.js,
 //   split-layout.js, pane-fields.js, ssh-attempts.js, tab-title-utils.js,
 //   ipc.js handler registrations.
 // - FAKED: DOM elements, TimerQueue (queued, never auto-run), ipcRenderer

@@ -15,7 +15,7 @@
 // themselves in _wireSearchAddon, so an addon-placed selection is search-owned
 // on every path, explicit or background. User-made selections keep copying.
 //
-// REAL here: terminal.js (both auto-copy handlers, doSearch/searchNext, the
+// REAL here: terminal.js + terminal-search.js (both auto-copy handlers, doSearch/searchNext, the
 // addon wiring), the vendored addon-search.js and the real background-refresh
 // timer path (resize trigger → 200ms findPrevious), tabs.js and friends via
 // tests/helpers/renderer-vm.mjs. Modeled is only the environment: the shared
