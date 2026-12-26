@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod background_e2e;
+mod config_seed;
 mod execution_trust;
 mod precise_timer;
 mod sftp_panel_ops;
