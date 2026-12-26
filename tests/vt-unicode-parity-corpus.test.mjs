@@ -173,7 +173,7 @@ const VT_STREAM_CORPUS = [
                 frameUnits: 0,
             },
             highlight: { ranges: [{ start: 0, end: 30 }, { start: 31, end: 43 }, { start: 44, end: 68 }], sgrFg: null },
-            restore: { replay: '\x1b[?25l\x1b[1;1H\x1b[0;39;49ma\u001b[0;7;39;49m \x1b[0m\x1b[1;2H\x1b[?25l' },
+            restore: { replay: '\x1b[?25l\x1b[1;1H\x1b[0;39;49ma\x1b[0;7;39;49m \x1b[0m\x1b[1;2H\x1b[?25l' },
         },
     },
     {
@@ -233,7 +233,7 @@ const VT_STREAM_CORPUS = [
             conpty: { out: '\x1b[12\x1b[31mred\x1b[0m\x1b[12\nnext', da1: 0, win32: 0 },
             ink: { candidates: [], chars: '[12red[12next', positionKnown: true, frameUnits: 0 },
             highlight: { ranges: [{ start: 0, end: 9 }, { start: 12, end: 22 }], sgrFg: null },
-            restore: { replay: '\x1b[31mred\u001b[0m\nnext' },
+            restore: { replay: '\x1b[31mred\x1b[0m\nnext' },
         },
     },
     {
@@ -251,9 +251,19 @@ const VT_STREAM_CORPUS = [
             restore: { replay: '\x1b[?25l\x1b[2;1H\x1b[0;39;49ma\u26A1\u{1F311}\u4E2D\x1b[0;7;39;49m \x1b[0m\x1b[2;8H\x1b[?25l' },
         },
     },
+    {
+        name: 'ESC ( B followed by DCS, PM, and APC keeps ink positionKnown while skipping payloads',
+        input: '\x1b(Ba\x1bPq#0\x1b\\b\x1b^pm\x1b\\c\x1b_apc\x1b\\d',
+        golden: {
+            conpty: { out: '\x1b(Ba\x1bPq#0\x1b\\b\x1b^pm\x1b\\c\x1b_apc\x1b\\d', da1: 0, win32: 0 },
+            ink: { candidates: [], chars: 'abcd', positionKnown: true, frameUnits: 0 },
+            highlight: { ranges: [{ start: 0, end: 3 }, { start: 4, end: 11 }, { start: 12, end: 18 }, { start: 19, end: 26 }], sgrFg: null },
+            restore: { replay: '\x1b(Babcd' },
+        },
+    },
 ];
 
-// Tabular cross-scanner divergence matrix covering all 8 divergence families
+// Tabular cross-scanner divergence matrix covering all 9 divergence families
 // (also fed through the exhaustive split-index invariance harness below).
 const DIVERGENCE_MATRIX = [
     {
@@ -321,7 +331,7 @@ const DIVERGENCE_MATRIX = [
         restore: '\nnext',
     },
     {
-        name: '7. Other ESC intermediate byte (ESC % G) consumes 3 bytes in conpty/highlight/restore vs 2 in ink',
+        name: '7. Other ESC intermediate byte (ESC % G) consumes 3 bytes in highlight/restore vs 2 in conpty/ink',
         input: '\x1b%G',
         conpty: { readSeqAt0: { end: 2, kind: 'esc' }, out: '\x1b%G', hidesSeen: 0 },
         ink: { chars: '', positionKnown: false, textAny: true, completeAll: false },
@@ -335,6 +345,14 @@ const DIVERGENCE_MATRIX = [
         ink: { chars: '', positionKnown: false, textAny: true, completeAll: false },
         highlight: { ranges: [{ start: 0, end: 6 }], sgrFg: '31' },
         restore: '\x1b[31mX',
+    },
+    {
+        name: '9. CAN inside OSC aborts in highlight/restore while conpty/ink scan until BEL',
+        input: '\x1b]0;t\x18X\x07Y',
+        conpty: { readSeqAt0: { end: 8, kind: 'str' }, out: '\x1b]0;t\x18X\x07Y', hidesSeen: 0 },
+        ink: { chars: 'Y', positionKnown: true, textAny: true, completeAll: true },
+        highlight: { ranges: [{ start: 0, end: 6 }, { start: 7, end: 8 }], sgrFg: null },
+        restore: 'XY',
     },
 ];
 
@@ -532,7 +550,7 @@ test('applyHighlightToLine never injects ANSI inside split OSC 8 protected spans
 
 // ── 3. Verified cross-scanner divergence matrix (golden + split invariance) ─
 
-test('cross-scanner divergence matrix pins all eight edge-case families and split invariance', () => {
+test('cross-scanner divergence matrix pins all nine edge-case families and split invariance', () => {
     for (const row of DIVERGENCE_MATRIX) {
         const { name, input } = row;
         if (row.conpty.readSeqAt0 !== null) {
