@@ -19,7 +19,13 @@ pub fn expand_tilde_path(raw_path: &str, home_dir: &str) -> String {
     } else {
         trimmed_home
     };
-    let remainder = raw_path.strip_prefix('~').unwrap_or("").trim_matches('/');
+    let remainder = raw_path
+        .strip_prefix('~')
+        .unwrap_or("")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
     if remainder.is_empty() {
         return base.to_string();
     }
@@ -144,6 +150,7 @@ mod tests {
                 "/home/alice/rpmbuild"
             );
             assert_eq!(expand_tilde_path("~//a/b///", home), "/home/alice/a/b");
+            assert_eq!(expand_tilde_path("~//a//b///", home), "/home/alice/a/b");
             assert_eq!(expand_tilde_path("~/.", home), "/home/alice/.");
             assert_eq!(expand_tilde_path("~/..", home), "/home/alice/..");
         }
@@ -154,6 +161,7 @@ mod tests {
             assert_eq!(expand_tilde_path("~///", chroot_home), "/");
             assert_eq!(expand_tilde_path("~/rpmbuild/", chroot_home), "/rpmbuild");
             assert_eq!(expand_tilde_path("~//a/b///", chroot_home), "/a/b");
+            assert_eq!(expand_tilde_path("~//a//b///", chroot_home), "/a/b");
         }
 
         for passthrough in [

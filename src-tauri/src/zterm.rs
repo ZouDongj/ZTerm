@@ -23915,6 +23915,26 @@ mod tests {
             .unwrap()
             .contains("resolve home directory"));
 
+        // Case 3: canonicalize(".") succeeds, then read_dir("~/missing/") returns
+        // Status(NoSuchFile) -> SftpOpOutcome::Failed on the live channel without
+        // evicting or rebuilding, yielding an explicit { error } payload.
+        let (missing_sftp, missing_failures) = test_sftp_session(dir.clone()).await;
+        missing_failures.set_home_dir("/home/alice");
+        let missing_outcome = run_sftp_op_with_rebuild(
+            SftpOpKind::Read,
+            "readdir",
+            Arc::new(missing_sftp),
+            |_dead| panic!("NoSuchFile status must not evict live channel"),
+            || async { Err("must not rebuild on NoSuchFile".into()) },
+            |s| panel_readdir_op(s, "~/missing/".to_string()),
+        )
+        .await;
+        assert!(matches!(missing_outcome, SftpOpOutcome::Failed(_)));
+        assert_eq!(missing_failures.realpath_calls(), vec!["."]);
+        let (rebuilt, payload) = dir_read_outcome_payload(missing_outcome).unwrap();
+        assert!(!rebuilt);
+        assert!(!payload["error"].as_str().unwrap().is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
