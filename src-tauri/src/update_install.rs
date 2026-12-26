@@ -238,13 +238,21 @@ pub fn format_update_cmdline(path: &std::path::Path, scope: InstallScope) -> Str
     )
 }
 
-/// Append the `RunAsInvoker` shim token to `__COMPAT_LAYER` if not already
-/// present (case-insensitive token match). This allows a non-elevated
+/// Strip conflicting elevation shims (`RunAsAdmin` / `RunAsHighest`,
+/// case-insensitive) and append `RunAsInvoker` to `__COMPAT_LAYER` if not
+/// already present (case-insensitive token match). This allows a non-elevated
 /// split-token administrator to spawn an NSIS installer built with
 /// `RequestExecutionLevel highest` without Win32 error 740 or a UAC prompt.
 pub fn with_run_as_invoker_compat(existing: Option<&str>) -> String {
     let mut tokens: Vec<&str> = existing
-        .map(|s| s.split_whitespace().collect())
+        .map(|s| {
+            s.split_whitespace()
+                .filter(|token| {
+                    !token.eq_ignore_ascii_case("RunAsAdmin")
+                        && !token.eq_ignore_ascii_case("RunAsHighest")
+                })
+                .collect()
+        })
         .unwrap_or_default();
     if !tokens
         .iter()
@@ -569,6 +577,23 @@ mod tests {
         assert_eq!(
             with_run_as_invoker_compat(Some("CustomRunAsInvoker")),
             "CustomRunAsInvoker RunAsInvoker"
+        );
+        // Inherited RunAsAdmin / RunAsHighest shims must be stripped (case-insensitive).
+        assert_eq!(
+            with_run_as_invoker_compat(Some("RunAsAdmin")),
+            "RunAsInvoker"
+        );
+        assert_eq!(
+            with_run_as_invoker_compat(Some("RunAsHighest")),
+            "RunAsInvoker"
+        );
+        assert_eq!(
+            with_run_as_invoker_compat(Some("Win8RTM runasadmin HighDpiAware RUNASHIGHEST")),
+            "Win8RTM HighDpiAware RunAsInvoker"
+        );
+        assert_eq!(
+            with_run_as_invoker_compat(Some("RunAsHighest RunAsInvoker")),
+            "RunAsInvoker"
         );
     }
 

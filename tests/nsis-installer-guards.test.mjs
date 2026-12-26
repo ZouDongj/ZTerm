@@ -114,6 +114,11 @@ test('installer.nsi defines DRY UPD-01 target guard macro for both installer and
     /MessageBox\s+MB_ICONEXCLAMATION\|MB_RETRYCANCEL\s+"\$\(targetAppRunningRetry\)"\s+IDRETRY\s+retry_wait/,
   );
   assert.match(macroBlock, /Abort\s+"\$\(targetAppRunningAbort\)"/);
+
+  // retry_wait performs an immediate check plus brief 1.6s grace poll (Push 8) and loops back
+  const retryWaitBlock = extractBlock(macroBlock, 'retry_wait:', 'Goto prompt_loop');
+  assert.match(retryWaitBlock, /Call\s+\$\{UNPREFIX\}ZTermIsTargetBinaryLocked/);
+  assert.match(retryWaitBlock, /Push\s+8[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermPollTargetUnlock/);
 });
 
 test('UPD-01 guard runs before NSIS_HOOK_PREINSTALL and before NSIS_HOOK_PREUNINSTALL / Delete', () => {
@@ -156,6 +161,14 @@ test('UPD-02 dual-install fallback uses shared explicit-mode detection in .onIni
   assert.match(onInit, /ReadRegStr\s+\$1\s+HKLM\s+"\$\{UNINSTKEY\}"\s+"AllUsers"/);
   assert.match(onInit, /Call\s+MultiUser\.InstallMode\.AllUsers/);
 
+  const stripMacro = extractBlock(
+    INSTALLER_NSI,
+    '!macro ZTERM_STRIP_TRAILING_BACKSLASH VAR',
+    '!macroend',
+  );
+  assert.match(stripMacro, /StrLen\s+\$R9\s+\$\{VAR\}/);
+  assert.match(stripMacro, /\$\{If\}\s+\$R9\s*=\s*3[\s\S]*?\$\{If\}\s+\$R9\s*==\s*":\\"\s*[\s\S]*?\$\{Break\}/);
+
   const unOnInit = extractBlock(INSTALLER_NSI, 'Function un.onInit', 'FunctionEnd');
   const multiUninitAt = unOnInit.indexOf('!insertmacro MULTIUSER_UNINIT');
   const uninitDetectAt = unOnInit.indexOf('!insertmacro ZTERM_HAS_EXPLICIT_INSTALL_MODE');
@@ -164,8 +177,14 @@ test('UPD-02 dual-install fallback uses shared explicit-mode detection in .onIni
   assert.match(unOnInit, /ZTERM_STRIP_TRAILING_BACKSLASH/);
   assert.match(unOnInit, /ReadRegStr\s+\$2\s+HKLM\s+"\$\{MANUPRODUCTKEY\}"\s+""/);
   assert.match(unOnInit, /ReadRegStr\s+\$3\s+HKCU\s+"\$\{MANUPRODUCTKEY\}"\s+""/);
-  assert.match(unOnInit, /Call\s+un\.MultiUser\.InstallMode\.AllUsers/);
-  assert.match(unOnInit, /Call\s+un\.MultiUser\.InstallMode\.CurrentUser/);
+  assert.match(
+    unOnInit,
+    /\$MultiUser\.Privileges\s*==\s*"Admin"[\s\S]*?\$MultiUser\.Privileges\s*==\s*"Power"[\s\S]*?StrCpy\s+\$R1\s+1/,
+  );
+  assert.match(
+    unOnInit,
+    /\$\{If\}\s+\$2\s*!=\s*""[\s\S]*?\$\{AndIf\}\s+\$1\s*==\s*\$2[\s\S]*?\$\{AndIf\}\s+\$R1\s*=\s*1[\s\S]*?Call\s+un\.MultiUser\.InstallMode\.AllUsers[\s\S]*?\$\{ElseIf\}\s+\$3\s*!=\s*""[\s\S]*?\$\{AndIf\}\s+\$1\s*==\s*\$3[\s\S]*?Call\s+un\.MultiUser\.InstallMode\.CurrentUser/,
+  );
 });
 
 test('header patch notes and inline "; ZTerm patch" markers are present', () => {
