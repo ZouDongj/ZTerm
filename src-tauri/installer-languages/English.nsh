@@ -35,3 +35,7 @@ LangString webview2Downloading ${LANG_ENGLISH} "Downloading WebView2 bootstrappe
 LangString webview2InstallError ${LANG_ENGLISH} "Error: Installing WebView2 failed with exit code $1"
 LangString webview2InstallSuccess ${LANG_ENGLISH} "WebView2 installed successfully"
 LangString deleteAppData ${LANG_ENGLISH} "Delete current account app data (custom data directory excluded)"
+LangString waitingForAppExit ${LANG_ENGLISH} "Waiting for ${PRODUCTNAME} in $INSTDIR to close..."
+LangString targetAppRunning ${LANG_ENGLISH} "${PRODUCTNAME} in $INSTDIR is still running. Please close it and try again."
+LangString targetAppRunningRetry ${LANG_ENGLISH} "${PRODUCTNAME} is still running in:$\n$INSTDIR$\n$\nPlease close all windows of this installation, then click Retry to continue or Cancel to abort."
+LangString targetAppRunningAbort ${LANG_ENGLISH} "${PRODUCTNAME} in $INSTDIR is still running; operation aborted."

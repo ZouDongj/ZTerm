@@ -10,6 +10,7 @@ mod sftp_panel_ops;
 mod sftp_path;
 mod system_animation;
 mod update_http;
+mod update_install;
 mod update_release;
 mod zterm;
 

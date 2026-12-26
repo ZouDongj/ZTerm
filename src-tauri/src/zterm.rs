@@ -7170,7 +7170,7 @@ fn check_update_with(http: &dyn ReleaseHttp, current: &str) -> Result<Value, Str
 // Flow: check_update reports a newer release -> the user clicks download ->
 // download_update streams the x64 NSIS setup exe to %TEMP%\zterm-update and
 // verifies its sha256 against the GitHub asset digest -> apply_update launches
-// it (passive /P /UPDATE /R) and exits so the installer can overwrite us.
+// it (passive /P /UPDATE /R /AllUsers|/CurrentUser) and exits so the installer can overwrite us.
 
 /// Directory holding downloaded installers (survives an app restart, so a
 /// previously verified installer can be reused without re-downloading).
@@ -7814,209 +7814,6 @@ pub fn update_download_state(args: Vec<Value>) -> Value {
     UPDATE_DL.lock().snapshot_json()
 }
 
-/// True when `exe` lives under any of the given Program Files roots. Only
-/// per-machine installs need elevation to update; per-user installs (e.g.
-/// %LOCALAPPDATA%\Programs) and dev builds must stay on the plain spawn path.
-fn exe_under_any_root(exe: &str, roots: &[String]) -> bool {
-    let exe = exe.replace('/', "\\").to_lowercase();
-    roots.iter().any(|root| {
-        let root = root.replace('/', "\\").to_lowercase();
-        let root = root.trim_end_matches('\\');
-        !root.is_empty() && exe.starts_with(root) && exe.as_bytes().get(root.len()) == Some(&b'\\')
-    })
-}
-
-/// Normalize a directory path for comparison: trim whitespace, strip ONE pair
-/// of surrounding double quotes (NSIS records InstallLocation with embedded
-/// quotes), unify slashes, drop trailing backslashes, and lowercase.
-fn normalize_install_dir(dir: &str) -> String {
-    let d = dir.trim();
-    let d = d
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(d);
-    d.replace('/', "\\").trim_end_matches('\\').to_lowercase()
-}
-
-/// True when a registry-recorded install location and the running exe's
-/// parent directory denote the same directory. Exact directory equality after
-/// normalization — a sibling like `ZTerm2` must not match `ZTerm`.
-/// Accepted residual risk: an exe launched via an 8.3 short-name or junction
-/// spelling won't string-match the NSIS-recorded path, so custom-root
-/// installs then degrade to the pre-fix env-roots fallback — a false negative
-/// only, never a false elevation.
-fn install_dir_matches(recorded: &str, exe_dir: &str) -> bool {
-    let recorded = normalize_install_dir(recorded);
-    !recorded.is_empty() && recorded == normalize_install_dir(exe_dir)
-}
-
-/// HKLM uninstall subkey written by the per-machine NSIS install. The final
-/// component must match productName in tauri.conf.json ("ZTerm").
-#[cfg(windows)]
-const UNINSTALL_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ZTerm";
-
-/// Read the install location recorded by a per-machine NSIS install (HKLM
-/// uninstall entry, value `InstallLocation`). This key is the authoritative
-/// record of install scope and covers custom roots such as `D:\Program Files`
-/// that the ProgramFiles env vars cannot see. None when the entry or value is
-/// absent (per-user installs live under the same subkey in HKCU instead) or
-/// unreadable.
-#[cfg(windows)]
-fn hklm_install_location() -> Option<String> {
-    use std::os::windows::ffi::OsStrExt;
-    use winapi::shared::minwindef::{DWORD, HKEY};
-    use winapi::um::winnt::{KEY_READ, KEY_WOW64_64KEY, REG_SZ};
-    use winapi::um::winreg::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE};
-    let wide = |s: &str| -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(Some(0))
-            .collect()
-    };
-    let subkey = wide(UNINSTALL_SUBKEY);
-    let value = wide("InstallLocation");
-    unsafe {
-        let mut key: HKEY = std::ptr::null_mut();
-        // Prefer the explicit 64-bit view so a 32-bit build still sees the
-        // real uninstall entry; fall back to the default view if rejected.
-        let mut status = RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            subkey.as_ptr(),
-            0,
-            KEY_READ | KEY_WOW64_64KEY,
-            &mut key,
-        );
-        if status != 0 {
-            status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut key);
-        }
-        if status != 0 {
-            return None;
-        }
-        // Two-call sizing: the first query reports the byte count, the second
-        // reads into a buffer of exactly that size.
-        let mut data_type: DWORD = 0;
-        let mut byte_len: DWORD = 0;
-        let status = RegQueryValueExW(
-            key,
-            value.as_ptr(),
-            std::ptr::null_mut(),
-            &mut data_type,
-            std::ptr::null_mut(),
-            &mut byte_len,
-        );
-        if status != 0 || data_type != REG_SZ || byte_len == 0 {
-            RegCloseKey(key);
-            return None;
-        }
-        let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
-        let status = RegQueryValueExW(
-            key,
-            value.as_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            buf.as_mut_ptr() as *mut u8,
-            &mut byte_len,
-        );
-        RegCloseKey(key);
-        if status != 0 {
-            return None;
-        }
-        let s = String::from_utf16_lossy(&buf)
-            .trim_end_matches('\0')
-            .to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn hklm_install_location() -> Option<String> {
-    None
-}
-
-/// True when the running exe is a per-machine install, in which case its
-/// updater must launch elevated. The HKLM uninstall entry (matched against
-/// the exe's parent directory) is the authoritative scope record and covers
-/// custom roots like `D:\Program Files`; the ProgramFiles env-root check
-/// stays as a fallback for hand-copied installs that never wrote an entry.
-/// Per-user installs (HKCU entry, %LOCALAPPDATA%\Programs) and dev builds
-/// report false.
-fn is_per_machine_install() -> bool {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p.to_string_lossy().into_owned(),
-        Err(_) => return false,
-    };
-    if let Some(recorded) = hklm_install_location() {
-        let exe_dir = std::path::Path::new(&exe)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if install_dir_matches(&recorded, &exe_dir) {
-            return true;
-        }
-    }
-    let roots: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .collect();
-    exe_under_any_root(&exe, &roots)
-}
-
-/// Launch the NSIS installer for a verified update. Per-machine installs go
-/// through ShellExecuteExW with the "runas" verb so the UAC prompt belongs to
-/// the installer itself — the app never needs to run elevated, and a declined
-/// prompt comes back as an error instead of a silent not-running-as-admin
-/// failure halfway through the install.
-fn launch_update_installer(path: &std::path::Path, elevated: bool) -> Result<(), String> {
-    if elevated {
-        launch_elevated(path, "/P /UPDATE /R")
-    } else {
-        std::process::Command::new(path)
-            .args(["/P", "/UPDATE", "/R"])
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("failed to launch installer: {e}"))
-    }
-}
-
-#[cfg(windows)]
-fn launch_elevated(path: &std::path::Path, args: &str) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use winapi::um::shellapi::{ShellExecuteExW, SHELLEXECUTEINFOW};
-    use winapi::um::winuser::SW_SHOWNORMAL;
-    let _com = ComStaGuard::enter();
-    let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
-    let verb = wide(std::ffi::OsStr::new("runas"));
-    let file = wide(path.as_os_str());
-    let params = wide(std::ffi::OsStr::new(args));
-    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.lpVerb = verb.as_ptr();
-    info.lpFile = file.as_ptr();
-    info.lpParameters = params.as_ptr();
-    info.nShow = SW_SHOWNORMAL;
-    if unsafe { ShellExecuteExW(&mut info) } == 0 {
-        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if code == 1223 {
-            // ERROR_CANCELLED: the user declined the UAC prompt. The app keeps
-            // running so the update can be retried later.
-            return Err("elevation prompt declined".to_string());
-        }
-        return Err(format!(
-            "elevated installer launch failed (win32 error {code})"
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn launch_elevated(_path: &std::path::Path, _args: &str) -> Result<(), String> {
-    Err("elevated launch is only supported on Windows".to_string())
-}
-
 #[tauri::command]
 pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
@@ -8039,17 +7836,17 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
     // install scope off the async runtime / UI thread, keeping `_handle` open
     // through launch and exit so a same-account process cannot swap the file or
     // retarget an NTFS junction before an elevated launch.
-    let (_handle, launch_path, elevated) = tokio::task::spawn_blocking(move || {
+    let (_handle, launch_path, plan) = tokio::task::spawn_blocking(move || {
         if !path.is_file() {
             return Err("apply-update: installer file missing, download again".to_string());
         }
         let (handle, launch_path) = open_verified_installer(&path, &sha)?;
-        let elevated = is_per_machine_install();
-        Ok((handle, launch_path, elevated))
+        let plan = crate::update_install::detect_launch_plan();
+        Ok((handle, launch_path, plan))
     })
     .await
     .map_err(|e| format!("apply-update: verification task: {e}"))??;
-    let cmdline = format!("\"{}\" /P /UPDATE /R", launch_path.display());
+    let cmdline = crate::update_install::format_update_cmdline(&launch_path, plan.scope);
     if dry_run {
         drop(_handle);
         return Ok(json!({
@@ -8057,7 +7854,8 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
             "dry_run": true,
             "tag": tag,
             "cmdline": cmdline,
-            "elevated": elevated,
+            "elevated": plan.elevate,
+            "install_mode": plan.scope.mode_name(),
         }));
     }
     // Drain queued off-UI-thread config saves (bounded timeout) BEFORE
@@ -8068,10 +7866,11 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
     // UAC prompt — user-controlled and unbounded — so it must not run on the
     // webview's message thread.
     let spawn_path = launch_path.clone();
-    let launched =
-        tokio::task::spawn_blocking(move || launch_update_installer(&spawn_path, elevated))
-            .await
-            .map_err(|e| format!("apply-update: launch task: {e}"))?;
+    let launched = tokio::task::spawn_blocking(move || {
+        crate::update_install::launch_update_installer(&spawn_path, plan)
+    })
+    .await
+    .map_err(|e| format!("apply-update: launch task: {e}"))?;
     launched.map_err(|e| format!("apply-update: {e}"))?;
     // Keep `_handle` open across the brief startup grace so the installer
     // reads the exact verified bytes before we exit (the OS closes it on exit).
@@ -8133,13 +7932,13 @@ fn validate_open_url(raw: &str) -> Result<tauri::Url, &'static str> {
 }
 
 #[cfg(windows)]
-struct ComStaGuard {
+pub(crate) struct ComStaGuard {
     should_uninit: bool,
 }
 
 #[cfg(windows)]
 impl ComStaGuard {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         use windows::Win32::System::Com::{
             CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
@@ -20583,103 +20382,6 @@ mod tests {
         assert_eq!(redact("http://127.0.0.1:7890"), "http://127.0.0.1:7890");
         assert_eq!(redact("http://u:p@h:1"), "http://***@h:1");
         assert_eq!(redact("u:p@h:1"), "***@h:1");
-    }
-
-    #[test]
-    fn exe_root_match_decides_elevation() {
-        let roots = vec![
-            "C:\\Program Files".to_string(),
-            "C:\\Program Files (x86)".to_string(),
-        ];
-        // Per-machine install locations (case- and slash-style-insensitive).
-        assert!(exe_under_any_root(
-            "C:\\Program Files\\ZTerm\\zterm.exe",
-            &roots
-        ));
-        assert!(exe_under_any_root(
-            "c:/program files (x86)/zterm/zterm.exe",
-            &roots
-        ));
-        // Sibling prefix must NOT match ("Program Filesish" is a different dir).
-        assert!(!exe_under_any_root(
-            "C:\\Program Filesish\\zterm.exe",
-            &roots
-        ));
-        // Per-user install and dev-build locations stay on the plain path.
-        assert!(!exe_under_any_root(
-            "C:\\Users\\me\\AppData\\Local\\Programs\\ZTerm\\zterm.exe",
-            &roots
-        ));
-        assert!(!exe_under_any_root(
-            "D:\\Code\\MyTerm\\ZTerm\\target\\release\\zterm.exe",
-            &roots
-        ));
-        // No roots known (env missing) -> never elevate.
-        assert!(!exe_under_any_root(
-            "C:\\Program Files\\ZTerm\\zterm.exe",
-            &[]
-        ));
-        assert!(!exe_under_any_root(
-            "C:\\Program Files\\ZTerm\\zterm.exe",
-            &["".to_string()]
-        ));
-    }
-
-    #[test]
-    fn install_dir_match_normalizes_registry_values() {
-        // Exact match, and the custom per-machine root from the field report.
-        assert!(install_dir_matches(
-            "D:\\Program Files\\ZTerm",
-            "D:\\Program Files\\ZTerm"
-        ));
-        // NSIS records InstallLocation with embedded surrounding quotes.
-        assert!(install_dir_matches(
-            "\"D:\\Program Files\\ZTerm\"",
-            "D:\\Program Files\\ZTerm"
-        ));
-        // Case, slash style, trailing backslash, and surrounding whitespace
-        // are all normalized away.
-        assert!(install_dir_matches(
-            "d:\\PROGRAM FILES\\zterm",
-            "D:\\Program Files\\ZTerm"
-        ));
-        assert!(install_dir_matches(
-            "D:/Program Files/ZTerm",
-            "D:\\Program Files\\ZTerm"
-        ));
-        assert!(install_dir_matches(
-            "D:\\Program Files\\ZTerm\\",
-            "D:\\Program Files\\ZTerm"
-        ));
-        assert!(install_dir_matches(
-            "D:\\Program Files\\ZTerm",
-            "\"D:\\Program Files\\ZTerm\\\""
-        ));
-        assert!(install_dir_matches(
-            "  D:\\Program Files\\ZTerm  ",
-            "D:\\Program Files\\ZTerm"
-        ));
-        // Genuine mismatch and the sibling-prefix trap must NOT match.
-        assert!(!install_dir_matches(
-            "D:\\Program Files\\ZTerm",
-            "D:\\Tools\\ZTerm"
-        ));
-        assert!(!install_dir_matches(
-            "D:\\Program Files\\ZTerm2",
-            "D:\\Program Files\\ZTerm"
-        ));
-        assert!(!install_dir_matches(
-            "D:\\Program Files\\ZTerm",
-            "D:\\Program Files\\ZTerm2"
-        ));
-        // An empty recorded location carries no information.
-        assert!(!install_dir_matches("", "D:\\Program Files\\ZTerm"));
-        // Only ONE surrounding quote pair is stripped — a double pair does not
-        // match (the failure direction is safe: false negative only).
-        assert!(!install_dir_matches(
-            "\"\"D:\\Program Files\\ZTerm\"\"",
-            "D:\\Program Files\\ZTerm"
-        ));
     }
 
     #[test]
