@@ -62,7 +62,7 @@ static CONFIG_PERSIST_SUPPRESSED: std::sync::atomic::AtomicBool =
 // until the next launch retries the seed (see seed_account_config).
 static CONFIG_SEED_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-// Serial write lock for config/known_hosts: the load-modify-save cycle of the
+// Serial write lock for config: the load-modify-save cycle of the
 // save_* commands must be atomic, or concurrent saves overwrite each other with stale snapshots
 static CONFIG_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 

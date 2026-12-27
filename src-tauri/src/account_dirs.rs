@@ -20,8 +20,8 @@ use serde_json::Value;
 /// The per-account directory roots every configuration path is derived from.
 #[derive(Clone, Debug)]
 pub(crate) struct AccountDirs {
-    pub(crate) roaming_root: PathBuf,
-    pub(crate) local_root: Option<PathBuf>,
+    roaming_root: PathBuf,
+    local_root: Option<PathBuf>,
 }
 
 impl AccountDirs {
@@ -100,7 +100,7 @@ fn account_local_app_data() -> Option<PathBuf> {
 /// location. Split from the known-folder lookup for unit tests; a missing
 /// known folder falls back to the account's roaming profile dir — never to
 /// the executable's directory.
-pub(crate) fn release_default_data_dir(
+fn release_default_data_dir(
     local_app_data: Option<&std::path::Path>,
     roaming_root: &std::path::Path,
 ) -> PathBuf {

@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::account_dirs::{account_dirs_from, atomic_write_config};
 
-static KNOWN_HOSTS_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static KNOWN_HOSTS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// The user's decision on a host key change (parity with the Electron version's pendingHostKeyDecisions)
 pub struct HostKeyDecision {

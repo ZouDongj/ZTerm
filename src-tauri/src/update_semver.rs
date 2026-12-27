@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SemVer {
-    pub(crate) core: [u64; 3],
+    core: [u64; 3],
     pub(crate) pre: Vec<PreId>,
 }
 

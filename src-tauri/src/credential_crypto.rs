@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-pub(crate) fn base64_decode_raw(s: &str) -> Vec<u8> {
+fn base64_decode_raw(s: &str) -> Vec<u8> {
     let mut result = Vec::new();
     let bytes = s.as_bytes();
     let mut buffer = 0u32;
@@ -90,7 +90,7 @@ pub(crate) fn dpapi_encrypt(plaintext: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-pub(crate) fn dpapi_decrypt(data: &[u8]) -> Result<Vec<u8>, String> {
+fn dpapi_decrypt(data: &[u8]) -> Result<Vec<u8>, String> {
     unsafe {
         use winapi::um::dpapi::{CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN};
         use winapi::um::wincrypt::DATA_BLOB;
