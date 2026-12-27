@@ -586,11 +586,16 @@ test('TransferManager._render toggles .count-multi and data-badge for Chrome-sty
 
 // ── 3. Static HTML & CSS contract assertions ─────────────────────────────────
 
-test('renderer.html loads sftp-progress-ring.js right before sftp.js and mounts semantic <progress> inside #transfer-btn', () => {
+test('renderer.html loads sftp-progress-ring.js and sftp-path.js before transfer-manager.js and sftp.js and mounts semantic <progress> inside #transfer-btn', () => {
     const ringScriptIdx = rendererHtml.indexOf('<script src="renderer/sftp-progress-ring.js"></script>');
+    const pathScriptIdx = rendererHtml.indexOf('<script src="renderer/sftp-path.js"></script>');
+    const tmScriptIdx = rendererHtml.indexOf('<script src="renderer/transfer-manager.js"></script>');
     const sftpScriptIdx = rendererHtml.indexOf('<script src="renderer/sftp.js"></script>');
     assert.ok(ringScriptIdx > 0, 'sftp-progress-ring.js script tag exists');
-    assert.ok(sftpScriptIdx > ringScriptIdx, 'sftp-progress-ring.js loads before sftp.js');
+    assert.ok(pathScriptIdx > 0, 'sftp-path.js script tag exists');
+    assert.ok(tmScriptIdx > ringScriptIdx, 'sftp-progress-ring.js loads before transfer-manager.js');
+    assert.ok(tmScriptIdx > pathScriptIdx, 'sftp-path.js loads before transfer-manager.js');
+    assert.ok(sftpScriptIdx > tmScriptIdx, 'transfer-manager.js loads before sftp.js');
 
     const btnMatch = rendererHtml.match(/<div class="transfer-btn" id="transfer-btn"[\s\S]*?<\/div>/);
     assert.ok(btnMatch, '#transfer-btn markup found');

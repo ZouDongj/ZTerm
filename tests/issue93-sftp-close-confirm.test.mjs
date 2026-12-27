@@ -1,6 +1,7 @@
 // Issue #93: confirm before closing tabs, panes, or the window — or
 // reconnecting an SSH session — when in-flight SFTP transfers would be
-// cancelled. Exercises the real sftp-transfer-guard.js, sftp.js, tabs.js,
+// cancelled. Exercises the real sftp-transfer-guard.js, sftp-path.js,
+// transfer-manager.js, sftp.js, tabs.js,
 // main.js (_handleBeforeQuit / saveConfig), and utils.js (showConfirm /
 // closeAllOverlays).
 import test from 'node:test';
@@ -200,14 +201,15 @@ test('SftpTransferGuard pure API: isActiveTransfer, countActiveTransfers, collec
         },
     );
 
-    // renderer.html script load order: sftp-transfer-guard.js before tabs.js, sftp.js, and main.js.
+    // renderer.html script load order: sftp-transfer-guard.js before tabs.js, transfer-manager.js, sftp.js, and main.js.
     const guardIdx = rendererHtml.indexOf('renderer/sftp-transfer-guard.js');
     const tabsIdx = rendererHtml.indexOf('renderer/tabs.js');
+    const tmIdx = rendererHtml.indexOf('renderer/transfer-manager.js');
     const sftpIdx = rendererHtml.indexOf('renderer/sftp.js');
     const mainIdx = rendererHtml.indexOf('renderer/main.js');
     assert.ok(guardIdx > 0, 'renderer.html loads sftp-transfer-guard.js');
-    assert.ok(guardIdx < tabsIdx && guardIdx < sftpIdx && guardIdx < mainIdx,
-        'sftp-transfer-guard.js loads before tabs.js, sftp.js, and main.js');
+    assert.ok(guardIdx < tabsIdx && guardIdx < tmIdx && guardIdx < sftpIdx && guardIdx < mainIdx,
+        'sftp-transfer-guard.js loads before tabs.js, transfer-manager.js, sftp.js, and main.js');
 });
 
 // ── 2. TabManager.closeTab (single + split + last-tab + staleness) ──────────

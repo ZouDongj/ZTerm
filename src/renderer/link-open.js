@@ -25,8 +25,8 @@
             && !e.altKey && !e.metaKey && !e.shiftKey;
     }
 
-    // Coarse pre-check for UI decisions; zterm.rs::validate_open_url is the
-    // authoritative gate.
+    // Coarse pre-check for UI decisions; url_policy.rs::validate_open_url is
+    // the authoritative gate.
     function classifyLinkTarget(uri) {
         const s = String(uri || '');
         if (/^https:\/\//i.test(s)) return 'https';

@@ -1,6 +1,7 @@
 // SFTP-specific VM harness for tests/sftp-ownership.test.mjs (batch 06).
 // Loads the REAL renderer stack through the shared tests/helpers/renderer-vm.mjs
-// seam, then runs the REAL src/renderer/sftp.js into the same context. Only the
+// seam, then runs the REAL sftp-progress-ring.js, sftp-path.js,
+// transfer-manager.js, and sftp.js into the same context. Only the
 // environment is faked:
 // - DOM elements for the SFTP panel and transfer flyout (minimal mkEl shapes).
 // - ipcRenderer.invoke replaced with a deferred controller: every invoke is
@@ -25,6 +26,8 @@ import vm from 'node:vm';
 import { loadVm } from './renderer-vm.mjs';
 
 const sftpProgressRingSrc = readFileSync(new URL('../../src/renderer/sftp-progress-ring.js', import.meta.url), 'utf8');
+const sftpPathSrc = readFileSync(new URL('../../src/renderer/sftp-path.js', import.meta.url), 'utf8');
+const transferManagerSrc = readFileSync(new URL('../../src/renderer/transfer-manager.js', import.meta.url), 'utf8');
 const sftpSrc = readFileSync(new URL('../../src/renderer/sftp.js', import.meta.url), 'utf8');
 
 // Two macrotask hops; each lets the whole pending microtask queue drain first.
@@ -186,8 +189,10 @@ export async function loadSftpVm() {
         calls.push({ cmd, args, resolve, reject, settled: false });
     });
 
-    // Run the REAL sftp-progress-ring.js + sftp.js in the shared global lexical environment.
+    // Run the REAL sftp-progress-ring.js + sftp-path.js + transfer-manager.js + sftp.js in the shared global lexical environment.
     vm.runInContext(sftpProgressRingSrc, ctx, { filename: 'sftp-progress-ring.js' });
+    vm.runInContext(sftpPathSrc, ctx, { filename: 'sftp-path.js' });
+    vm.runInContext(transferManagerSrc, ctx, { filename: 'transfer-manager.js' });
     vm.runInContext(sftpSrc, ctx, { filename: 'sftp.js' });
     const SFTP = vm.runInContext('SFTP', ctx);
     const TransferManager = vm.runInContext('TransferManager', ctx);

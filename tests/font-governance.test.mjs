@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import vm from 'node:vm';
 import { loadVm, wiredTab, wiredSplitTab } from './helpers/renderer-vm.mjs';
+import { readCombinedRustSources } from './helpers/repo-files.mjs';
 
 const require = createRequire(import.meta.url);
 const { governTerminalFontChain, suggestNfMonoCounterpart, BUNDLED_NF_MONO_FAMILY, DEFAULT_TERMINAL_FONT_FAMILY, BACKEND_DEFAULT_FONT_FAMILY, isDefaultTerminalFontFamily } = require('../src/renderer/font-governance.js');
@@ -151,8 +152,8 @@ test('the restated default-chain literals stay in sync with the exported constan
         'terminal.js names the renderer default chain in both the create path and the kick');
     assert.ok(settingsSrc.includes(`fontFamily: '${DEFAULT_TERMINAL_FONT_FAMILY}'`),
         'settings.js loadSettings fallback names the renderer default chain');
-    const ztermSrc = readFileSync(path.join(root, 'src-tauri/src/zterm.rs'), 'utf8');
-    assert.ok(ztermSrc.includes(`"fontFamily": "${BACKEND_DEFAULT_FONT_FAMILY.replace(/"/g, '\\"')}"`),
+    const rustSrc = readCombinedRustSources(root);
+    assert.ok(rustSrc.includes(`"fontFamily": "${BACKEND_DEFAULT_FONT_FAMILY.replace(/"/g, '\\"')}"`),
         'src-tauri default_config names the backend default chain');
 });
 
