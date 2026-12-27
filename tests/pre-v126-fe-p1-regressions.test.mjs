@@ -1,6 +1,6 @@
 // Regression tests for pre-v1.2.6 Frontend P1 Stability, Security & CSP fixes:
 // 1. Unified 4-flag isActiveTransfer semantics across update-utils, sftp-progress-ring,
-//    sftp.js (TransferManager + SFTP), tabs.js, main.js, and renderer.html script order.
+//    transfer-manager.js, sftp.js, tabs.js, main.js, and renderer.html script order.
 // 2. Delegated transfer flyout click/mousedown handling (zero inline onclick XSS risk)
 //    and pure read-only _renderPanel()/_activeItemHtml() with EMA speed updated in update().
 // 3. Split-pane SSH restore credential decrypt-failure handling & close-in-flight revoke.
@@ -151,9 +151,9 @@ test('Fix 1: TransferManager and SFTP._countActiveTransfers treat failed/errored
     assert.equal(countActiveCalls, 1, 'SFTP._countActiveTransfers delegates to SftpTransferGuard.countActiveTransfers');
 });
 
-test('Fix 1: zero duplicated 4-flag isActiveTransfer predicates in update-utils, sftp-progress-ring, or sftp.js', () => {
+test('Fix 1: zero duplicated 4-flag isActiveTransfer predicates in update-utils, sftp-progress-ring, transfer-manager, or sftp.js', () => {
     const fourFlagRe = /![\w.]+\.done\s*&&\s*![\w.]+\.cancelled\s*&&\s*![\w.]+\.failed\s*&&\s*![\w.]+\.error/;
-    for (const rel of ['src/renderer/update-utils.js', 'src/renderer/sftp-progress-ring.js', 'src/renderer/sftp.js']) {
+    for (const rel of ['src/renderer/update-utils.js', 'src/renderer/sftp-progress-ring.js', 'src/renderer/transfer-manager.js', 'src/renderer/sftp.js']) {
         assert.doesNotMatch(readSrc(rel), fourFlagRe, `${rel} must delegate to SftpTransferGuard instead of copying the 4-flag predicate`);
     }
     assert.match(readSrc('src/renderer/sftp-transfer-guard.js'), fourFlagRe,
@@ -193,7 +193,7 @@ test('Fix 1: renderer.html loads sftp-transfer-guard.js before all consumers', (
     const idxOf = (file) => html.indexOf(`<script src="renderer/${file}"></script>`);
     const guardIdx = idxOf('sftp-transfer-guard.js');
     assert.ok(guardIdx > 0, 'sftp-transfer-guard.js tag present');
-    for (const consumer of ['update-utils.js', 'tabs.js', 'sftp-progress-ring.js', 'sftp.js', 'main.js']) {
+    for (const consumer of ['update-utils.js', 'tabs.js', 'sftp-progress-ring.js', 'transfer-manager.js', 'sftp.js', 'main.js']) {
         const idx = idxOf(consumer);
         assert.ok(idx > guardIdx, `sftp-transfer-guard.js must load before ${consumer}`);
     }
@@ -495,10 +495,10 @@ test('Fix 2: TransferManager._escAttr delegates to utils escAttr, handles 0 safe
     );
     assert.equal(escAttrCalls, 4, 'TransferManager._escAttr delegates every call to global escAttr');
 
-    const sftpSrc = readSrc('src/renderer/sftp.js');
-    const escAttrBlock = sftpSrc.match(/_escAttr\(s\)\s*\{[\s\S]*?\n    \},/)?.[0] || '';
+    const tmSrc = readSrc('src/renderer/transfer-manager.js');
+    const escAttrBlock = tmSrc.match(/_escAttr\(s\)\s*\{[\s\S]*?\n    \},/)?.[0] || '';
     assert.ok(escAttrBlock.includes('escAttr(') && !escAttrBlock.includes('.replace('),
-        'sftp.js _escAttr contains zero duplicated .replace() escaping chains');
+        'transfer-manager.js _escAttr contains zero duplicated .replace() escaping chains');
 
     // Stage transfer + history index 0 and verify history index 0 renders data-history-index="0".
     const activeId = vmEnv.TransferManager.add('keep.bin', 'upload', 'sessA', undefined, '/srv/keep.bin');
