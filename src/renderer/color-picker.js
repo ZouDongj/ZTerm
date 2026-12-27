@@ -1,5 +1,5 @@
 // ZTerm - custom HSV/RGB/hex color picker modal overlay
-// Depends on color-utils.js and loads before settings.js.
+// Depends on color-utils.js, utils.js, state.js, and settings.js (saveAppearance); loads after settings.js and before shortcuts.js.
 
 // ── Custom Color Picker ──
 let _cpHue = 210, _cpSat = 0.5, _cpVal = 0.9;

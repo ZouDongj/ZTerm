@@ -281,9 +281,8 @@ document.addEventListener('click', (e) => {
 });
 
 // Escape while a custom dropdown menu is open must close just that menu, not
-// the dialog/overlay underneath it (e.g. the auth select in the SSH edit
-// dialog). Capture phase + stopImmediatePropagation terminates the key before
-// the global overlay-close chain in shortcuts.js runs (settings-dropdown.js loads
+// any dialog/overlay underneath it. Capture phase + stopImmediatePropagation
+// terminates the key before the global overlay-close chain in shortcuts.js runs (settings-dropdown.js loads
 // before shortcuts.js, so this listener is registered first on the same
 // node/phase). Dropdowns left 'open' inside an already hidden overlay
 // (display:none) have no client rects and are skipped, so they never swallow

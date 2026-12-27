@@ -13,8 +13,6 @@ import vm from 'node:vm';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
 const settingsDropdownSrc = readFileSync(path.join(root, 'src/renderer/settings-dropdown.js'), 'utf8');
-const settingsSrc = readFileSync(path.join(root, 'src/renderer/settings.js'), 'utf8');
-const colorUtilsSrc = readFileSync(path.join(root, 'src/renderer/color-utils.js'), 'utf8');
 
 function loadCtx() {
     const context = {
@@ -36,9 +34,7 @@ function loadCtx() {
     };
     context.window = context;
     vm.createContext(context);
-    vm.runInContext(colorUtilsSrc, context, { filename: 'color-utils.js' });
     vm.runInContext(settingsDropdownSrc, context, { filename: 'settings-dropdown.js' });
-    vm.runInContext(settingsSrc, context, { filename: 'settings.js' });
     return context;
 }
 
