@@ -342,7 +342,7 @@ test('mid-string C0 controls split both classifiers; ESC poisons both; DEL poiso
     ], `post-parse splits mid-string ${JSON.stringify(data)}`);
     const smooth = probeSmoothEcho(t, data);
     assert.equal(smooth.trailingPrintable, true, `smooth re-banks after ${JSON.stringify(data)}`);
-    assert.equal(smooth.voidedPriorEcho, false, `smooth splits rather than voiding ${JSON.stringify(data)}`);
+    assert.equal(smooth.voidedPriorEcho, false, `smooth re-banks trailing printable after mid-string barrier in ${JSON.stringify(data)}`);
   }
 
   assert.deepEqual(classifyInputData('a\x1b[D'), [
@@ -427,7 +427,9 @@ test('bracketed paste parity and intentional boundary divergences', async t => {
   const astralPasteAtLimit = '\x1b[200~' + '\u{1F600}'.repeat(32) + '\x1b[201~';
   assert.equal(classifyInputData(pasteAtLimit).length, 32);
   assert.ok(classifyInputData(pasteAtLimit).every(i => i.kind === 'printable'));
-  assert.equal(classifyInputData(astralPasteAtLimit).length, 32);
+  const astralPasteIntents = classifyInputData(astralPasteAtLimit);
+  assert.equal(astralPasteIntents.length, 32);
+  assert.ok(astralPasteIntents.every(i => i.kind === 'printable' && i.width === 2));
   assert.deepEqual(classifyInputData(pasteOverLimit), [{ kind: 'barrier' }]);
   const pasteOverSmooth = probeSmoothEcho(t, pasteOverLimit);
   assert.equal(pasteOverSmooth.trailingPrintable, true);
@@ -439,7 +441,9 @@ test('bracketed paste parity and intentional boundary divergences', async t => {
   const astralChunkOverLimit = '\u{1F600}'.repeat(129);
   assert.equal(classifyInputData(chunkAtLimit).length, 256);
   assert.ok(classifyInputData(chunkAtLimit).every(i => i.kind === 'printable'));
-  assert.equal(classifyInputData(astralChunkAtLimit).length, 128);
+  const astralChunkIntents = classifyInputData(astralChunkAtLimit);
+  assert.equal(astralChunkIntents.length, 128);
+  assert.ok(astralChunkIntents.every(i => i.kind === 'printable' && i.width === 2));
   assert.deepEqual(classifyInputData(chunkOverLimit), [{ kind: 'barrier' }]);
   assert.deepEqual(classifyInputData(astralChunkOverLimit), [{ kind: 'barrier' }]);
   const longSmooth = probeSmoothEcho(t, chunkOverLimit);
