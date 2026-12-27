@@ -17,25 +17,36 @@ const { createInkCaretObserver } = require('../src/renderer/ink-caret-observer.j
 require('../src/vendor/xterm.js');
 const BundledTerminal = globalThis.TabbyXterm.Terminal;
 
-const restoreContentSource = readFileSync(new URL('../src/renderer/restore-content.js', import.meta.url), 'utf8');
 const ipcSource = readFileSync(new URL('../src/renderer/ipc.js', import.meta.url), 'utf8');
 
-function createEchoFixture(t) {
-  let time = 0;
-  const rawCell = {
-    bg: 0,
-    fg: 0,
-    extended: { ext: 0 },
-    getCode() { return 65; },
-    getChars() { return 'A'; },
-    getWidth() { return 1; },
+function createWebglCursorFixture(t, {
+  cols = 10,
+  rows = 3,
+  buffer = null,
+  getCoreBuffer = null,
+  workCell = null,
+  initialHidden = false,
+  initialBufferType = 'normal',
+  getClock = () => 0,
+} = {}) {
+  const cellState = { bg: 0x03000000 | 0xdcdfe4, fg: 0x03000000 | 0x282c34, ext: 0, code: 100, chars: 'd', width: 1 };
+  const defaultWorkCell = {
+    get bg() { return cellState.bg; },
+    get fg() { return cellState.fg; },
+    get extended() { return { get ext() { return cellState.ext; } }; },
+    getCode() { return cellState.code; },
+    getChars() { return cellState.chars; },
+    getWidth() { return cellState.width; },
   };
-  const canvas = { width: 100, height: 60 };
+  const canvas = { width: cols * 10, height: rows * 20 };
   const gl = { canvas, SCISSOR_TEST: 0x0C11, enable() {}, disable() {}, scissor() {} };
   const rectangle = {
     _gl: gl,
     _verticesCursor: { attributes: new Float32Array(160), count: 0 },
     _cursorFloat: new Float32Array([1, 1, 1, 1]),
+    _colorToFloat32Array(c) {
+      return new Float32Array([((c.rgba >>> 24) & 255) / 255, ((c.rgba >>> 16) & 255) / 255, ((c.rgba >>> 8) & 255) / 255, (c.rgba & 255) / 255]);
+    },
     _addRectangleFloat(attributes, offset, x, y, width, height, color) {
       attributes.set([x / canvas.width, y / canvas.height, width / canvas.width, height / canvas.height, ...color], offset);
     },
@@ -45,12 +56,23 @@ function createEchoFixture(t) {
     _gl: gl,
     _activeBuffer: 0,
     _vertices: { attributes: new Float32Array(330), attributesBuffers: [new Float32Array(330), new Float32Array(330)], count: 330 },
-    _updateCell(attributes, x, y, code) {
-      attributes.set([code, 2, 0.1, 0.2, 0, 0.2, 0.3, 0.1, 0.2], 0);
-    },
+    _updateCell(attributes, x, y, code) { attributes[0] = code; },
     render() { this._activeBuffer = (this._activeBuffer + 1) % 2; },
   };
-  const coreService = { isCursorInitialized: true, isCursorHidden: false };
+  let hidden = initialHidden;
+  const coreService = {
+    get isCursorHidden() { return hidden; },
+    set isCursorHidden(v) { hidden = v; },
+    isCursorInitialized: true,
+  };
+  const active = {
+    type: initialBufferType,
+    baseY: 0,
+    cursorY: 0,
+    cursorX: 1,
+    viewportY: 0,
+    getLine() { return { getCell() { return { getWidth() { return cellState.width; } }; } }; },
+  };
   const renderer = {
     _gl: gl,
     _canvas: canvas,
@@ -58,20 +80,12 @@ function createEchoFixture(t) {
     _glyphRenderer: { value: glyph },
     _coreService: coreService,
     _coreBrowserService: { isFocused: true },
-    _themeService: { colors: { cursor: { rgba: 0xffffffff }, cursorAccent: { rgba: 0x1e1e1eff } } },
-    _workCell: rawCell,
+    _themeService: { colors: { cursor: { rgba: 0xffffffff }, cursorAccent: { rgba: 0x1e1e1eff }, background: { rgba: 0x1a1b26ff }, foreground: { rgba: 0xc0caf5ff } } },
+    _workCell: workCell || defaultWorkCell,
     _devicePixelRatio: 1,
-    dimensions: { device: { cell: { width: 10, height: 20 }, canvas: { width: 100, height: 60 } } },
+    dimensions: { device: { cell: { width: 10, height: 20 }, canvas } },
     renderRows() {},
     _requestRedrawViewport() {},
-  };
-  const active = {
-    type: 'normal',
-    baseY: 0,
-    cursorY: 0,
-    cursorX: 1,
-    viewportY: 0,
-    getLine() { return { getCell() { return { getWidth() { return 1; } }; } }; },
   };
   const screen = { contains(v) { return v === canvas; }, querySelectorAll() { return [canvas]; } };
   const element = {
@@ -84,17 +98,19 @@ function createEchoFixture(t) {
     options: { cursorStyle: 'block' },
     onSpecificOptionChange() { return { dispose() {} }; },
   };
+  const defaultCoreBuffer = { ydisp: 0, lines: { get: () => ({ loadCell() {} }) } };
   const terminal = {
-    cols: 10,
-    rows: 3,
+    cols,
+    rows,
     options: { cursorWidth: 1, cursorStyle: 'block' },
     optionsService,
-    buffer: { active },
+    buffer: buffer || { active },
     element,
     _core: {
       optionsService,
+      coreService,
       _renderService: { _renderer: { value: renderer } },
-      buffer: { ydisp: 0, lines: { get() { return { loadCell() {} }; } } },
+      get buffer() { return getCoreBuffer ? getCoreBuffer() : defaultCoreBuffer; },
     },
     onScroll() { return { dispose() {} }; },
     onResize() { return { dispose() {} }; },
@@ -104,117 +120,42 @@ function createEchoFixture(t) {
     addon: { _renderer: renderer },
     MotionClass: SmoothCursorMotion,
     reducedMotionQuery: { matches: false, addEventListener() {}, removeEventListener() {} },
-    now: () => time,
     cursorStyle: 'block',
+    now: getClock,
   });
   t.after(() => adapter.dispose());
-  return {
-    adapter,
-    active,
-    renderer,
-    setTime(v) { time = v; },
-    render() { renderer.renderRows(0, 2); },
-  };
+  return { adapter, active, renderer, coreService };
 }
 
 function createSoftwareCreditFixture(t) {
   let time = 0;
-  const cellState = { bg: 0x03000000 | 0xdcdfe4, fg: 0x03000000 | 0x282c34, ext: 0, code: 100, chars: 'd', width: 1 };
-  const cell = {
-    get bg() { return cellState.bg; },
-    get fg() { return cellState.fg; },
-    get extended() { return { get ext() { return cellState.ext; } }; },
-    getCode() { return cellState.code; },
-    getChars() { return cellState.chars; },
-    getWidth() { return cellState.width; },
-  };
-  const canvas = { width: 100, height: 60 };
-  const gl = { canvas, SCISSOR_TEST: 0x0C11, enable() {}, disable() {}, scissor() {} };
-  const rectangle = {
-    _gl: gl,
-    _verticesCursor: { attributes: new Float32Array(32), count: 0 },
-    _cursorFloat: new Float32Array([1, 1, 1, 1]),
-    _colorToFloat32Array(c) { return new Float32Array([(c.rgba >>> 24 & 255) / 255, (c.rgba >>> 16 & 255) / 255, (c.rgba >>> 8 & 255) / 255, (c.rgba & 255) / 255]); },
-    _addRectangleFloat(attributes, offset, x, y, width, height, color) {
-      attributes.set([x, y, width, height, ...color], offset);
-    },
-    renderCursor() {},
-  };
-  const glyph = {
-    _gl: gl,
-    _activeBuffer: 0,
-    _vertices: { attributes: new Float32Array(11), attributesBuffers: [new Float32Array(11), new Float32Array(11)], count: 11 },
-    _updateCell(attributes, x, y, code) { attributes[0] = code; },
-    render() { this._activeBuffer = (this._activeBuffer + 1) % 2; },
-  };
-  const coreService = { isCursorInitialized: true, isCursorHidden: true };
-  const coreBrowserService = { isFocused: true };
-  const renderer = {
-    _gl: gl,
-    _canvas: canvas,
-    _rectangleRenderer: { value: rectangle },
-    _glyphRenderer: { value: glyph },
-    _coreService: coreService,
-    _coreBrowserService: coreBrowserService,
-    _themeService: { colors: { cursor: { rgba: 0xffffffff }, cursorAccent: { rgba: 0x1e1e1eff }, background: { rgba: 0x1a1b26ff }, foreground: { rgba: 0xc0caf5ff } } },
-    _workCell: cell,
-    _devicePixelRatio: 1,
-    dimensions: { device: { cell: { width: 10, height: 20 }, canvas: { width: 100, height: 60 } } },
-    renderRows() {},
-    _requestRedrawViewport() {},
-  };
-  const active = {
-    baseY: 0, cursorY: 0, cursorX: 1, viewportY: 0, type: 'alternate',
-    getLine() { return { getCell() { return { getWidth() { return cellState.width; } }; } }; },
-  };
-  const terminal = {
-    cols: 10, rows: 3,
-    options: { cursorWidth: 1, cursorStyle: 'block' },
-    buffer: { active },
-    element: { addEventListener() {}, removeEventListener() {}, querySelector() { return null; }, querySelectorAll() { return []; } },
-    _core: {
-      _renderService: { _renderer: { value: renderer } },
-      buffer: { ydisp: 0, lines: { get: () => ({ loadCell() {} }) } },
-      coreService, coreBrowserService,
-    },
-    onScroll() { return { dispose() {} }; },
-    onResize() { return { dispose() {} }; },
-  };
-  const adapter = createXtermWebglSmoothCursor({
-    terminal,
-    addon: { _renderer: renderer },
-    MotionClass: SmoothCursorMotion,
-    reducedMotionQuery: { matches: false, addEventListener() {}, removeEventListener() {} },
-    cursorStyle: 'block',
-    now: () => time,
+  const { adapter, renderer } = createWebglCursorFixture(t, {
+    initialHidden: true,
+    initialBufferType: 'alternate',
+    getClock: () => time,
   });
-  t.after(() => adapter.dispose());
   const cand = (over) => ({ x: 4, y: 1, char: 'd', width: 1, style: 'truecolor', fg: '40;44;52', bg: '220;223;228', unitSeq: 1, chunkSeq: 1, ...over });
-  const render = () => renderer.renderRows(0, terminal.rows - 1);
+  const render = () => renderer.renderRows(0, 2);
   const p = adapter.softwareCaretPort;
   p.candidate(cand({ chunkSeq: 1, x: 4 })); p.parsed(1);
   p.candidate(cand({ chunkSeq: 2, x: 5 })); p.parsed(2);
-  render(); // active at x=5
-  return {
-    adapter,
-    cand,
-    port: p,
-    render,
-    setTime(v) { time = v; },
-  };
+  render();
+  return { adapter, cand, port: p, render, setTime(v) { time = v; } };
 }
 
 // Observe smooth cursor's input classification strictly through public noteInput +
 // echoSlides counters:
 // - trailingPrintable: fresh noteInput(data) sets lastPrintableInputAt at t=0
-// - voidedPriorEcho: after priming 'z' credit at t=0, noteInput(data) at t=50
-//   clears echoInputCredits before a cold software-caret move at t=300
+// - voidedPriorEcho: after priming 'z' credit at t=0, calling noteInput(data) at
+//   t=50 leaves a zero net echo-credit balance for a cold software-caret move at
+//   t=300 (returns true on trailing barriers or when an un-recharged barrier voids
+//   the primed credit; false when data either has no barrier or re-banks after one)
 function probeSmoothEcho(t, data) {
-  const f = createEchoFixture(t);
-  f.render();
+  const f = createWebglCursorFixture(t);
+  f.renderer.renderRows(0, 2);
   f.adapter.noteInput(data);
   f.active.cursorX = 3;
-  f.render();
+  f.renderer.renderRows(0, 2);
   const trailingPrintable = f.adapter.snapshot().counters.echoSlides === 1;
 
   const g = createSoftwareCreditFixture(t);
@@ -232,77 +173,28 @@ function probeSmoothEcho(t, data) {
 }
 
 // Real bundled-xterm + ipc.js merged-run fixture (no source slicing) to observe
-// exact codepoints queued by noteInput() across mixed/pasted/poisoned inputs.
+// exact multi-codepoint runs queued in echoInputQueue via classifyMergedRunEcho.
 async function createMergedQueueFixture(t) {
   let time = 100;
   const source = new BundledTerminal({ cols: 80, rows: 24, scrollback: 50, allowProposedApi: true });
   unicodeWidth.installOn(source);
-  const canvas = { width: 800, height: 480 };
-  const gl = { canvas, SCISSOR_TEST: 0x0C11, enable() {}, disable() {}, scissor() {} };
-  const coreService = {
-    get isCursorHidden() { return source._core.coreService.isCursorHidden; },
-    set isCursorHidden(v) { source._core.coreService.isCursorHidden = v; },
-    isCursorInitialized: true,
-  };
-  const renderer = {
-    _gl: gl,
-    _canvas: canvas,
-    _devicePixelRatio: 1,
-    _coreService: coreService,
-    _coreBrowserService: { isFocused: true },
-    _workCell: source._core._inputHandler._workCell,
-    _rectangleRenderer: {
-      value: {
-        _gl: gl,
-        _verticesCursor: { attributes: new Float32Array(160), count: 0 },
-        _cursorFloat: new Float32Array([1, 1, 1, 1]),
-        _addRectangleFloat() {},
-        renderCursor() {},
-      },
-    },
-    _glyphRenderer: {
-      value: {
-        _gl: gl,
-        _activeBuffer: 0,
-        _vertices: { attributes: new Float32Array(330), attributesBuffers: [new Float32Array(330), new Float32Array(330)], count: 330 },
-        _updateCell() {},
-        render() { this._activeBuffer = (this._activeBuffer + 1) % 2; },
-      },
-    },
-    _themeService: { colors: { cursor: { rgba: 0xffffffff }, cursorAccent: { rgba: 0x1e1e1eff } } },
-    dimensions: { device: { cell: { width: 10, height: 20 }, canvas: { width: 800, height: 480 } } },
-    renderRows() {},
-    _requestRedrawViewport() {},
-  };
-  const terminal = {
+  const { adapter, renderer, coreService } = createWebglCursorFixture(t, {
     cols: 80,
     rows: 24,
-    options: { cursorWidth: 1, cursorStyle: 'block' },
     buffer: source.buffer,
-    element: null,
-    onScroll: cb => source.onScroll(cb),
-    onResize: cb => source.onResize(cb),
-    _core: {
-      get buffer() { return source._core.buffer; },
-      coreService,
-      _renderService: { _renderer: { value: renderer } },
-      optionsService: { onSpecificOptionChange: () => ({ dispose() {} }) },
-    },
-  };
-  const adapter = createXtermWebglSmoothCursor({
-    terminal,
-    addon: { _renderer: renderer },
-    MotionClass: SmoothCursorMotion,
-    reducedMotionQuery: { matches: false, addEventListener() {}, removeEventListener() {} },
-    now: () => time,
-    cursorStyle: 'block',
+    getCoreBuffer: () => source._core.buffer,
+    workCell: source._core._inputHandler._workCell,
+    getClock: () => time,
+  });
+  Object.defineProperty(coreService, 'isCursorHidden', {
+    get: () => source._core.coreService.isCursorHidden,
+    set: v => { source._core.coreService.isCursorHidden = v; },
   });
   const owner = { id: 'parity', tabId: 'offline', type: 'ssh', term: source, _smoothCursor: { _adapter: adapter } };
   const context = { ipcRenderer: { on() {} }, TabManager: { tabs: [owner] }, window: {}, createInkCaretObserver };
   vm.createContext(context);
-  vm.runInContext(restoreContentSource, context);
   vm.runInContext(ipcSource, context);
-  t.after(() => { adapter.dispose(); source.dispose(); });
+  t.after(() => source.dispose());
 
   async function write(raw) {
     const ink = context._inkFeed(owner, owner, null, raw);
@@ -313,9 +205,10 @@ async function createMergedQueueFixture(t) {
   await write('\x1b[?1049h\x1b[2J\x1b[1;1Habcdef\x1b[1;5H\x1b[?25h');
   return {
     adapter,
-    setTime(v) { time = v; },
-    async runMerged(runText, parkCol = 5 + runText.length) {
-      time = 420; // outside 200ms time window so ONLY exact ordered inputQueue classifies merged runs
+    async runMerged(runText) {
+      assert.ok(runText.length >= 2, 'merged-run probe must advance >=2 cells so classifyMergedRunEcho owns it');
+      time = 420; // outside 200ms time window -> multi-cell move requires echoInputQueue match
+      const parkCol = 5 + runText.length;
       const before = adapter.snapshot().counters.echoSlides;
       await write(`\x1b[?25l\x1b[1;5H${runText}ef\x1b[1;${parkCol}H\x1b[?25h`);
       return adapter.snapshot().counters.echoSlides - before;
@@ -352,9 +245,8 @@ test('exhaustive 0x00..0xFF and Unicode codepoint parity across post-parse and s
     const isAsciiOrLatinPrintable = (cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff);
 
     if (isAsciiOrLatinPrintable) {
-      assert.equal(intents.length, 1, `cp=0x${cp.toString(16)} post-parse printable count`);
-      assert.equal(intents[0].kind, 'printable', `cp=0x${cp.toString(16)} post-parse kind`);
-      assert.equal(intents[0].char, ch);
+      assert.deepEqual(intents, [{ kind: 'printable', char: ch, width: 1 }],
+        `cp=0x${cp.toString(16)} post-parse printable intent`);
       assert.equal(smooth.trailingPrintable, true, `cp=0x${cp.toString(16)} smooth printable`);
       assert.equal(smooth.voidedPriorEcho, false);
     } else {
@@ -372,24 +264,27 @@ test('exhaustive 0x00..0xFF and Unicode codepoint parity across post-parse and s
     ['\u{1F600}', 2], // astral emoji
     ['\u303F', 1], // CJK variation indicator width 1
   ]) {
-    const intents = classifyInputData(sample);
-    assert.deepEqual(intents, [{ kind: 'printable', char: sample, width: expectedWidth }]);
+    assert.deepEqual(classifyInputData(sample), [{ kind: 'printable', char: sample, width: expectedWidth }]);
     const smooth = probeSmoothEcho(t, sample);
     assert.equal(smooth.trailingPrintable, true, `codepoint ${sample} is printable in smooth cursor`);
+    assert.equal(smooth.voidedPriorEcho, false);
   }
 });
 
 test('intentional divergence: combining marks are barriers in post-parse but printable in smooth-cursor', t => {
   withUnicodeWidth(t, unicodeWidth);
 
-  for (const sample of ['\u0301', 'e\u0301']) {
-    const intents = classifyInputData(sample);
-    const hasBarrier = intents.some(i => i.kind === 'barrier');
-    assert.equal(hasBarrier, true, `post-parse rejects combining sequence ${JSON.stringify(sample)} with a barrier`);
-
+  const cases = [
+    ['\u0301', [{ kind: 'barrier' }]],
+    ['e\u0301', [{ kind: 'printable', char: 'e', width: 1 }, { kind: 'barrier' }]],
+  ];
+  for (const [sample, expectedIntents] of cases) {
+    assert.deepEqual(classifyInputData(sample), expectedIntents,
+      `post-parse rejects combining codepoint in ${JSON.stringify(sample)}`);
     const smooth = probeSmoothEcho(t, sample);
     assert.equal(smooth.trailingPrintable, true,
       `smooth-cursor treats non-control ${JSON.stringify(sample)} as printable at isPrintableChar level`);
+    assert.equal(smooth.voidedPriorEcho, false);
   }
 });
 
@@ -434,7 +329,6 @@ test('single-key escapes and control nav: mapped semantically by post-parse, bar
 });
 
 test('mid-string ESC poisons both classifiers; DEL poisons ONLY smooth-cursor (intentional)', t => {
-  // Both stop before ESC parameter bytes become printable characters.
   assert.deepEqual(classifyInputData('a\x1b[D'), [
     { kind: 'printable', char: 'a', width: 1 },
     { kind: 'barrier' },
@@ -443,8 +337,6 @@ test('mid-string ESC poisons both classifiers; DEL poisons ONLY smooth-cursor (i
   assert.equal(escSmooth.trailingPrintable, false);
   assert.equal(escSmooth.voidedPriorEcho, true);
 
-  // Mid-string DEL: post-parse emits backspace then trailing printable 'b',
-  // whereas smooth-cursor treats DEL identically to ESC and poisons trailing 'b'.
   assert.deepEqual(classifyInputData('a\x7fb'), [
     { kind: 'printable', char: 'a', width: 1 },
     { kind: 'backspace' },
@@ -463,6 +355,7 @@ test('bracketed paste parity and intentional boundary divergences', async t => {
   ]);
   const validPasteSmooth = probeSmoothEcho(t, '\x1b[200~fa\x1b[201~');
   assert.equal(validPasteSmooth.trailingPrintable, true);
+  assert.equal(validPasteSmooth.voidedPriorEcho, false);
 
   // 2. Unterminated pastes (standalone or prefixed): fail closed as barrier in both
   for (const [broken, expectedPostParse] of [
@@ -494,14 +387,15 @@ test('bracketed paste parity and intentional boundary divergences', async t => {
   assert.equal(await mq2.runMerged('fa'), 1, 'smooth-cursor joins adjacent complete pastes');
 
   // 4. Internal newline inside paste: single barrier in post-parse; splits segments
-  // in smooth-cursor (voids pre-newline 'f', still banks post-newline 'a').
-  assert.deepEqual(classifyInputData('\x1b[200~f\na\x1b[201~'), [{ kind: 'barrier' }]);
+  // in smooth-cursor (voids pre-newline 'f', while still queueing multi-char post-newline 'ab').
+  assert.deepEqual(classifyInputData('\x1b[200~f\nab\x1b[201~'), [{ kind: 'barrier' }]);
   const mqNewline = await createMergedQueueFixture(t);
-  mqNewline.adapter.noteInput('\x1b[200~f\na\x1b[201~');
-  assert.equal(await mqNewline.runMerged('fa', 7), 0, 'pre-newline f was cleared at newline barrier');
+  mqNewline.adapter.noteInput('\x1b[200~f\nab\x1b[201~');
+  assert.equal(await mqNewline.runMerged('fab'), 0, 'pre-newline f was cleared at newline barrier');
   const mqNewlineTail = await createMergedQueueFixture(t);
-  mqNewlineTail.adapter.noteInput('\x1b[200~f\na\x1b[201~');
-  assert.equal(await mqNewlineTail.runMerged('a', 6), 1, 'post-newline a still queues in smooth-cursor');
+  mqNewlineTail.adapter.noteInput('\x1b[200~f\nab\x1b[201~');
+  assert.equal(await mqNewlineTail.runMerged('ab'), 1,
+    'multi-codepoint post-newline run ab must match echoInputQueue in classifyMergedRunEcho');
 
   // 5. Empty paste: barrier in post-parse; empty segment list in smooth-cursor
   // (neither banks echo nor clears prior echo).
@@ -510,12 +404,25 @@ test('bracketed paste parity and intentional boundary divergences', async t => {
   assert.equal(emptySmooth.trailingPrintable, false);
   assert.equal(emptySmooth.voidedPriorEcho, false);
 
-  // 6. Oversized paste/chunk: fast-fails to barrier in post-parse (>32 paste chars or >256 UTF-16),
-  // while smooth-cursor still banks trailing printable echo.
-  assert.deepEqual(classifyInputData('\x1b[200~' + 'a'.repeat(33) + '\x1b[201~'), [{ kind: 'barrier' }]);
-  assert.deepEqual(classifyInputData('a'.repeat(257)), [{ kind: 'barrier' }]);
-  const longSmooth = probeSmoothEcho(t, 'a'.repeat(257));
+  // 6. Oversized paste/chunk inclusive bounds vs reject bounds:
+  // MAX_PASTE_TEXT_LEN = 32, MAX_INPUT_CLASSIFY_LEN = 256.
+  const pasteAtLimit = '\x1b[200~' + 'a'.repeat(32) + '\x1b[201~';
+  const pasteOverLimit = '\x1b[200~' + 'a'.repeat(33) + '\x1b[201~';
+  assert.equal(classifyInputData(pasteAtLimit).length, 32);
+  assert.ok(classifyInputData(pasteAtLimit).every(i => i.kind === 'printable'));
+  assert.deepEqual(classifyInputData(pasteOverLimit), [{ kind: 'barrier' }]);
+  const pasteOverSmooth = probeSmoothEcho(t, pasteOverLimit);
+  assert.equal(pasteOverSmooth.trailingPrintable, true);
+  assert.equal(pasteOverSmooth.voidedPriorEcho, false);
+
+  const chunkAtLimit = 'a'.repeat(256);
+  const chunkOverLimit = 'a'.repeat(257);
+  assert.equal(classifyInputData(chunkAtLimit).length, 256);
+  assert.ok(classifyInputData(chunkAtLimit).every(i => i.kind === 'printable'));
+  assert.deepEqual(classifyInputData(chunkOverLimit), [{ kind: 'barrier' }]);
+  const longSmooth = probeSmoothEcho(t, chunkOverLimit);
   assert.equal(longSmooth.trailingPrintable, true);
+  assert.equal(longSmooth.voidedPriorEcho, false);
 });
 
 test('empty and non-string inputs are safe no-ops in both classifiers', t => {
