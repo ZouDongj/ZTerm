@@ -9,7 +9,7 @@
 // the latest match, and a later right-click paste injected the search text
 // into the shell.
 //
-// REAL in this VM: terminal.js (both copy handlers, the search owner/
+// REAL in this VM: terminal.js + terminal-search.js (both copy handlers, the search owner/
 // snapshot machinery, doSearch/searchNext), the vendored addon-search.js,
 // tabs.js and friends via tests/helpers/renderer-vm.mjs. The only
 // test-side modeling is SelTerm: the harness RealTerm does not emit

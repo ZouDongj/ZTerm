@@ -2,7 +2,7 @@
 // synchronous full-buffer scan plus a rebuild of up to 1000 match decorations
 // in the vendored addon, so typing a query letter by letter over a large
 // scrollback blocked the renderer per keystroke. The fix rebinds the DOM
-// input path (terminal.js takes over renderer.html's inline oninput) to a
+// input path (terminal-search.js takes over renderer.html's inline oninput) to a
 // 200ms debounce; doSearch itself stays synchronous for its programmatic
 // callers (Enter navigation, active-terminal refresh, the e2e contract), and
 // a navigation key drops the pending scan so a just-navigated match is never

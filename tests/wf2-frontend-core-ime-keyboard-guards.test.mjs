@@ -95,7 +95,7 @@ test('quick commands: Enter during composition does not inject the command into 
     assert.equal(send.payload.data, 'htop');
 });
 
-// ── Terminal search bar: real terminal.js through the renderer VM ──────────
+// ── Terminal search bar: real terminal-search.js through the renderer VM ───
 
 test('search bar: Enter/Escape during composition do not navigate or close', () => {
     const ctx = loadVm();

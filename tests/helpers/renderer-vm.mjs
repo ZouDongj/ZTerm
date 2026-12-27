@@ -1,5 +1,5 @@
 // Shared renderer VM harness (factored from tests/terminal-search.test.mjs,
-// batch 04). Runs the REAL terminal.js / tabs.js / split-layout.js /
+// batch 04). Runs the REAL terminal.js / terminal-search.js / tabs.js / split-layout.js /
 // pane-fields.js / ssh-attempts.js / tab-title-utils.js / ipc.js and the REAL
 // vendored addon-search.js in one VM; faked is only the environment:
 //
@@ -458,7 +458,7 @@ export function loadVm({ wireSmoothCursorStub = true } = {}) {
     // replicate that resolution exactly.
     vm.runInContext(vendor('addon-search.js'), ctx, { filename: 'addon-search.js' });
     ctx.SearchAddon = ctx.SearchAddon.SearchAddon;
-    for (const f of ['split-layout.js', 'pane-fields.js', 'ssh-attempts.js', 'ssh-connect-orchestrator.js', 'tab-title-utils.js', 'font-governance.js', 'terminal.js', 'tabstrip-layout.js', 'tabstrip-scroll.js', 'sftp-transfer-guard.js', 'tabs.js', 'ipc.js']) {
+    for (const f of ['split-layout.js', 'pane-fields.js', 'ssh-attempts.js', 'ssh-connect-orchestrator.js', 'tab-title-utils.js', 'font-governance.js', 'terminal.js', 'terminal-search.js', 'tabstrip-layout.js', 'tabstrip-scroll.js', 'sftp-transfer-guard.js', 'tabs.js', 'ipc.js']) {
         vm.runInContext(src(f), ctx, { filename: f });
     }
     ctx.TabManager = vm.runInContext('TabManager', ctx);
