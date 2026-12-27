@@ -5,7 +5,9 @@
 
 mod background_e2e;
 mod config_seed;
+mod cwd_parser;
 mod execution_trust;
+mod login_scripts;
 mod precise_timer;
 mod sftp_panel_ops;
 mod sftp_path;
@@ -13,6 +15,7 @@ mod system_animation;
 mod update_http;
 mod update_install;
 mod update_release;
+mod url_policy;
 mod zterm;
 
 use serde_json::json;

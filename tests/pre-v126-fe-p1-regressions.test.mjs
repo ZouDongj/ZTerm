@@ -11,11 +11,15 @@
 //    conpty-caret.js and renderer.html.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { loadVm } from './helpers/renderer-vm.mjs';
+import { listRepoFiles } from './helpers/repo-files.mjs';
 import { loadSftpVm } from './helpers/sftp-vm.mjs';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const require = createRequire(import.meta.url);
 const readSrc = (rel) => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8');
@@ -996,12 +1000,11 @@ test('Fix 7: tauri.conf.json CSP omits unsafe-eval and renderer scripts contain 
     assert.ok(!csp.includes('unsafe-eval'), 'CSP must not allow unsafe-eval');
     assert.match(csp, /script-src\s+'self'\s+'unsafe-inline'(?:;|$)/, 'script-src retains self + unsafe-inline only');
 
-    const rendererDir = new URL('../src/renderer/', import.meta.url);
-    const files = readdirSync(rendererDir).filter(f => f.endsWith('.js'));
+    const files = listRepoFiles(REPO_ROOT, 'src/renderer', '.js');
     assert.ok(files.length > 0);
-    for (const f of files) {
-        const src = readSrc(`src/renderer/${f}`);
-        assert.doesNotMatch(src, /\beval\s*\(|new\s+Function\b/, `${f} must not use eval() or new Function`);
+    for (const relPath of files) {
+        const src = readSrc(relPath);
+        assert.doesNotMatch(src, /\beval\s*\(|new\s+Function\b/, `${relPath} must not use eval() or new Function`);
     }
     const html = readSrc('src/renderer.html');
     assert.doesNotMatch(html, /\beval\s*\(|new\s+Function\b/, 'renderer.html must not use eval() or new Function');

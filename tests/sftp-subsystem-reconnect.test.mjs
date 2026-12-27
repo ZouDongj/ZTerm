@@ -5,9 +5,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import nodeVm from 'node:vm';
 import { loadVm } from './helpers/renderer-vm.mjs';
+import { readCombinedRustSources } from './helpers/repo-files.mjs';
 import { loadSftpVm } from './helpers/sftp-vm.mjs';
+
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
 
@@ -145,8 +149,8 @@ async function openAndFailSubsystem(vm, sessionId, err = SUBSYSTEM_REJECTED) {
 
 // ── Backend contract & exact subsystem refusal vs 10s timeout classification ─
 
-test('subsystem refusal and 10s timeout classifiers match exact Rust zterm.rs strings', async () => {
-    const rustSrc = readFileSync(new URL('../src-tauri/src/zterm.rs', import.meta.url), 'utf8');
+test('subsystem refusal and 10s timeout classifiers match exact Rust strings across src-tauri', async () => {
+    const rustSrc = readCombinedRustSources(REPO_ROOT);
     assert.match(
         rustSrc,
         /SftpOpenStage::Subsystem\s*=>\s*\{\s*format!\("SFTP subsystem not enabled on the server: \{detail\}"\)\s*\}/,
@@ -158,11 +162,11 @@ test('subsystem refusal and 10s timeout classifiers match exact Rust zterm.rs st
     );
     assert.ok(
         rustSrc.includes('"could not send the subsystem request within 10s"'),
-        'Rust subsystem send timeout detail exists in zterm.rs',
+        'Rust subsystem send timeout detail exists in Rust sources',
     );
     assert.ok(
         rustSrc.includes('"no reply to the subsystem request within 10s"'),
-        'Rust subsystem reply timeout detail exists in zterm.rs',
+        'Rust subsystem reply timeout detail exists in Rust sources',
     );
 
     const vm = await loadSftpVm();
