@@ -2,7 +2,7 @@
 // single-point credential registration, profile-endpoint sync, and unified
 // dual-arrival failure handling. Loads REAL ssh-attempts.js,
 // ssh-connect-orchestrator.js, ssh-display.js, tab-serialize.js, tabs.js,
-// ipc.js, and ssh.js in one VM.
+// ipc.js, ssh.js, and session-selector.js in one VM.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -32,7 +32,6 @@ function loadLifecycleVm() {
     ctx.renderSSHManagerInSettings = () => {};
     ctx.applyNoAnimationsClass = () => {};
     ctx._refocusActiveTerminal = () => {};
-    ctx._closeSessionSelector = () => {};
     ctx.ipcRenderer.once = (ch, fn) => onceHandlers.set(ch, fn);
     ctx.ipcRenderer.invoke = (cmd, payload) => {
         if (cmd === 'get-local-shells') return Promise.resolve([]);
@@ -94,6 +93,7 @@ test('renderer.html loads ssh-connect-orchestrator.js after ssh-attempts.js and 
     for (const consumer of ['tabs.js', 'ipc.js', 'ssh.js', 'session-selector.js']) {
         assert.ok(idxOf(consumer) > orchIdx, `ssh-connect-orchestrator.js loads before ${consumer}`);
     }
+    assert.ok(idxOf('session-selector.js') > idxOf('ssh.js'), 'session-selector.js loads after ssh.js');
 });
 
 test('orchestrator pure invariants: endpoint matching, port preservation, frozen scripts, and error classification', () => {

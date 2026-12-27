@@ -1,4 +1,4 @@
-// ZTerm - new-session selector overlay
+// ZTerm - new-session selector overlay (and shared getDefaultLocalProfile helper for tabs.js / settings.js)
 // Depends on utils.js, icons.js, ssh-display.js, session-items.js, ssh.js (_openSelectorOverlay, _sessionIconHtml, _launchSSHProfile, closeSSHAddMenu),
 // and runtime TabManager / _settingsConfig / _refocusActiveTerminal; loads after ssh.js.
 

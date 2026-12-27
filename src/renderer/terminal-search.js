@@ -322,7 +322,7 @@ function _navigateSearch(direction) {
 function onSearchKey(e) {
     // IME composition: Enter confirms a candidate, not "jump to the next
     // match"; Escape belongs to the IME window as well. Same guard as the
-    // session selector (ssh.js).
+    // session selector (session-selector.js).
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') { e.preventDefault(); e.shiftKey ? searchPrev() : searchNext(); }
     if (e.key === 'Escape') { closeSearch(); }
