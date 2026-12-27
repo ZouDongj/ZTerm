@@ -3,11 +3,15 @@
 // GUI subsystem: avoid starting as a console app, which would open in the system default terminal (Windows Terminal)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account_dirs;
 mod background_e2e;
 mod config_seed;
+mod credential_crypto;
 mod cwd_parser;
 mod execution_trust;
+mod known_hosts;
 mod login_scripts;
+mod native_trace;
 mod precise_timer;
 mod sftp_panel_ops;
 mod sftp_path;
@@ -15,6 +19,7 @@ mod system_animation;
 mod update_http;
 mod update_install;
 mod update_release;
+mod update_semver;
 mod url_policy;
 mod zterm;
 
