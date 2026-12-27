@@ -44,7 +44,7 @@ function loadLifecycleVm() {
         invokes.push(rec);
         return rec.promise;
     };
-    for (const f of ['tab-serialize.js', 'session-items.js', 'ssh-display.js', 'ssh.js']) {
+    for (const f of ['tab-serialize.js', 'session-items.js', 'ssh-display.js', 'ssh.js', 'session-selector.js']) {
         vm.runInContext(readSrc(`src/renderer/${f}`), ctx, { filename: f });
     }
     ctx.sshAttempts = vm.runInContext('sshAttempts', ctx);
@@ -91,7 +91,7 @@ test('renderer.html loads ssh-connect-orchestrator.js after ssh-attempts.js and 
     const orchIdx = idxOf('ssh-connect-orchestrator.js');
     assert.ok(attemptsIdx > 0, 'ssh-attempts.js present');
     assert.ok(orchIdx > attemptsIdx, 'ssh-connect-orchestrator.js loads after ssh-attempts.js');
-    for (const consumer of ['tabs.js', 'ipc.js', 'ssh.js']) {
+    for (const consumer of ['tabs.js', 'ipc.js', 'ssh.js', 'session-selector.js']) {
         assert.ok(idxOf(consumer) > orchIdx, `ssh-connect-orchestrator.js loads before ${consumer}`);
     }
 });

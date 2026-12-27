@@ -248,8 +248,8 @@ test('actual shared-default restore crosses the polyfill ticket boundary directl
     };
     vm.runInContext(read('ipc-polyfill.js'), f.context);
     f.context.ipcRenderer = f.context.window.electron.ipcRenderer;
-    const tabs = read('renderer/tabs.js'), ssh = read('renderer/ssh.js');
-    const getDefault = ssh.match(/function getDefaultLocalProfile\(\) \{[\s\S]*?\n\}/)[0];
+    const tabs = read('renderer/tabs.js'), sessionSel = read('renderer/session-selector.js');
+    const getDefault = sessionSel.match(/function getDefaultLocalProfile\(\) \{[\s\S]*?\n\}/)[0];
     const payload = tabs.match(/function _ptyCreatePayload\([^)]*\) \{[\s\S]*?\n\}/)[0];
     const create = tabs.match(/    createTabSilent\([^)]*\) \{[\s\S]*?\n    \},/)[0].trim();
     f.context._settingsConfig = { defaultShell: 'shared-custom', startupDir: 'D:/fixture' };

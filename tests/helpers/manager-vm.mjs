@@ -235,6 +235,7 @@ export function loadSshVm() {
     vm.createContext(ctx);
     vm.runInContext(src('ssh-connect-orchestrator.js'), ctx, { filename: 'ssh-connect-orchestrator.js' });
     vm.runInContext(src('ssh.js'), ctx, { filename: 'ssh.js' });
+    vm.runInContext(src('session-selector.js'), ctx, { filename: 'session-selector.js' });
     return ctx;
 }
 
