@@ -30,16 +30,13 @@ use crate::update_release::{
     UpdateChannel, WinHttpRelease,
 };
 #[cfg(test)]
-use crate::update_release::{
-    resolve_latest_tag, resolve_release_asset, select_setup_asset, version_newer,
-};
+use crate::update_release::{resolve_latest_tag, resolve_release_asset, select_setup_asset};
 use crate::url_policy::validate_then_dispatch;
 
-use crate::account_dirs::{
-    account_dirs, anchor_data_dir_pointer, atomic_write_config, AccountDirs,
-};
+use crate::account_dirs::{account_dirs, anchor_data_dir_pointer, AccountDirs};
 #[cfg(test)]
 use crate::account_dirs::{account_dirs_from, config_test_dir};
+use crate::config_atomic::atomic_write_config;
 use crate::credential_crypto::{base64_encode_bytes, decrypt_password_value, dpapi_encrypt};
 pub use crate::known_hosts::HostKeyDecision;
 use crate::known_hosts::{known_hosts_path, verify_server_host_key};
@@ -16421,25 +16418,6 @@ mod tests {
         // Any other error maps to the generic error kind.
         let (k, _) = classify_disconnect(&R::Error(russh::Error::InactivityTimeout));
         assert_eq!(k, "error");
-    }
-
-    #[test]
-    fn version_newer_semver_core() {
-        assert!(version_newer("1.0.5", "1.1.0"));
-        assert!(version_newer("1.0.5", "v1.0.6"));
-        assert!(version_newer("1.0.5", "2.0"));
-        assert!(!version_newer("1.0.5", "1.0.5"));
-        assert!(!version_newer("1.0.5", "v1.0.5"));
-        assert!(!version_newer("1.0.5", "1.0.4"));
-        // SemVer precedence: a pre-release is below its stable core, so
-        // 1.0.6-beta.1 is newer than 1.0.5 but 1.0.5-beta.1 is older than 1.0.5.
-        assert!(version_newer("1.0.5", "v1.0.6-beta.1"));
-        assert!(!version_newer("1.0.5", "1.0.5-beta.1"));
-        assert!(version_newer("1.0.5-beta.1", "1.0.5"));
-        assert!(version_newer("1.0.5-beta.1", "1.0.5-beta.2"));
-        // Two-component tag pads with zeros.
-        assert!(version_newer("1.0.5", "1.1"));
-        assert!(!version_newer("1.0.5", "1.0"));
     }
 
     // ── In-app update download ──

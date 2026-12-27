@@ -5,6 +5,7 @@
 
 mod account_dirs;
 mod background_e2e;
+mod config_atomic;
 mod config_seed;
 mod credential_crypto;
 mod cwd_parser;

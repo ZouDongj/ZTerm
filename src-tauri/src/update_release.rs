@@ -21,8 +21,6 @@
 //! names and mandatory SHA-256 digests without authentication and is used as a
 //! best-effort fallback.
 
-#[cfg(test)]
-pub use crate::update_semver::version_newer;
 pub use crate::update_semver::version_newer_checked;
 use crate::update_semver::{parse_semver, SemVer};
 

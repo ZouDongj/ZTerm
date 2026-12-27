@@ -128,10 +128,10 @@ pub(crate) fn parse_semver(raw: &str) -> Result<SemVer, String> {
     Ok(SemVer { core: numbers, pre })
 }
 
-/// Lenient comparison used by the UI-facing check: an unparsable version on
-/// either side is simply "not newer" (the strict path reports the reason).
+/// Lenient comparison used by tests: an unparsable version on either side is
+/// simply "not newer" (production checks use `version_newer_checked`).
 #[cfg(test)]
-pub fn version_newer(current: &str, latest: &str) -> bool {
+fn version_newer(current: &str, latest: &str) -> bool {
     match (parse_semver(current), parse_semver(latest)) {
         (Ok(current), Ok(latest)) => latest > current,
         _ => false,
@@ -196,5 +196,24 @@ mod tests {
             version_newer_checked("1.0.0", "1.0.0+build.7").unwrap(),
             false
         );
+    }
+
+    #[test]
+    fn version_newer_semver_core() {
+        assert!(version_newer("1.0.5", "1.1.0"));
+        assert!(version_newer("1.0.5", "v1.0.6"));
+        assert!(version_newer("1.0.5", "2.0"));
+        assert!(!version_newer("1.0.5", "1.0.5"));
+        assert!(!version_newer("1.0.5", "v1.0.5"));
+        assert!(!version_newer("1.0.5", "1.0.4"));
+        // SemVer precedence: a pre-release is below its stable core, so
+        // 1.0.6-beta.1 is newer than 1.0.5 but 1.0.5-beta.1 is older than 1.0.5.
+        assert!(version_newer("1.0.5", "v1.0.6-beta.1"));
+        assert!(!version_newer("1.0.5", "1.0.5-beta.1"));
+        assert!(version_newer("1.0.5-beta.1", "1.0.5"));
+        assert!(version_newer("1.0.5-beta.1", "1.0.5-beta.2"));
+        // Two-component tag pads with zeros.
+        assert!(version_newer("1.0.5", "1.1"));
+        assert!(!version_newer("1.0.5", "1.0"));
     }
 }

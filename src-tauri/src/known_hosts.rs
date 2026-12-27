@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use crate::account_dirs::{account_dirs_from, atomic_write_config};
+use crate::account_dirs::account_dirs_from;
+use crate::config_atomic::atomic_write_config;
 
 static KNOWN_HOSTS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
