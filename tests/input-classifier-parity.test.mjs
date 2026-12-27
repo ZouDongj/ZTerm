@@ -206,9 +206,12 @@ async function createMergedQueueFixture(t) {
   return {
     adapter,
     async runMerged(runText) {
-      assert.ok(runText.length >= 2, 'merged-run probe must advance >=2 cells so classifyMergedRunEcho owns it');
+      const codepoints = Array.from(runText);
+      assert.ok(codepoints.length >= 2, 'merged-run probe must contain >=2 codepoints so classifyMergedRunEcho owns it');
+      const cellAdvance = codepoints.reduce((sum, ch) => sum + unicodeWidth.wcwidth(ch.codePointAt(0)), 0);
+      assert.ok(cellAdvance >= 2, 'merged-run probe must advance >=2 cells');
       time = 420; // outside 200ms time window -> multi-cell move requires echoInputQueue match
-      const parkCol = 5 + runText.length;
+      const parkCol = 5 + cellAdvance;
       const before = adapter.snapshot().counters.echoSlides;
       await write(`\x1b[?25l\x1b[1;5H${runText}ef\x1b[1;${parkCol}H\x1b[?25h`);
       return adapter.snapshot().counters.echoSlides - before;
@@ -216,18 +219,8 @@ async function createMergedQueueFixture(t) {
   };
 }
 
-function withUnicodeWidth(t, provider) {
-  const had = Object.prototype.hasOwnProperty.call(globalThis, '__unicodeWidth');
-  const prev = globalThis.__unicodeWidth;
-  globalThis.__unicodeWidth = provider;
-  t.after(() => {
-    if (had) globalThis.__unicodeWidth = prev;
-    else delete globalThis.__unicodeWidth;
-  });
-}
-
 test('exhaustive 0x00..0xFF and Unicode codepoint parity across post-parse and smooth-cursor', t => {
-  withUnicodeWidth(t, unicodeWidth);
+  assert.equal(globalThis.__unicodeWidth, unicodeWidth, 'unicode-width.js registers itself on globalThis on load');
 
   const postParseOnlyControlKinds = new Map([
     [0x01, 'nav'],
@@ -262,7 +255,7 @@ test('exhaustive 0x00..0xFF and Unicode codepoint parity across post-parse and s
     ['中', 2],
     ['\u2705', 2], // widened BMP symbol per zterm6 unicode-width.js
     ['\u{1F600}', 2], // astral emoji
-    ['\u303F', 1], // CJK variation indicator width 1
+    ['\u303F', 1], // U+303F ideographic half fill space (width 1 exception in CJK block)
   ]) {
     assert.deepEqual(classifyInputData(sample), [{ kind: 'printable', char: sample, width: expectedWidth }]);
     const smooth = probeSmoothEcho(t, sample);
@@ -272,11 +265,12 @@ test('exhaustive 0x00..0xFF and Unicode codepoint parity across post-parse and s
 });
 
 test('intentional divergence: combining marks are barriers in post-parse but printable in smooth-cursor', t => {
-  withUnicodeWidth(t, unicodeWidth);
-
   const cases = [
     ['\u0301', [{ kind: 'barrier' }]],
     ['e\u0301', [{ kind: 'printable', char: 'e', width: 1 }, { kind: 'barrier' }]],
+    ['e\u0301x', [{ kind: 'printable', char: 'e', width: 1 }, { kind: 'barrier' }, { kind: 'printable', char: 'x', width: 1 }]],
+    ['\u2764\uFE0F', [{ kind: 'printable', char: '\u2764', width: 1 }, { kind: 'barrier' }]],
+    ['\x1b[200~e\u0301\x1b[201~', [{ kind: 'barrier' }]],
   ];
   for (const [sample, expectedIntents] of cases) {
     assert.deepEqual(classifyInputData(sample), expectedIntents,
@@ -328,7 +322,29 @@ test('single-key escapes and control nav: mapped semantically by post-parse, bar
   }
 });
 
-test('mid-string ESC poisons both classifiers; DEL poisons ONLY smooth-cursor (intentional)', t => {
+test('mid-string C0 controls split both classifiers; ESC poisons both; DEL poisons smooth-cursor', t => {
+  for (const [ctl, intent] of [
+    ['\x08', { kind: 'backspace' }],
+    ['\r', { kind: 'barrier' }],
+    ['\n', { kind: 'barrier' }],
+    ['\t', { kind: 'barrier' }],
+    ['\x03', { kind: 'barrier' }],
+    ['\x01', { kind: 'nav', dir: 'home' }],
+    ['\x02', { kind: 'nav', dir: 'left' }],
+    ['\x05', { kind: 'nav', dir: 'end' }],
+    ['\x06', { kind: 'nav', dir: 'right' }],
+  ]) {
+    const data = `a${ctl}b`;
+    assert.deepEqual(classifyInputData(data), [
+      { kind: 'printable', char: 'a', width: 1 },
+      intent,
+      { kind: 'printable', char: 'b', width: 1 },
+    ], `post-parse splits mid-string ${JSON.stringify(data)}`);
+    const smooth = probeSmoothEcho(t, data);
+    assert.equal(smooth.trailingPrintable, true, `smooth re-banks after ${JSON.stringify(data)}`);
+    assert.equal(smooth.voidedPriorEcho, false, `smooth splits rather than voiding ${JSON.stringify(data)}`);
+  }
+
   assert.deepEqual(classifyInputData('a\x1b[D'), [
     { kind: 'printable', char: 'a', width: 1 },
     { kind: 'barrier' },
@@ -408,8 +424,10 @@ test('bracketed paste parity and intentional boundary divergences', async t => {
   // MAX_PASTE_TEXT_LEN = 32, MAX_INPUT_CLASSIFY_LEN = 256.
   const pasteAtLimit = '\x1b[200~' + 'a'.repeat(32) + '\x1b[201~';
   const pasteOverLimit = '\x1b[200~' + 'a'.repeat(33) + '\x1b[201~';
+  const astralPasteAtLimit = '\x1b[200~' + '\u{1F600}'.repeat(32) + '\x1b[201~';
   assert.equal(classifyInputData(pasteAtLimit).length, 32);
   assert.ok(classifyInputData(pasteAtLimit).every(i => i.kind === 'printable'));
+  assert.equal(classifyInputData(astralPasteAtLimit).length, 32);
   assert.deepEqual(classifyInputData(pasteOverLimit), [{ kind: 'barrier' }]);
   const pasteOverSmooth = probeSmoothEcho(t, pasteOverLimit);
   assert.equal(pasteOverSmooth.trailingPrintable, true);
@@ -417,12 +435,25 @@ test('bracketed paste parity and intentional boundary divergences', async t => {
 
   const chunkAtLimit = 'a'.repeat(256);
   const chunkOverLimit = 'a'.repeat(257);
+  const astralChunkAtLimit = '\u{1F600}'.repeat(128);
+  const astralChunkOverLimit = '\u{1F600}'.repeat(129);
   assert.equal(classifyInputData(chunkAtLimit).length, 256);
   assert.ok(classifyInputData(chunkAtLimit).every(i => i.kind === 'printable'));
+  assert.equal(classifyInputData(astralChunkAtLimit).length, 128);
   assert.deepEqual(classifyInputData(chunkOverLimit), [{ kind: 'barrier' }]);
+  assert.deepEqual(classifyInputData(astralChunkOverLimit), [{ kind: 'barrier' }]);
   const longSmooth = probeSmoothEcho(t, chunkOverLimit);
   assert.equal(longSmooth.trailingPrintable, true);
   assert.equal(longSmooth.voidedPriorEcho, false);
+
+  // 7. Mixed wide CJK + astral emoji queued and matched by cell width
+  const mqWide = await createMergedQueueFixture(t);
+  mqWide.adapter.noteInput('\u4E2D\u{1F600}');
+  assert.equal(await mqWide.runMerged('\u4E2D\u{1F600}'), 1,
+    'wide + astral codepoint run matches queued echoInputQueue');
+  const mqWideNone = await createMergedQueueFixture(t);
+  assert.equal(await mqWideNone.runMerged('\u4E2D\u{1F600}'), 0,
+    'negative control: un-queued wide + astral advance must not slide');
 });
 
 test('empty and non-string inputs are safe no-ops in both classifiers', t => {
