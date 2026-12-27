@@ -322,7 +322,7 @@ test('single-key escapes and control nav: mapped semantically by post-parse, bar
   }
 });
 
-test('mid-string C0 controls split both classifiers; ESC poisons both; DEL poisons smooth-cursor', t => {
+test('mid-string C0 controls split both classifiers; ESC poisons both; DEL poisons smooth-cursor', async t => {
   for (const [ctl, intent] of [
     ['\x08', { kind: 'backspace' }],
     ['\r', { kind: 'barrier' }],
@@ -343,6 +343,16 @@ test('mid-string C0 controls split both classifiers; ESC poisons both; DEL poiso
     const smooth = probeSmoothEcho(t, data);
     assert.equal(smooth.trailingPrintable, true, `smooth re-banks after ${JSON.stringify(data)}`);
     assert.equal(smooth.voidedPriorEcho, false, `smooth re-banks trailing printable after mid-string barrier in ${JSON.stringify(data)}`);
+
+    const mergedData = `a${ctl}bc`;
+    const mqVoid = await createMergedQueueFixture(t);
+    mqVoid.adapter.noteInput(mergedData);
+    assert.equal(await mqVoid.runMerged('abc'), 0,
+      `smooth clears pre-control a on ${JSON.stringify(mergedData)}`);
+    const mqTail = await createMergedQueueFixture(t);
+    mqTail.adapter.noteInput(mergedData);
+    assert.equal(await mqTail.runMerged('bc'), 1,
+      `smooth queues post-control bc run on ${JSON.stringify(mergedData)}`);
   }
 
   assert.deepEqual(classifyInputData('a\x1b[D'), [
