@@ -27,6 +27,7 @@ const read = (f) => readFileSync(path.join(root, f), 'utf8');
 const utilsSrc = read('src/renderer/utils.js');
 const terminalSrc = read('src/renderer/terminal.js');
 const colorUtilsSrc = read('src/renderer/color-utils.js');
+const settingsDropdownSrc = read('src/renderer/settings-dropdown.js');
 const settingsSrc = read('src/renderer/settings.js');
 
 const helperSrc = utilsSrc.match(/function _normalizeWordSeparators\(value\) \{[\s\S]*?\n\}/);
@@ -149,6 +150,7 @@ function loadSettingsVm({ tabs = [], panesByTab = new Map() } = {}) {
     vm.createContext(context);
     vm.runInContext(colorUtilsSrc, context, { filename: 'color-utils.js' });
     vm.runInContext(helperSrc[0], context, { filename: 'utils.js#_normalizeWordSeparators' });
+    vm.runInContext(settingsDropdownSrc, context, { filename: 'settings-dropdown.js' });
     vm.runInContext(settingsSrc, context, { filename: 'settings.js' });
     return {
         context, els, sends, toasts,

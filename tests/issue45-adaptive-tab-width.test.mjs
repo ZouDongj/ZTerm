@@ -20,6 +20,7 @@ const { TAB_ADAPTIVE_MIN, TAB_CONTENT_MIN, TAB_MAX_WIDTH, TAB_MIN_WIDTH, TAB_STR
 const css = read('src/renderer/app.css');
 const html = read('src/renderer.html');
 const stateSrc = read('src/renderer/state.js');
+const settingsDropdownSrc = read('src/renderer/settings-dropdown.js');
 const settingsSrc = read('src/renderer/settings.js');
 const colorUtilsSrc = read('src/renderer/color-utils.js');
 
@@ -425,6 +426,7 @@ function loadSettingsIntegrationVm() {
     vm.createContext(context);
     vm.runInContext(colorUtilsSrc, context, { filename: 'color-utils.js' });
     vm.runInContext(stateSrc, context, { filename: 'state.js' });
+    vm.runInContext(settingsDropdownSrc, context, { filename: 'settings-dropdown.js' });
     vm.runInContext(settingsSrc, context, { filename: 'settings.js' });
 
     const getConfig = () => vm.runInContext('_settingsConfig', context);
@@ -538,6 +540,7 @@ test('real settings.js + tabs.js live toggle: saveAppearance re-measures _desire
     ctx.applyChromeFlags = () => {
         bar.classList.toggle('tabbar-adaptive', ctx._settingsConfig.adaptiveTabWidth === true);
     };
+    vm.runInContext(settingsDropdownSrc, ctx, { filename: 'settings-dropdown.js' });
     vm.runInContext(settingsSrc, ctx, { filename: 'settings.js' });
 
     // Flip toggle ON and call real saveAppearance()

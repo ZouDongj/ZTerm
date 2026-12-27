@@ -1,5 +1,5 @@
 // ZTerm - settings input validation + dropdown Escape unit tests (node --test)
-// Covers two regressions in src/renderer/settings.js:
+// Covers two regressions in settings.js / settings-dropdown.js:
 //   T08: saveAppearance/saveTerminal must reject values xterm.js would throw
 //        on at runtime (lineHeight < 1, negative scrollback) instead of
 //        persisting them: toast, revert the input to the last valid value,
@@ -7,9 +7,9 @@
 //   T11: Escape while a custom dropdown (.cust-dropdown) menu is open must
 //        close only that dropdown and consume the key, not let the global
 //        overlay-close chain (shortcuts.js) close the whole dialog.
-// settings.js is a browser global script (relies on preload-injected globals)
-// and cannot be imported in node, so node:vm loads the REAL settings.js (plus
-// the real color-utils.js it calls) with a minimal fake DOM; only unrelated
+// Renderer scripts are browser global scripts (relying on preload-injected
+// globals) and cannot be imported directly in Node, so node:vm loads the REAL
+// settings-dropdown.js and settings.js (plus color-utils.js) with a minimal fake DOM;
 // collaborators are stubbed (same harness shape as settings-appearance.test.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,6 +23,7 @@ const root = path.resolve(__dirname, '..');
 const read = (f) => readFileSync(path.join(root, f), 'utf8');
 
 const colorUtilsSrc = read('src/renderer/color-utils.js');
+const settingsDropdownSrc = read('src/renderer/settings-dropdown.js');
 const settingsSrc = read('src/renderer/settings.js');
 
 function mkInput(value = '') {
@@ -125,6 +126,7 @@ function loadSettingsVm({ openDropdowns = [] } = {}) {
     context.window = context;
     vm.createContext(context);
     vm.runInContext(colorUtilsSrc, context, { filename: 'color-utils.js' });
+    vm.runInContext(settingsDropdownSrc, context, { filename: 'settings-dropdown.js' });
     vm.runInContext(settingsSrc, context, { filename: 'settings.js' });
     return {
         context, els, sends, toasts, docListeners,
@@ -231,7 +233,7 @@ test('loadSettingsIntoForm：scrollback 0 回填为 0 而非默认 10000（B-P2-
 test('Esc 处理器在捕获阶段注册（先于 shortcuts.js 全局链）', () => {
     const vm1 = loadSettingsVm();
     const esc = vm1.escHandler();
-    assert.ok(typeof esc === 'function', 'settings.js must register a capture-phase keydown listener');
+    assert.ok(typeof esc === 'function', 'settings-dropdown.js must register a capture-phase keydown listener');
 });
 
 test('Esc：cust-dropdown 打开时只关下拉并终止事件', () => {

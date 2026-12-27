@@ -2,7 +2,7 @@
 // _resolveFontCommit is the DOM-free decision function behind the settings
 // font combos (match an enumerated option / create an extra option for free
 // text / fall back to the sentinel on empty input). Loaded from the REAL
-// settings.js via node:vm, same pattern as settings-appearance.test.mjs.
+// settings-dropdown.js via node:vm, same pattern as settings-appearance.test.mjs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -12,6 +12,7 @@ import vm from 'node:vm';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
+const settingsDropdownSrc = readFileSync(path.join(root, 'src/renderer/settings-dropdown.js'), 'utf8');
 const settingsSrc = readFileSync(path.join(root, 'src/renderer/settings.js'), 'utf8');
 const colorUtilsSrc = readFileSync(path.join(root, 'src/renderer/color-utils.js'), 'utf8');
 
@@ -36,6 +37,7 @@ function loadCtx() {
     context.window = context;
     vm.createContext(context);
     vm.runInContext(colorUtilsSrc, context, { filename: 'color-utils.js' });
+    vm.runInContext(settingsDropdownSrc, context, { filename: 'settings-dropdown.js' });
     vm.runInContext(settingsSrc, context, { filename: 'settings.js' });
     return context;
 }

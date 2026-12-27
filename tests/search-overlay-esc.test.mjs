@@ -65,9 +65,9 @@ function keyboardFixture(over = {}) {
     ctx.globalThis = ctx;
     vm.createContext(ctx);
     // Page load order (renderer.html): utils < shortcut-utils < color-utils <
-    // settings < shortcuts. settings.js's capture listener therefore runs
-    // before the dispatcher, exactly as in the page.
-    for (const f of ['utils.js', 'shortcut-utils.js', 'color-utils.js', 'settings.js', 'shortcuts.js']) {
+    // settings-dropdown < color-picker < settings < shortcuts. The capture listener
+    // in settings-dropdown.js therefore runs before the dispatcher, as in the page.
+    for (const f of ['utils.js', 'shortcut-utils.js', 'color-utils.js', 'settings-dropdown.js', 'color-picker.js', 'settings.js', 'shortcuts.js']) {
         vm.runInContext(src(f), ctx, { filename: f });
     }
     const keydown = (init = {}) => {

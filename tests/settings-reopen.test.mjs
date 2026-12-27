@@ -19,6 +19,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { loadVm, wiredTab } from './helpers/renderer-vm.mjs';
 
+const settingsDropdownSrc = readFileSync(new URL('../src/renderer/settings-dropdown.js', import.meta.url), 'utf8');
 const settingsSrc = readFileSync(new URL('../src/renderer/settings.js', import.meta.url), 'utf8');
 
 function loadSettingsTabsVm() {
@@ -36,6 +37,7 @@ function loadSettingsTabsVm() {
     ctx.renderAccentSwatches = ctx.renderAccentSwatches || (() => {});
     ctx.updateAccentDot = ctx.updateAccentDot || (() => {});
     ctx.escHtml = ctx.escHtml || (x => String(x));
+    vm.runInContext(settingsDropdownSrc, ctx, { filename: 'settings-dropdown.js' });
     vm.runInContext(settingsSrc, ctx, { filename: 'settings.js' });
     return ctx;
 }

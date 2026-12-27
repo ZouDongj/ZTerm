@@ -15,6 +15,8 @@ const root = path.resolve(__dirname, '..');
 const read = (f) => readFileSync(path.join(root, f), 'utf8');
 
 const colorUtilsSrc = read('src/renderer/color-utils.js');
+const settingsDropdownSrc = read('src/renderer/settings-dropdown.js');
+const colorPickerSrc = read('src/renderer/color-picker.js');
 const settingsSrc = read('src/renderer/settings.js');
 
 // ── Fake DOM elements ───────────────────────────────────────────────────────
@@ -122,6 +124,8 @@ function loadSettingsVm() {
     context.window = context;
     vm.createContext(context);
     vm.runInContext(colorUtilsSrc, context, { filename: 'color-utils.js' });
+    vm.runInContext(settingsDropdownSrc, context, { filename: 'settings-dropdown.js' });
+    vm.runInContext(colorPickerSrc, context, { filename: 'color-picker.js' });
     vm.runInContext(settingsSrc, context, { filename: 'settings.js' });
     return {
         context, els, sends, toasts, toggles,
