@@ -7104,13 +7104,26 @@ pub(crate) struct ComStaGuard {
 
 #[cfg(windows)]
 impl ComStaGuard {
-    pub(crate) fn enter() -> Self {
+    pub(crate) fn try_enter() -> Result<Self, windows_core::HRESULT> {
         use windows::Win32::System::Com::{
             CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        Self {
-            should_uninit: hr.is_ok(),
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else {
+            Err(hr)
+        }
+    }
+
+    pub(crate) fn enter() -> Self {
+        match Self::try_enter() {
+            Ok(guard) => guard,
+            Err(_) => Self {
+                should_uninit: false,
+            },
         }
     }
 }
@@ -8331,17 +8344,19 @@ pub async fn open_in_explorer(args: Vec<Value>) -> Result<Value, String> {
         .trim()
         .to_string();
     if path.is_empty() {
-        return Ok(json!({ "error": "missing path" }));
+        return Ok(json!({ "ok": false, "error": "missing path" }));
     }
-    // Windows: open explorer and select the file off the UI thread.
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = std::process::Command::new("explorer")
-            .arg("/select,")
-            .arg(path)
-            .spawn();
-    })
-    .await;
-    Ok(json!({ "ok": true }))
+    // Validate path syntax and select via Win32 Shell PIDL APIs off the UI thread.
+    let result =
+        tokio::task::spawn_blocking(move || crate::explorer_policy::open_path_in_explorer(&path))
+            .await;
+    match result {
+        Ok(Ok(())) => Ok(json!({ "ok": true })),
+        Ok(Err(err)) => Ok(json!({ "ok": false, "error": err })),
+        Err(err) => {
+            Ok(json!({ "ok": false, "error": format!("open_in_explorer task failed: {err}") }))
+        }
+    }
 }
 
 // Local filesystem probe for the drag-drop folder guard: the renderer's fs

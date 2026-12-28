@@ -23,13 +23,15 @@ russh = { version = "0.60", features = ["aws-lc-rs"] }
 anyhow = "1"
 winapi = { version = "0.3", features = ["bcrypt", "combaseapi", "dpapi", "fileapi", "handleapi", "knownfolders", "minwindef", "processthreadsapi", "securitybaseapi", "shellapi", "shlobj", "sysinfoapi", "winbase", "wincrypt", "wingdi", "winnt", "winreg", "winuser"] }
 arboard = "3"
-# Electron safeStorage compatibility (OSCrypt AES-GCM decryption)
-aes-gcm = "0.10"
+# Electron safeStorage compatibility (OSCrypt AES-GCM decryption; enable zeroize on
+# both aes-gcm and aes so ephemeral GHASH subkeys and AES round-keys scrub on drop).
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+aes = { version = "0.8", features = ["zeroize"] }
 # Update channel runs on WinHTTP (windows crate) for corporate-proxy parity
 # with browsers: WinINET proxy config (static + PAC) and Negotiate/NTLM SSO.
 # The crate version is pinned by the lockfile to the same one wry 0.55 pulls
 # in, so no tree changes beyond enabling features.
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security", "Win32_System_Com", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security", "Win32_System_Com", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 # Update installer integrity check (sha256 of the downloaded setup exe).
 # Already in the lockfile as an indirect dep; declared here for direct use.
 sha2 = "0.10"
@@ -38,6 +40,8 @@ sha2 = "0.10"
 # by the lockfile to the same ones wry 0.55 pulls in, so no tree changes.
 webview2-com = "0.38"
 windows-core = "0.61"
+# Explicit memory zeroization for transient credential keys and plaintexts.
+zeroize = "1"
 
 # portable-pty drives the local shell; output reaches the frontend over a Tauri Channel
 # russh 0.60 re-exports russh_keys as russh::key, so no separate russh-keys dependency

@@ -75,6 +75,16 @@ pub(crate) fn account_dirs_from(
         .ok_or_else(|| {
             "no per-account profile directory is available (APPDATA and HOME are unset)".to_string()
         })?;
+    if !roaming_root.is_absolute() {
+        return Err(
+            "per-account profile directory must be an absolute path (APPDATA/HOME)".to_string(),
+        );
+    }
+    if let Some(ref local) = local_root {
+        if !local.is_absolute() {
+            return Err("per-account local profile directory must be an absolute path".to_string());
+        }
+    }
     Ok(AccountDirs {
         roaming_root,
         local_root,
@@ -217,5 +227,29 @@ mod tests {
             dirs.anchor_config_path(),
             PathBuf::from("P:/users/a/roaming/ZTerm/config.json")
         );
+    }
+
+    #[test]
+    fn account_dirs_reject_relative_profile_roots() {
+        for bad in [
+            ".",
+            "./profile",
+            "relative/roaming",
+            "ZTerm",
+            r"C:relative",
+            r"\rooted",
+        ] {
+            let err = account_dirs_from(Some(std::ffi::OsString::from(bad)), None).unwrap_err();
+            assert!(
+                err.to_lowercase().contains("account"),
+                "relative profile error must keep account context: {err}"
+            );
+        }
+        let err = account_dirs_from(
+            Some(std::ffi::OsString::from("P:/users/a/roaming")),
+            Some(PathBuf::from("relative/local")),
+        )
+        .unwrap_err();
+        assert!(err.to_lowercase().contains("account"));
     }
 }

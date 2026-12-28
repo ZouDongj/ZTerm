@@ -255,11 +255,11 @@ test('Fix 2: transfer flyout uses delegated data-action handlers with zero inlin
     row.appendChild(rmBtn);
     body.appendChild(row);
 
-    const openCallsBefore = vmEnv.ctx.__sends.filter(s => s.cmd === 'open-in-explorer').length;
+    const openCallsBefore = vmEnv.of('open-in-explorer').length;
     body.dispatch('click', { target: iconSpan, stopPropagation() {} });
     assert.equal(vmEnv.TransferManager._history.length, 0, 'remove-history button removed history entry');
     assert.equal(
-        vmEnv.ctx.__sends.filter(s => s.cmd === 'open-in-explorer').length,
+        vmEnv.of('open-in-explorer').length,
         openCallsBefore,
         'clicking nested remove-history button does not also fire outer open-in-explorer action',
     );
@@ -511,7 +511,7 @@ test('Fix 2: TransferManager._escAttr delegates to utils escAttr, handles 0 safe
 
     // Missing / empty / whitespace / negative / fractional / non-numeric attrs MUST NOT coerce to 0.
     const badAttrValues = [null, '', '   ', '-1', '1.5', 'abc', 'Infinity'];
-    const openCallsBefore = vmEnv.ctx.__sends.filter(s => s.cmd === 'open-in-explorer').length;
+    const openCallsBefore = vmEnv.of('open-in-explorer').length;
     const cancelCallsBefore = vmEnv.ctx.__sends.filter(s => s.cmd === 'sftp-cancel-transfer').length;
 
     for (const bad of badAttrValues) {
@@ -534,7 +534,7 @@ test('Fix 2: TransferManager._escAttr delegates to utils escAttr, handles 0 safe
     }
 
     assert.equal(vmEnv.TransferManager._history.length, 1, 'malformed data-history-index never deletes history[0]');
-    assert.equal(vmEnv.ctx.__sends.filter(s => s.cmd === 'open-in-explorer').length, openCallsBefore,
+    assert.equal(vmEnv.of('open-in-explorer').length, openCallsBefore,
         'malformed data-history-index never opens history[0]');
     assert.equal(vmEnv.TransferManager._transfers.length, 1, 'malformed data-transfer-id never removes active transfer');
     assert.equal(vmEnv.TransferManager._transfers[0].id, activeId);
@@ -556,13 +556,34 @@ test('Fix 2: TransferManager._escAttr delegates to utils escAttr, handles 0 safe
         hdrEl.remove();
     }
 
-    // Valid '0' history index still works for both open-in-explorer and remove-history.
+    // Valid '0' history index invokes open-in-explorer and surfaces errors via toast without false-toasting success.
     const openBtn = vmEnv.ctx.document.createElement('button');
     openBtn.setAttribute('data-action', 'open-in-explorer');
     openBtn.setAttribute('data-history-index', '0');
     body.appendChild(openBtn);
     body.dispatch('click', { target: openBtn });
-    assert.equal(vmEnv.ctx.__sends.filter(s => s.cmd === 'open-in-explorer').length, openCallsBefore + 1);
+    const openCalls = vmEnv.of('open-in-explorer');
+    assert.equal(openCalls.length, openCallsBefore + 1);
+    assert.equal(openCalls.at(-1).args.path, 'C:\\hist0.bin');
+
+    const toastsBefore = vmEnv.toasts.length;
+    vmEnv.settle(openCalls.at(-1), { ok: true });
+    await vmEnv.drain();
+    assert.equal(vmEnv.toasts.length, toastsBefore, 'successful open-in-explorer emits no toast');
+
+    body.dispatch('click', { target: openBtn });
+    vmEnv.settle(vmEnv.of('open-in-explorer').at(-1), { ok: false, error: 'missing' });
+    await vmEnv.drain();
+    assert.equal(vmEnv.toasts.length, toastsBefore + 1);
+    assert.equal(vmEnv.toasts.at(-1).isErr, true);
+    assert.ok(vmEnv.toasts.at(-1).msg.includes('missing'));
+
+    body.dispatch('click', { target: openBtn });
+    vmEnv.fail(vmEnv.of('open-in-explorer').at(-1), new Error('ipc boom'));
+    await vmEnv.drain();
+    assert.equal(vmEnv.toasts.length, toastsBefore + 2);
+    assert.equal(vmEnv.toasts.at(-1).isErr, true);
+    assert.ok(vmEnv.toasts.at(-1).msg.includes('ipc boom'));
 
     const rmHistBtn = vmEnv.ctx.document.createElement('button');
     rmHistBtn.setAttribute('data-action', 'remove-history');
