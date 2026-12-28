@@ -136,7 +136,12 @@ function initColorPickerEvents() {
     const overlay = document.getElementById('color-picker-overlay');
     if (overlay) {
         overlay.onmousedown = (e) => {
+            if (typeof e?.button === 'number' && e.button !== 0) return;
             _cpOverlayMouseDownOnBackdrop = (e.target === overlay);
+        };
+        overlay.onmouseup = (e) => {
+            if (typeof e?.button === 'number' && e.button !== 0) return;
+            if (e.target !== overlay) _cpOverlayMouseDownOnBackdrop = false;
         };
         overlay.onclick = (e) => {
             const shouldClose = _cpOverlayMouseDownOnBackdrop && e.target === overlay;

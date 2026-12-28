@@ -171,6 +171,9 @@ test('renderer.html loads settings-dropdown.js, settings.js, color-picker.js, an
     assert.ok(settingsIdx > dropdownIdx, 'settings.js loads after settings-dropdown.js');
     assert.ok(pickerIdx > settingsIdx, 'color-picker.js loads after settings.js');
     assert.ok(shortcutsIdx > pickerIdx, 'shortcuts.js loads after color-picker.js');
+
+    const overlayTag = html.match(/<div[^>]*id="color-picker-overlay"[^>]*>/)?.[0] || '';
+    assert.ok(overlayTag && !overlayTag.includes('onclick='), '#color-picker-overlay must not carry inline onclick');
 });
 
 test('convertSelects rebuilds when an option label changes at the same value and skips identical calls', () => {
@@ -300,15 +303,26 @@ test('color picker cleans up drag listeners on mouseup, blur, pointercancel, but
     assertAllCleared('after right-click');
     assert.equal(env.els.get('cp-hex').value, hexBeforeRightClick);
 
-    // 9. Releasing a canvas drag outside onto the backdrop does not close the picker,
-    // while clicking directly on the backdrop does close it.
+    // 9. Backdrop drag-release isolation & primary-button checks:
+    // - dragging from canvas onto backdrop keeps picker open (even if right-click hits backdrop mid-drag)
+    // - right-clicking backdrop directly does not arm backdrop-close for a later drag release
+    // - dragging from backdrop back inside panel/canvas keeps picker open
+    // - direct primary click on backdrop closes picker
     const overlay = env.els.get('color-picker-overlay');
     assert.equal(overlay.classList.contains('open'), true);
-    overlay.onmousedown({ target: canvas });
+    overlay.onmousedown({ target: overlay, button: 2 });
+    overlay.onmousedown({ target: canvas, button: 0 });
+    overlay.onmousedown({ target: overlay, button: 2 });
     overlay.onclick({ target: overlay });
-    assert.equal(overlay.classList.contains('open'), true, 'drag release onto backdrop keeps picker open');
+    assert.equal(overlay.classList.contains('open'), true, 'drag release and backdrop right-clicks keep picker open');
 
-    overlay.onmousedown({ target: overlay });
+    overlay.onmousedown({ target: overlay, button: 0 });
+    overlay.onmouseup({ target: canvas, button: 0 });
     overlay.onclick({ target: overlay });
-    assert.equal(overlay.classList.contains('open'), false, 'direct backdrop click closes picker');
+    assert.equal(overlay.classList.contains('open'), true, 'backdrop press dragged into panel keeps picker open');
+
+    overlay.onmousedown({ target: overlay, button: 0 });
+    overlay.onmouseup({ target: overlay, button: 0 });
+    overlay.onclick({ target: overlay });
+    assert.equal(overlay.classList.contains('open'), false, 'direct primary backdrop click closes picker');
 });
