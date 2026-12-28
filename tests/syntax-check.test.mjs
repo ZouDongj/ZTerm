@@ -100,7 +100,7 @@ test('concatenated page scripts compile cleanly without global const/let collisi
 test('node --check passes for every discovered JS and MJS file', { concurrency: Math.min(cpus().length || 4, 8) }, async (t) => {
   await Promise.all(files.map((file) =>
     t.test(`node --check ${file}`, async () => {
-      await execFileAsync(process.execPath, ['--check', join(repoRoot, file)], { encoding: 'utf8' });
+      await execFileAsync(process.execPath, ['--check', join(repoRoot, file)], { encoding: 'utf8', windowsHide: true });
     }),
   ));
 });

@@ -145,7 +145,7 @@ test('the backend default chain is governed: clean machines keep the NF Mono app
 // The renderer default chain is restated outside font-governance.js (in
 // terminal.js's create-path and kick fallbacks, and the settings.js
 // load-failure default), while src-tauri's default_config fontFamily is pinned
-// independently by Rust's default_config_shape unit test. Keep both JS/vendor
+// independently by Rust's default_config_shape unit test. Keep both JS/backend
 // default chains exact here so neither drifts out of governance scope.
 test('the restated default-chain literals stay in sync with the exported constants', () => {
     assert.equal(BACKEND_DEFAULT_FONT_FAMILY, '"JetBrains Mono","Cascadia Code",Consolas,monospace');
