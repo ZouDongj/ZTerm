@@ -6,6 +6,23 @@
 
 const _modalLayers = [];
 let _activeDialog = null; // { kind: 'confirm' | 'hostkey', cleanup: Function } | null
+let _cancelReentrancyDepth = 0;
+
+function _logError(message, detail) {
+    if (typeof console !== 'undefined' && console && typeof console.error === 'function') {
+        if (detail !== undefined) console.error(message, detail);
+        else console.error(message);
+    }
+}
+
+function _getDoc() {
+    return (typeof document !== 'undefined' && document) ? document : null;
+}
+
+function _byId(id) {
+    const doc = _getDoc();
+    return (doc && typeof doc.getElementById === 'function') ? doc.getElementById(id) : null;
+}
 
 function hasActiveDialog() {
     return _activeDialog !== null;
@@ -16,21 +33,29 @@ function getActiveDialogKind() {
 }
 
 function _cancelActiveDialog() {
-    let guard = 0;
-    while (_activeDialog && typeof _activeDialog.cleanup === 'function') {
-        if (++guard > 16) {
-            console.error('[ZTerm] active dialog cancel loop exceeded re-entrancy limit');
-            return false;
+    const isOutermost = _cancelReentrancyDepth === 0;
+    try {
+        while (_activeDialog && typeof _activeDialog.cleanup === 'function') {
+            if (++_cancelReentrancyDepth > 16) {
+                if (_cancelReentrancyDepth === 17) {
+                    _logError('[ZTerm] active dialog cancel loop exceeded re-entrancy limit');
+                }
+                return false;
+            }
+            const current = _activeDialog;
+            try {
+                current.cleanup();
+            } catch (error) {
+                _logError('[ZTerm] active dialog cleanup failed:', error);
+                if (_activeDialog === current) _activeDialog = null;
+            }
         }
-        const current = _activeDialog;
-        try {
-            current.cleanup();
-        } catch (error) {
-            console.error('[ZTerm] active dialog cleanup failed:', error);
-            if (_activeDialog === current) _activeDialog = null;
+        return _activeDialog === null;
+    } finally {
+        if (isOutermost) {
+            _cancelReentrancyDepth = 0;
         }
     }
-    return _activeDialog === null;
 }
 
 // ── Overlay helpers ──
@@ -42,10 +67,16 @@ function closeAllOverlays() {
     // callback for a visible confirmation dialog (for example upload-overwrite),
     // and clears the active dialog state so a follow-up prompt queued after
     // dismissal is not blocked by stale cleanup. Both cleanups are idempotent.
-    _cancelActiveDialog();
-    const doc = (typeof document !== 'undefined' && document) ? document : null;
+    const drained = _cancelActiveDialog();
+    const doc = _getDoc();
     if (doc && typeof doc.querySelectorAll === 'function') {
-        doc.querySelectorAll('.overlay.open').forEach(o => o.classList.remove('open'));
+        const confirmOverlay = drained ? null : _byId('overlay-confirm');
+        doc.querySelectorAll('.overlay.open').forEach(o => {
+            // If re-entrancy cap kept an active dialog alive, never strip .open
+            // from #overlay-confirm and leave an invisible zombie dialog behind.
+            if (!drained && (o === confirmOverlay || o.id === 'overlay-confirm')) return;
+            o.classList.remove('open');
+        });
     }
     // Non-.overlay layers (color picker, tab context menu) belong to the same
     // teardown: a new modal must never open underneath a lingering layer.
@@ -53,11 +84,8 @@ function closeAllOverlays() {
 }
 
 function closeOverlay(id) {
-    if (id === 'overlay-confirm' && typeof _cancelActiveDialog === 'function') {
-        if (!_cancelActiveDialog()) return;
-    }
-    const doc = (typeof document !== 'undefined' && document) ? document : null;
-    const el = (doc && typeof doc.getElementById === 'function') ? doc.getElementById(id) : null;
+    if (id === 'overlay-confirm' && !_cancelActiveDialog()) return;
+    const el = _byId(id);
     if (el) el.classList.remove('open');
 }
 
@@ -70,8 +98,7 @@ function openOverlay(id) {
     // A hover tip survives keyboard-driven overlay opens (no mousemove -> no
     // leave event); its z-index sits above overlays, so hide it explicitly.
     if (typeof LinkOpen !== 'undefined' && LinkOpen && LinkOpen.hideLinkTip) LinkOpen.hideLinkTip();
-    const doc = (typeof document !== 'undefined' && document) ? document : null;
-    const el = (doc && typeof doc.getElementById === 'function') ? doc.getElementById(id) : null;
+    const el = _byId(id);
     if (el) el.classList.add('open');
 }
 
@@ -122,12 +149,12 @@ function _focusConfirmSafeDefault(cancelBtn) {
 // handoff must never abort the caller's remaining overlay cleanup, so the
 // exception stops here.
 function _restoreFocusAfterModal() {
-    const doc = (typeof document !== 'undefined' && document) ? document : null;
+    const doc = _getDoc();
     if (doc && typeof doc.querySelector === 'function' && doc.querySelector('.overlay.open')) return;
     try {
         if (typeof _refocusActiveTerminal === 'function') _refocusActiveTerminal();
     } catch (error) {
-        console.error('[ZTerm] modal focus restore failed:', error);
+        _logError('[ZTerm] modal focus restore failed:', error);
     }
 }
 
@@ -139,12 +166,12 @@ function _openConfirmDialog(spec) {
         return () => {};
     }
 
-    const doc = (typeof document !== 'undefined' && document) ? document : null;
-    const overlay = (doc && typeof doc.getElementById === 'function') ? doc.getElementById('overlay-confirm') : null;
-    const msgEl = (doc && typeof doc.getElementById === 'function') ? doc.getElementById('confirm-msg') : null;
-    const cancelBtn = (doc && typeof doc.getElementById === 'function') ? doc.getElementById('confirm-cancel') : null;
-    const okBtn = (doc && typeof doc.getElementById === 'function') ? doc.getElementById('confirm-ok') : null;
+    const overlay = _byId('overlay-confirm');
+    const msgEl = _byId('confirm-msg');
+    const cancelBtn = _byId('confirm-cancel');
+    const okBtn = _byId('confirm-ok');
     if (!overlay || !msgEl || !cancelBtn || !okBtn) {
+        _logError('[ZTerm] confirm dialog DOM unavailable; closing dialog fail-closed');
         if (typeof spec.onCleanup === 'function') {
             spec.onCleanup({ accepted: false });
         }
@@ -226,7 +253,7 @@ function showConfirm(msg, onOk, okText, tone, onDismiss) {
                 try {
                     onDismiss();
                 } catch (error) {
-                    console.error('[ZTerm] confirm dismiss callback failed:', error);
+                    _logError('[ZTerm] confirm dismiss callback failed:', error);
                 }
             }
         },
@@ -244,7 +271,7 @@ function showHostkeyChallenge(message, onDecision) {
             try {
                 onDecision(accept, trust);
             } catch (error) {
-                console.error('[ZTerm] hostkey decision callback failed:', error);
+                _logError('[ZTerm] hostkey decision callback failed:', error);
             }
         }
     };
@@ -255,18 +282,12 @@ function showHostkeyChallenge(message, onDecision) {
         okText: '信任并连接',
         okClass: 'btn-danger',
         onOkClick: (cleanup) => {
-            try {
-                decide(true, true);
-            } finally {
-                cleanup();
-            }
+            decide(true, true);
+            cleanup();
         },
         onCleanup: () => {
-            try {
-                decide(false, false);
-            } finally {
-                _restoreFocusAfterModal();
-            }
+            decide(false, false);
+            _restoreFocusAfterModal();
         },
     });
 }
@@ -283,7 +304,5 @@ var ModalManager = {
     showHostkeyChallenge,
     hasActiveDialog,
     getActiveDialogKind,
-    _focusConfirmSafeDefault,
-    _restoreFocusAfterModal,
 };
 if (typeof window !== 'undefined') window.ModalManager = ModalManager;

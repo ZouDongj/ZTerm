@@ -514,7 +514,7 @@ test('clicking "重连 SSH" opens showConfirm (okText "重连", default danger t
     assert.deepEqual(calls.tab, ['tabA'], 'double-click after teardown does not re-dispatch');
 });
 
-test('real utils.js showConfirm renders danger tone "重连" button; Cancel/backdrop abort and OK reconnects', async () => {
+test('real modal-manager.js showConfirm renders danger tone "重连" button; Cancel/backdrop abort and OK reconnects', async () => {
     const vm = await loadSftpVm();
     const { host, overlay, backdrop, msgEl, cancelBtn, okBtn } = loadConfirmHost();
     vm.ctx.showConfirm = host.showConfirm;

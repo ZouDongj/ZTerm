@@ -296,6 +296,8 @@ test('fail-closed fallback rejects immediately when ModalManager is unavailable'
     // 1. ModalManager never loaded (undefined).
     {
         const ctx = loadVm();
+        const errors = [];
+        ctx.console = { ...ctx.console, error: (...args) => errors.push(args.join(' ')) };
         const overlay = mountConfirmDom(ctx);
         const tab = pendingSshTab(ctx, 't_no_mm');
         assert.equal(typeof ctx.ModalManager, 'undefined');
@@ -305,6 +307,7 @@ test('fail-closed fallback rejects immediately when ModalManager is unavailable'
         assert.equal(ds.length, 1, 'reject decision sent immediately when ModalManager is undefined');
         assert.deepEqual({ accept: ds[0].payload.accept, trust: ds[0].payload.trust }, { accept: false, trust: false });
         assert.equal(overlay.classList.contains('open'), false, 'dialog never opens on fail-closed fallback');
+        assert.ok(errors.some(e => e.includes('ModalManager unavailable')), 'logs diagnostic when ModalManager is undefined');
     }
 
     // 2. ModalManager missing showHostkeyChallenge method or nulled out.
@@ -314,6 +317,8 @@ test('fail-closed fallback rejects immediately when ModalManager is unavailable'
     ]) {
         const ctx = loadVm();
         loadUtils(ctx);
+        const errors = [];
+        ctx.console = { ...ctx.console, error: (...args) => errors.push(args.join(' ')) };
         const overlay = mountConfirmDom(ctx);
         const tab = pendingSshTab(ctx, tabKey);
         ctx.ModalManager = brokenValue;
@@ -323,6 +328,7 @@ test('fail-closed fallback rejects immediately when ModalManager is unavailable'
         assert.equal(ds.length, 1, `reject decision sent immediately when ModalManager is ${label}`);
         assert.deepEqual({ accept: ds[0].payload.accept, trust: ds[0].payload.trust }, { accept: false, trust: false });
         assert.equal(overlay.classList.contains('open'), false);
+        assert.ok(errors.some(e => e.includes('ModalManager unavailable')), `logs diagnostic when ModalManager is ${label}`);
     }
 });
 

@@ -633,19 +633,17 @@ test('cwd paths with spaces round-trip through the real navigate (control)', asy
 // Four acceptance failures found by main against the first implementation,
 // ported verbatim in method (REAL product code paths, same settlement
 // orderings), plus the positive controls the correction asks for. The REAL
-// closeOverlay of modal-manager.js is executed in the VM because the shared seam
-// does not load modal-manager.js — the extraction mirrors the global close routes'
-// actual class-removal behavior instead of modeling it.
+// modal-manager.js is loaded directly in the VM because the shared seam does
+// not load it — running closeOverlay through the full module exercises its
+// actual route rather than modeling or slicing it.
 
 test('the real overlay-close route suppresses the late open failure of the hidden panel', async () => {
     const vm = await loadSftpVm();
     const p = vm.SFTP.open('sessA');
     await vm.drain();
     const modalManagerSrc = readFileSync(new URL('../src/renderer/modal-manager.js', import.meta.url), 'utf8');
-    const start = modalManagerSrc.indexOf('function closeOverlay(id)');
-    const end = modalManagerSrc.indexOf('function openOverlay(id)', start);
-    assert.ok(start >= 0 && end > start, 'real closeOverlay located in modal-manager.js');
-    nodeVm.runInContext(modalManagerSrc.slice(start, end) + '; closeOverlay("overlay-sftp");', vm.ctx);
+    nodeVm.runInContext(modalManagerSrc, vm.ctx, { filename: 'modal-manager.js' });
+    vm.ctx.closeOverlay('overlay-sftp');
     assert.equal(vm.SFTP.isOpen, false, 'overlay closed through the real route');
 
     vm.fail(vm.pending('sftp-open')[0], 'connection lost');

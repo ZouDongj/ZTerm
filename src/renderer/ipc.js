@@ -1265,6 +1265,7 @@ ipcRenderer.on('ssh-hostkey-mismatch', (event, { tabId, attemptId, host, oldAlgo
         return;
     }
     if (typeof ModalManager === 'undefined' || !ModalManager || typeof ModalManager.showHostkeyChallenge !== 'function') {
+        console.error('[ZTerm] ModalManager unavailable; rejecting hostkey challenge fail-closed');
         ipcRenderer.send('ssh-hostkey-decision', { tabId, accept: false, trust: false });
         return;
     }

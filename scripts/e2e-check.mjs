@@ -3747,6 +3747,59 @@ async function main() {
       JSON.stringify(dialogActionResults));
     await cdp.eval(`closeAllOverlays(); closeColorPicker(); 'dialog-order-clean'`);
 
+    // Exercise ModalManager.showHostkeyChallenge end-to-end in the live DOM:
+    // verify hostkey button labels, safe reject focus, cancel decision callback,
+    // and full default label/tone restoration on close.
+    const hostkeyChallengeProbe = await cdp.eval(`(async () => {
+      try {
+        closeAllOverlays();
+        const decisions = [];
+        ModalManager.showHostkeyChallenge('主机密钥测试提示', (accept, trust) => {
+          decisions.push({ accept, trust });
+        });
+        await new Promise(requestAnimationFrame);
+        const overlay = document.getElementById('overlay-confirm');
+        const ok = document.getElementById('confirm-ok');
+        const cancel = document.getElementById('confirm-cancel');
+        const openSnap = {
+          opened: overlay?.classList.contains('open') === true,
+          kind: ModalManager.getActiveDialogKind(),
+          cancelLabel: cancel?.textContent,
+          okLabel: ok?.textContent,
+          okClass: ok?.className,
+          cancelFocused: document.activeElement === cancel,
+        };
+        cancel?.click();
+        return {
+          ...openSnap,
+          closed: overlay?.classList.contains('open') === false,
+          hasActiveAfter: ModalManager.hasActiveDialog(),
+          kindAfter: ModalManager.getActiveDialogKind(),
+          decisions,
+          restoredCancelLabel: cancel?.textContent,
+          restoredOkLabel: ok?.textContent,
+          restoredOkClass: ok?.className,
+        };
+      } finally {
+        closeAllOverlays();
+      }
+    })()`).catch(e => ({ error: String(e) }));
+    check('主机密钥挑战弹窗：安全焦点/按钮文案与拒绝回调及默认样式还原',
+      hostkeyChallengeProbe?.opened === true &&
+      hostkeyChallengeProbe?.kind === 'hostkey' &&
+      hostkeyChallengeProbe?.cancelLabel === '拒绝' &&
+      hostkeyChallengeProbe?.okLabel === '信任并连接' &&
+      hostkeyChallengeProbe?.okClass === 'btn-danger' &&
+      hostkeyChallengeProbe?.cancelFocused === true &&
+      hostkeyChallengeProbe?.closed === true &&
+      hostkeyChallengeProbe?.hasActiveAfter === false &&
+      hostkeyChallengeProbe?.kindAfter === null &&
+      JSON.stringify(hostkeyChallengeProbe?.decisions) === JSON.stringify([{ accept: false, trust: false }]) &&
+      hostkeyChallengeProbe?.restoredCancelLabel === '取消' &&
+      hostkeyChallengeProbe?.restoredOkLabel === '删除' &&
+      hostkeyChallengeProbe?.restoredOkClass === 'btn-danger',
+      JSON.stringify(hostkeyChallengeProbe));
+
     const sshFxCount = await cdp.eval(`(() => {
       TabManager.sshProfiles = [
         { id: 'e2essh1', name: '', host: '192.0.2.10', port: 22, username: 'deploy', group: '生产', authType: 'password' },

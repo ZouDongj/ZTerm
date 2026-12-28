@@ -331,7 +331,7 @@ test('clearDone drops collapsed-group keys whose records are all gone', async ()
     assert.equal(vm.TransferManager._transfers[0].id, active);
 });
 
-// ── openOverlay dismisses the flyout (real utils.js) ────────────────────────
+// ── openOverlay dismisses the flyout (real modal-manager.js) ────────────────
 
 function loadUtilsVm() {
     const src = (f) => readFileSync(new URL(`../src/renderer/${f}`, import.meta.url), 'utf8');

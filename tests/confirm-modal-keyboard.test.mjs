@@ -373,12 +373,14 @@ test('modal-manager.js loads cleanly in minimal VM, exposes ModalManager API, dr
         'showHostkeyChallenge',
         'hasActiveDialog',
         'getActiveDialogKind',
-        '_focusConfirmSafeDefault',
-        '_restoreFocusAfterModal',
     ];
     for (const key of expectedApi) {
         assert.equal(typeof minimalCtx.ModalManager[key], 'function', `ModalManager.${key} is a function`);
     }
+    assert.equal('_focusConfirmSafeDefault' in minimalCtx.ModalManager, false, 'internal focus helper is not on public ModalManager');
+    assert.equal('_restoreFocusAfterModal' in minimalCtx.ModalManager, false, 'internal focus helper is not on public ModalManager');
+    assert.equal(typeof minimalCtx._focusConfirmSafeDefault, 'function', '_focusConfirmSafeDefault stays a top-level function');
+    assert.equal(typeof minimalCtx._restoreFocusAfterModal, 'function', '_restoreFocusAfterModal stays a top-level function');
 
     const utilsIdx = rendererHtml.indexOf('renderer/utils.js');
     const modalIdx = rendererHtml.indexOf('renderer/modal-manager.js');
@@ -465,9 +467,20 @@ test('Escape opening a follow-up confirm from onDismiss keeps keyboard focus on 
 });
 
 test('missing DOM or missing document fails closed once for both showConfirm and showHostkeyChallenge', () => {
-    // 1. Minimal VM without document at all.
+    // 1. Minimal VM without document at all (with and without console).
     {
-        const minCtx = vm.createContext({});
+        const bareCtx = vm.createContext({});
+        vm.runInContext(modalManagerSrc, bareCtx, { filename: 'modal-manager.js' });
+        let bareDismiss = 0;
+        assert.doesNotThrow(() => {
+            bareCtx.showConfirm('bare no doc', () => {}, '确定', undefined, () => { bareDismiss++; });
+        });
+        assert.equal(bareDismiss, 1);
+
+        const minErrors = [];
+        const minCtx = vm.createContext({
+            console: { error: (...args) => minErrors.push(args.join(' ')) },
+        });
         vm.runInContext(modalManagerSrc, minCtx, { filename: 'modal-manager.js' });
         let okCalls = 0;
         let dismissCalls = 0;
@@ -477,6 +490,7 @@ test('missing DOM or missing document fails closed once for both showConfirm and
         assert.equal(okCalls, 0);
         assert.equal(dismissCalls, 1);
         assert.equal(minCtx.ModalManager.hasActiveDialog(), false);
+        assert.ok(minErrors.some(e => e.includes('DOM unavailable')), 'logs diagnostic when confirm DOM is absent');
 
         const hkDecisions = [];
         assert.doesNotThrow(() => {
@@ -693,5 +707,43 @@ test('synchronous re-entrancy during superseding open and closeAllOverlays drain
         assert.ok(errors.some(e => e.includes('re-entrancy limit')), 're-entrancy limit error logged');
         assert.equal((okBtn(ctx)._listeners.get('click') || []).length, 1, 'no duplicate OK listener stacked');
         assert.equal((cancelBtn(ctx)._listeners.get('click') || []).length, 1, 'no duplicate cancel listener stacked');
+        assert.equal(vm.runInContext('_cancelReentrancyDepth', ctx), 0, 'module re-entrancy counter resets after unwind');
+    }
+
+    // 4. Recursive synchronous re-entrancy (onDismiss opens dialog + invokes closeAllOverlays)
+    // shares the module-level _cancelReentrancyDepth cap without stack overflow and
+    // leaves #overlay-confirm visible rather than stripping .open off an active dialog.
+    {
+        const ctx = loadVm();
+        loadUtils(ctx);
+        const confirmOv = mountConfirmDom(ctx);
+        const otherOv = ctx.document.createElement('div');
+        otherOv.setAttribute('id', 'overlay-other');
+        otherOv.className = 'overlay open';
+        ctx.__body.appendChild(otherOv);
+        let layerClosed = 0;
+        ctx.pushModalLayer('color-picker', () => { layerClosed++; });
+        const errors = [];
+        ctx.console = { ...ctx.console, error: (...args) => errors.push(args.join(' ')) };
+
+        let depth = 0;
+        const openRecursive = () => {
+            depth++;
+            ctx.showConfirm(`rec-${depth}`, () => {}, '确定', undefined, () => {
+                openRecursive();
+                ctx.closeAllOverlays();
+            });
+        };
+        openRecursive();
+
+        assert.doesNotThrow(() => ctx.closeAllOverlays());
+        assert.equal(depth, 17, 'shared module-level cap bounds recursive re-entrancy at 16 cancels');
+        assert.ok(errors.some(e => e.includes('re-entrancy limit')), 're-entrancy limit error logged once');
+        assert.equal(confirmOv.classList.contains('open'), true, 'un-drained #overlay-confirm stays visible instead of becoming an invisible zombie');
+        assert.equal(ctx.ModalManager.hasActiveDialog(), true);
+        assert.equal(otherOv.classList.contains('open'), false, 'other .overlay.open overlays still close');
+        assert.equal(layerClosed, 1, 'modal layer stack still drains');
+        assert.equal(ctx.hasModalLayer(), false);
+        assert.equal(vm.runInContext('_cancelReentrancyDepth', ctx), 0, 'module re-entrancy counter resets after unwind');
     }
 });
