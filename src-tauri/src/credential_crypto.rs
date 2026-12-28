@@ -1,6 +1,7 @@
 //! Windows DPAPI and legacy Electron OSCrypt credential decryption/encoding helpers.
 
 use serde_json::Value;
+use zeroize::{Zeroize, Zeroizing};
 
 fn base64_decode_raw(s: &str) -> Vec<u8> {
     let mut result = Vec::new();
@@ -57,10 +58,13 @@ pub(crate) fn base64_encode_bytes(data: &[u8]) -> String {
 // ── DPAPI password encryption (parity with Electron safeStorage) ──
 
 pub(crate) fn dpapi_encrypt(plaintext: &str) -> Result<Vec<u8>, String> {
+    dpapi_encrypt_raw(plaintext.as_bytes())
+}
+
+fn dpapi_encrypt_raw(bytes: &[u8]) -> Result<Vec<u8>, String> {
     unsafe {
         use winapi::um::dpapi::{CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN};
         use winapi::um::wincrypt::DATA_BLOB;
-        let bytes = plaintext.as_bytes();
         let mut in_blob = DATA_BLOB {
             cbData: bytes.len() as u32,
             pbData: bytes.as_ptr() as *mut u8,
@@ -90,7 +94,7 @@ pub(crate) fn dpapi_encrypt(plaintext: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-fn dpapi_decrypt(data: &[u8]) -> Result<Vec<u8>, String> {
+fn dpapi_decrypt(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     unsafe {
         use winapi::um::dpapi::{CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN};
         use winapi::um::wincrypt::DATA_BLOB;
@@ -117,8 +121,15 @@ fn dpapi_decrypt(data: &[u8]) -> Result<Vec<u8>, String> {
                 std::io::Error::last_os_error()
             ));
         }
-        let out = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-        winapi::um::winbase::LocalFree(out_blob.pbData as *mut _);
+        let mut out = Zeroizing::new(Vec::new());
+        if !out_blob.pbData.is_null() && out_blob.cbData > 0 {
+            let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+            out.extend_from_slice(slice);
+            slice.zeroize();
+        }
+        if !out_blob.pbData.is_null() {
+            winapi::um::winbase::LocalFree(out_blob.pbData as *mut _);
+        }
         Ok(out)
     }
 }
@@ -130,7 +141,7 @@ fn dpapi_decrypt(data: &[u8]) -> Result<Vec<u8>, String> {
 // (os_crypt.encrypted_key = base64("DPAPI" + DPAPI ciphertext)).
 
 // AES-256-GCM decrypt a payload (12-byte nonce + ciphertext, empty AAD)
-fn aes_gcm_decrypt_payload(key: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+fn aes_gcm_decrypt_payload(key: &[u8], payload: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     use aes_gcm::aead::{Aead, KeyInit};
     if key.len() != 32 || payload.len() < 12 + 16 {
         return None;
@@ -139,18 +150,27 @@ fn aes_gcm_decrypt_payload(key: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
     cipher
         .decrypt(aes_gcm::Nonce::from_slice(&payload[..12]), &payload[12..])
         .ok()
+        .map(Zeroizing::new)
+}
+
+fn default_oscrypt_local_state_path() -> Option<std::path::PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    if appdata.is_empty() {
+        return None;
+    }
+    let base = std::path::PathBuf::from(appdata);
+    if !base.is_absolute() {
+        return None;
+    }
+    Some(base.join("ZTerm").join("Local State"))
 }
 
 // Read the OSCrypt AES key from Electron's Local State (DPAPI-decrypt it)
-fn load_oscrypt_key() -> Option<Vec<u8>> {
-    let appdata = std::env::var("APPDATA").ok()?;
-    let path = std::path::Path::new(&appdata)
-        .join("ZTerm")
-        .join("Local State");
+fn load_oscrypt_key_from(path: &std::path::Path) -> Option<Zeroizing<Vec<u8>>> {
     let content = std::fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&content).ok()?;
     let enc = v.get("os_crypt")?.get("encrypted_key")?.as_str()?;
-    let all = base64_decode_raw(enc);
+    let all = Zeroizing::new(base64_decode_raw(enc));
     // The first 5 bytes are the "DPAPI" marker; the rest is the DPAPI-encrypted AES key
     if all.len() < 6 || &all[..5] != b"DPAPI" {
         return None;
@@ -159,8 +179,11 @@ fn load_oscrypt_key() -> Option<Vec<u8>> {
 }
 
 // Decrypt an Electron OSCrypt blob (v10/v11 header + nonce + AES-GCM)
-fn electron_oscrypt_decrypt(blob: &[u8]) -> Option<String> {
-    let key = load_oscrypt_key()?;
+fn electron_oscrypt_decrypt_with(
+    blob: &[u8],
+    local_state_path: Option<&std::path::Path>,
+) -> Option<String> {
+    let key = load_oscrypt_key_from(local_state_path?)?;
     let plain = aes_gcm_decrypt_payload(&key, &blob[3..])?;
     Some(String::from_utf8_lossy(&plain).to_string())
 }
@@ -171,18 +194,27 @@ fn electron_oscrypt_decrypt(blob: &[u8]) -> Option<String> {
 //    — passwords saved in config by former Electron installs (plain base64, no prefix)
 // 3) Early Tauri plaintext base64 ("tauri:" prefix or no prefix)
 pub(crate) fn decrypt_password_value(value: &str) -> Option<String> {
+    let local_state = default_oscrypt_local_state_path();
+    decrypt_password_value_with_local_state(value, local_state.as_deref())
+}
+
+fn decrypt_password_value_with_local_state(
+    value: &str,
+    local_state_path: Option<&std::path::Path>,
+) -> Option<String> {
     if let Some(rest) = value.strip_prefix("dpapi:") {
-        return dpapi_decrypt(&base64_decode_raw(rest))
+        let raw = Zeroizing::new(base64_decode_raw(rest));
+        return dpapi_decrypt(&raw)
             .ok()
             .map(|plain| String::from_utf8_lossy(&plain).to_string());
     }
     let rest = value.strip_prefix("tauri:").unwrap_or(value);
-    let bytes = base64_decode_raw(rest);
+    let bytes = Zeroizing::new(base64_decode_raw(rest));
     // Electron OSCrypt format probe: 3-byte version header "v10"/"v11"
     if bytes.len() >= 3 && (&bytes[0..3] == b"v10" || &bytes[0..3] == b"v11") {
         // Try AES-GCM first (Local State key); fall back to header-stripped DPAPI (some implementations/early variants).
         // If both fail, do NOT degrade to plaintext — a version header means ciphertext; degrading would treat garbage as the password
-        if let Some(plain) = electron_oscrypt_decrypt(&bytes) {
+        if let Some(plain) = electron_oscrypt_decrypt_with(&bytes, local_state_path) {
             return Some(plain);
         }
         return dpapi_decrypt(&bytes[3..])
@@ -253,37 +285,73 @@ mod tests {
         assert_eq!(decrypt_password_value(&enc).as_deref(), Some(plain));
     }
 
+    fn create_synthetic_local_state(dir: &std::path::Path, key: &[u8; 32]) -> std::path::PathBuf {
+        let protected = dpapi_encrypt_raw(key).expect("dpapi encrypt key");
+        let mut with_prefix = b"DPAPI".to_vec();
+        with_prefix.extend_from_slice(&protected);
+        let encrypted_key = base64_encode_bytes(&with_prefix);
+        let path = dir.join("Local State");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "os_crypt": { "encrypted_key": encrypted_key }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        path
+    }
+
     #[test]
     fn decrypt_password_electron_v10_format() {
-        // Electron OSCrypt: "v10" header + nonce(12) + AES-GCM ciphertext (AES key from Local State)
-        // Verifies the full chain when an Electron Local State exists on this machine; skipped otherwise
-        let Some(key) = load_oscrypt_key() else {
-            eprintln!("skip: no Electron Local State on this machine");
-            return;
-        };
+        let dir = crate::account_dirs::config_test_dir("cred_v10");
+        let key = [0x42u8; 32];
+        let local_state = create_synthetic_local_state(&dir, &key);
         let plain = "electron-secret-密码";
         let blob = build_oscrypt_blob(b"v10", &key, plain);
         let enc = base64_encode_bytes(&blob);
-        assert_eq!(decrypt_password_value(&enc).as_deref(), Some(plain));
+        assert_eq!(
+            decrypt_password_value_with_local_state(&enc, Some(&local_state)).as_deref(),
+            Some(plain)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn decrypt_password_electron_v11_format() {
-        let Some(key) = load_oscrypt_key() else {
-            eprintln!("skip: no Electron Local State on this machine");
-            return;
-        };
+        let dir = crate::account_dirs::config_test_dir("cred_v11");
+        let key = [0x24u8; 32];
+        let local_state = create_synthetic_local_state(&dir, &key);
         let plain = "electron-v11-secret";
         let blob = build_oscrypt_blob(b"v11", &key, plain);
         let enc = base64_encode_bytes(&blob);
-        assert_eq!(decrypt_password_value(&enc).as_deref(), Some(plain));
+        assert_eq!(
+            decrypt_password_value_with_local_state(&enc, Some(&local_state)).as_deref(),
+            Some(plain)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn decrypt_password_electron_format_corrupt_not_fallback() {
-        // v10 header with corrupt ciphertext: must not degrade to plaintext (garbage must not become the password)
+        // v10 header with corrupt ciphertext: must not degrade to plaintext
+        // whether Local State is absent or provides a valid 32-byte key.
         let enc = base64_encode_bytes(b"v10garbage-not-valid-cipher");
-        assert_eq!(decrypt_password_value(&enc), None);
+        assert_eq!(decrypt_password_value_with_local_state(&enc, None), None);
+
+        let dir = crate::account_dirs::config_test_dir("cred_corrupt_v10");
+        let local_state = create_synthetic_local_state(&dir, &[0x55u8; 32]);
+        let invalid_cipher = format!(
+            "v10{}{}",
+            std::str::from_utf8(&[b'A'; 12]).unwrap(),
+            std::str::from_utf8(&[b'B'; 24]).unwrap()
+        );
+        let invalid_enc = base64_encode_bytes(invalid_cipher.as_bytes());
+        assert_eq!(
+            decrypt_password_value_with_local_state(&invalid_enc, Some(&local_state)),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -300,7 +368,7 @@ mod tests {
         let mut payload = nonce.to_vec();
         payload.extend_from_slice(&ct);
         let dec = aes_gcm_decrypt_payload(&key, &payload).expect("decrypt");
-        assert_eq!(dec, plain);
+        assert_eq!(dec.as_slice(), plain);
         // A wrong key fails decryption
         let bad_key = [8u8; 32];
         assert!(aes_gcm_decrypt_payload(&bad_key, &payload).is_none());
@@ -311,17 +379,26 @@ mod tests {
 
     #[test]
     fn oscrypt_key_from_local_state() {
-        // When an Electron Local State exists on this machine: the DPAPI-decrypted AES key must be 32 bytes
-        let appdata = std::env::var("APPDATA").unwrap_or_default();
-        let ls = std::path::Path::new(&appdata)
-            .join("ZTerm")
-            .join("Local State");
-        if !ls.exists() {
-            eprintln!("skip: no Electron Local State on this machine");
-            return;
-        }
-        let key = load_oscrypt_key().expect("load oscrypt key");
-        assert_eq!(key.len(), 32);
+        let dir = crate::account_dirs::config_test_dir("cred_local_state");
+        let expected_key = [0x9Au8; 32];
+        let local_state = create_synthetic_local_state(&dir, &expected_key);
+        let key = load_oscrypt_key_from(&local_state).expect("load synthetic oscrypt key");
+        assert_eq!(key.as_slice(), &expected_key);
+
+        let missing = dir.join("missing-local-state");
+        assert!(load_oscrypt_key_from(&missing).is_none());
+
+        let bad_prefix = dir.join("BadPrefix");
+        std::fs::write(
+            &bad_prefix,
+            serde_json::json!({
+                "os_crypt": { "encrypted_key": base64_encode_bytes(b"NOT_DPAPI") }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(load_oscrypt_key_from(&bad_prefix).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -339,6 +416,6 @@ mod tests {
         let plain = "secret-密码-🔑";
         let enc = dpapi_encrypt(plain).expect("dpapi encrypt");
         let dec = dpapi_decrypt(&enc).expect("dpapi decrypt");
-        assert_eq!(String::from_utf8(dec).unwrap(), plain);
+        assert_eq!(std::str::from_utf8(dec.as_slice()).unwrap(), plain);
     }
 }

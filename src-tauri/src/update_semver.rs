@@ -5,7 +5,13 @@ use std::cmp::Ordering;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SemVer {
     core: [u64; 3],
-    pub(crate) pre: Vec<PreId>,
+    pre: Vec<PreId>,
+}
+
+impl SemVer {
+    pub(crate) fn is_prerelease(&self) -> bool {
+        !self.pre.is_empty()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,6 +94,9 @@ pub(crate) fn parse_semver(raw: &str) -> Result<SemVer, String> {
     for (index, part) in parts.iter().enumerate() {
         if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
             return Err("version core is not numeric".to_string());
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return Err("version core numbers cannot have leading zeroes".to_string());
         }
         numbers[index] = part
             .parse::<u64>()
@@ -185,11 +194,17 @@ mod tests {
             "1.2.3+",
             "1.2.3+abc..def",
             "1.2.3+abc+def",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "v01.0.0",
             "1.2.3-01",
             "1.2.3-alpha.01",
         ] {
             assert!(version_newer_checked("1.0.0", tag).is_err(), "{tag}");
         }
+        // Single-digit zeroes remain valid core numbers.
+        assert_eq!(version_newer_checked("0.1.0", "1.0.0").unwrap(), true);
         assert_eq!(version_newer_checked("1.0.0", "v1.0.1").unwrap(), true);
         // Build metadata is ignored for precedence but must still be valid.
         assert_eq!(

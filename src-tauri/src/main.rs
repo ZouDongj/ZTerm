@@ -10,6 +10,7 @@ mod config_seed;
 mod credential_crypto;
 mod cwd_parser;
 mod execution_trust;
+mod explorer_policy;
 mod known_hosts;
 mod login_scripts;
 mod native_trace;

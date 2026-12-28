@@ -56,7 +56,7 @@ impl UpdateChannel {
     /// `Stable`.
     pub fn for_version(version: &str) -> Self {
         match parse_semver(version) {
-            Ok(ver) if !ver.pre.is_empty() => UpdateChannel::Prerelease,
+            Ok(ver) if ver.is_prerelease() => UpdateChannel::Prerelease,
             _ => UpdateChannel::Stable,
         }
     }
@@ -243,7 +243,7 @@ pub fn is_valid_tag(tag: &str) -> bool {
 /// (no pre-release suffix). Used by the stable update channel to reject
 /// pre-releases even when the API is rate-limited.
 pub fn is_stable_tag(tag: &str) -> bool {
-    is_valid_tag(tag) && parse_semver(tag).is_ok_and(|ver| ver.pre.is_empty())
+    is_valid_tag(tag) && parse_semver(tag).is_ok_and(|ver| !ver.is_prerelease())
 }
 
 /// Extract a valid tag from a release-page Location such as

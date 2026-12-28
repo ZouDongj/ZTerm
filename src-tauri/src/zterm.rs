@@ -8333,15 +8333,15 @@ pub async fn open_in_explorer(args: Vec<Value>) -> Result<Value, String> {
     if path.is_empty() {
         return Ok(json!({ "error": "missing path" }));
     }
-    // Windows: open explorer and select the file off the UI thread.
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = std::process::Command::new("explorer")
-            .arg("/select,")
-            .arg(path)
-            .spawn();
-    })
-    .await;
-    Ok(json!({ "ok": true }))
+    // Validate path syntax and select via Win32 Shell PIDL APIs off the UI thread.
+    let result =
+        tokio::task::spawn_blocking(move || crate::explorer_policy::open_path_in_explorer(&path))
+            .await;
+    match result {
+        Ok(Ok(())) => Ok(json!({ "ok": true })),
+        Ok(Err(err)) => Ok(json!({ "error": err })),
+        Err(err) => Ok(json!({ "error": format!("open_in_explorer task failed: {err}") })),
+    }
 }
 
 // Local filesystem probe for the drag-drop folder guard: the renderer's fs

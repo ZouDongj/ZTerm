@@ -182,12 +182,55 @@ enum HostKeyTofuOutcome {
     },
 }
 
+/// Sibling lock file path used to serialize `known_hosts.json` updates across
+/// multiple ZTerm processes without blocking atomic temp-file replacement.
+fn known_hosts_lock_path(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Acquire the OS exclusive lock on the sibling `.lock` file. Callers must hold
+/// `KNOWN_HOSTS_WRITE_LOCK` first so in-process and cross-process locking share
+/// a single acquisition order. The 0-byte `.lock` file is intentionally left on
+/// disk and never unlinked so concurrent processes cannot lock different inodes.
+fn acquire_known_hosts_file_lock(path: &std::path::Path) -> Result<std::fs::File, String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create known_hosts directory {}: {e}", parent.display()))?;
+        }
+    }
+    let lock_path = known_hosts_lock_path(path);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("open known_hosts lock {}: {e}", lock_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("lock known_hosts lock {}: {e}", lock_path.display()))?;
+    Ok(file)
+}
+
+fn with_known_hosts_locked<T, F>(path: &std::path::Path, op: F) -> Result<T, String>
+where
+    F: FnOnce(&mut Value) -> Result<T, String>,
+{
+    let _guard = KNOWN_HOSTS_WRITE_LOCK.lock();
+    let _file_lock = acquire_known_hosts_file_lock(path)?;
+    let mut hosts = load_known_hosts_at(path)?;
+    op(&mut hosts)
+}
+
 /// Atomically check a host key and persist it on genuine first use (TOFU)
-/// under a single `KNOWN_HOSTS_WRITE_LOCK` critical section on the blocking
-/// pool. Eliminates the check-then-act window where concurrent first-use
-/// connects to the same `host:port` could overwrite each other's fingerprint
-/// without triggering a mismatch prompt, and avoids reading the file twice on
-/// first connect. Existing differing keys are never overwritten; any IO,
+/// under a single `KNOWN_HOSTS_WRITE_LOCK` + sibling OS file lock critical
+/// section on the blocking pool. Eliminates the check-then-act window where
+/// concurrent first-use connects to the same `host:port` (within one process
+/// or across processes) could overwrite each other's fingerprint without
+/// triggering a mismatch prompt, and avoids reading the file twice on first
+/// connect. Existing differing keys are never overwritten; any IO,
 /// parse, non-object-root, or save failure fails closed without wiping disk.
 async fn known_hosts_check_or_tofu_at(
     path: PathBuf,
@@ -197,34 +240,35 @@ async fn known_hosts_check_or_tofu_at(
     fingerprint: String,
 ) -> Result<HostKeyTofuOutcome, String> {
     tokio::task::spawn_blocking(move || {
-        let _guard = KNOWN_HOSTS_WRITE_LOCK.lock();
-        let id = format!("{}:{}", host, port);
-        let mut hosts = load_known_hosts_at(&path)?;
-        match check_known_host_entry(hosts.get(&id), &fingerprint) {
-            HostKeyStatus::Known => Ok(HostKeyTofuOutcome::Accepted),
-            HostKeyStatus::Unknown => {
-                insert_and_save_known_host(&path, &mut hosts, id, algorithm, fingerprint)?;
-                Ok(HostKeyTofuOutcome::Accepted)
+        with_known_hosts_locked(&path, |hosts| {
+            let id = format!("{}:{}", host, port);
+            match check_known_host_entry(hosts.get(&id), &fingerprint) {
+                HostKeyStatus::Known => Ok(HostKeyTofuOutcome::Accepted),
+                HostKeyStatus::Unknown => {
+                    insert_and_save_known_host(&path, hosts, id, algorithm, fingerprint)?;
+                    Ok(HostKeyTofuOutcome::Accepted)
+                }
+                HostKeyStatus::Mismatch {
+                    old_algorithm,
+                    old_fingerprint,
+                } => Ok(HostKeyTofuOutcome::Mismatch {
+                    old_algorithm,
+                    old_fingerprint,
+                }),
             }
-            HostKeyStatus::Mismatch {
-                old_algorithm,
-                old_fingerprint,
-            } => Ok(HostKeyTofuOutcome::Mismatch {
-                old_algorithm,
-                old_fingerprint,
-            }),
-        }
+        })
     })
     .await
     .map_err(|e| format!("known_hosts check task failed: {e}"))?
 }
 
-/// Serialize load-modify-save so concurrent trusts cannot overwrite each
-/// other's records, and run it on the blocking pool: both this write and the
-/// check read in check_server_key touch APPDATA from an async task, and a slow
-/// or AV-scanned read must not park a runtime worker (and every other
-/// session's I/O behind it). Reloads fail-closed via `load_known_hosts_at` so
-/// an unreadable or corrupt file is never wiped, and propagates all save errors.
+/// Serialize load-modify-save so concurrent trusts (in-process or across
+/// processes) cannot overwrite each other's records, and run it on the blocking
+/// pool: both this write and the check read touch APPDATA from an async task,
+/// and a slow or AV-scanned read must not park a runtime worker (and every
+/// other session's I/O behind it). Reloads fail-closed via
+/// `load_known_hosts_at` so an unreadable or corrupt file is never wiped, and
+/// propagates all save errors.
 async fn known_hosts_trust_at(
     path: PathBuf,
     host: String,
@@ -233,10 +277,10 @@ async fn known_hosts_trust_at(
     fingerprint: String,
 ) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        let _guard = KNOWN_HOSTS_WRITE_LOCK.lock();
-        let id = format!("{}:{}", host, port);
-        let mut hosts = load_known_hosts_at(&path)?;
-        insert_and_save_known_host(&path, &mut hosts, id, algorithm, fingerprint)
+        with_known_hosts_locked(&path, |hosts| {
+            let id = format!("{}:{}", host, port);
+            insert_and_save_known_host(&path, hosts, id, algorithm, fingerprint)
+        })
     })
     .await
     .map_err(|e| format!("known_hosts trust task failed: {e}"))?
@@ -1161,6 +1205,65 @@ mod tests {
                 .unwrap(),
             HostKeyStatus::Known
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_hosts_file_lock_blocks_concurrent_handle_until_dropped() {
+        let dir = config_test_dir("known_hosts_os_file_lock");
+        let path = dir.join("known_hosts.json");
+        let lock_path = known_hosts_lock_path(&path);
+
+        // Hold only the OS sibling file lock (without KNOWN_HOSTS_WRITE_LOCK)
+        // to simulate another ZTerm process updating known_hosts.json.
+        let external_lock = acquire_known_hosts_file_lock(&path).unwrap();
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(contender);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let path_for_task = path.clone();
+        let tofu_task = runtime.spawn(async move {
+            let _ = started_tx.send(());
+            known_hosts_check_or_tofu_at(
+                path_for_task,
+                "crossproc.test".to_string(),
+                22,
+                "ssh-ed25519".to_string(),
+                "SHA256:locked".to_string(),
+            )
+            .await
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("TOFU task started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !tofu_task.is_finished(),
+            "TOFU write must wait while an external OS file lock is held"
+        );
+        assert!(
+            !path.exists(),
+            "known_hosts.json must not be created while external lock is held"
+        );
+
+        drop(external_lock);
+        let outcome = runtime.block_on(tofu_task).unwrap().unwrap();
+        assert!(matches!(outcome, HostKeyTofuOutcome::Accepted));
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["crossproc.test:22"]["fingerprint"], "SHA256:locked");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
