@@ -2,17 +2,21 @@
 // hard-code a `node --check` line per renderer file, so a newly added module
 // could silently escape the check. This test discovers the files instead:
 // scripts loaded by src/renderer.html (including src/ipc-polyfill.js), every
-// src/renderer/**/*.js, and every scripts/**/*.mjs, plus guards against
-// nested skipped test files, missing/duplicate <script> tags, and global
-// lexical collisions across inline and external page scripts.
+// src/renderer/**/*.js, every scripts/**/*.mjs, and every tests/**/*.mjs,
+// plus guards against nested skipped test files, missing/duplicate <script>
+// tags, and global lexical collisions across inline and external page scripts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import vm from 'node:vm';
 import { listRepoFiles } from './helpers/repo-files.mjs';
+
+const execFileAsync = promisify(execFile);
 
 // Resolved from this module, never from cwd: `node --test` may run from any
 // working directory.
@@ -46,12 +50,15 @@ const files = [...new Set([
   ...htmlExternalScripts,
   ...rendererScriptsOnDisk,
   ...listRepoFiles(repoRoot, 'scripts', '.mjs'),
+  ...listRepoFiles(repoRoot, 'tests', '.mjs'),
 ])].sort();
 
-test('syntax gate discovers the frontend scripts and Node scripts', () => {
+test('syntax gate discovers the frontend scripts, Node scripts, and test files', () => {
   assert.ok(files.includes('src/ipc-polyfill.js'));
   assert.ok(files.includes('src/renderer/main.js'));
   assert.ok(files.includes('scripts/e2e-check.mjs'));
+  assert.ok(files.includes('tests/syntax-check.test.mjs'));
+  assert.ok(files.includes('tests/helpers/repo-files.mjs'));
   assert.ok(files.every((file) => file.endsWith('.js') || file.endsWith('.mjs')));
 });
 
@@ -90,8 +97,10 @@ test('concatenated page scripts compile cleanly without global const/let collisi
   });
 });
 
-for (const file of files) {
-  test(`node --check ${file}`, () => {
-    execFileSync(process.execPath, ['--check', join(repoRoot, file)], { stdio: 'pipe' });
-  });
-}
+test('node --check passes for every discovered JS and MJS file', { concurrency: Math.min(cpus().length || 4, 8) }, async (t) => {
+  await Promise.all(files.map((file) =>
+    t.test(`node --check ${file}`, async () => {
+      await execFileAsync(process.execPath, ['--check', join(repoRoot, file)], { encoding: 'utf8' });
+    }),
+  ));
+});

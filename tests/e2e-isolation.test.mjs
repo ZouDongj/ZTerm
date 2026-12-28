@@ -106,7 +106,9 @@ test('cleanup requires live owned PID and exact sandbox executable identity', ()
   assert.equal(ownsProcess({ ...child, exitCode: 0 }, executable, actual), false);
 });
 
-test('ownsSandboxProfile accepts only a real, unambiguous --user-data-dir switch', () => {
+// Windows drive-letter + forward/backslash normalization relies on win32 node:path
+// semantics inside scripts/e2e-isolation.mjs (covered unconditionally on windows-latest).
+test('ownsSandboxProfile accepts only a real, unambiguous --user-data-dir switch', { skip: process.platform !== 'win32' }, () => {
   const line = (udf) => `"C:\\Program Files (x86)\\Webview\\msedgewebview2.exe" --embedded-browser-webview-enabled=1 --user-data-dir=${udf} --no-first-run`;
   // Owned: exact switch token, quoted/bare value, case, trailing separator,
   // forward slashes, dot segments, duplicate identical switches.
@@ -150,7 +152,7 @@ test('ownsSandboxProfile accepts only a real, unambiguous --user-data-dir switch
   assert.equal(ownsSandboxProfile(`msedgewebview2.exe --user-data-dir="${SBX}""\\webview-1"`, SBX), false, 'consecutive quotes keep the literal quote');
 });
 
-test('sandboxProfileVerdict separates owned / positively foreign / unknown', () => {
+test('sandboxProfileVerdict separates owned / positively foreign / unknown', { skip: process.platform !== 'win32' }, () => {
   const line = (udf) => `msedgewebview2.exe --user-data-dir=${udf}`;
   // Positively foreign: a valid effective profile that resolves elsewhere.
   assert.equal(sandboxProfileVerdict(line('C:\\Users\\u\\WB2'), SBX), 'foreign');
