@@ -14,6 +14,7 @@ import { loadSftpVm } from './helpers/sftp-vm.mjs';
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
+const modalManagerSrc = readFileSync(new URL('../src/renderer/modal-manager.js', import.meta.url), 'utf8');
 
 const SUBSYSTEM_REJECTED = 'SFTP subsystem not enabled on the server: the server rejected the "sftp" subsystem request';
 const SUBSYSTEM_TIMEOUT = 'SFTP subsystem not enabled on the server: no reply to the subsystem request within 10s';
@@ -73,6 +74,7 @@ function loadConfirmHost() {
         return {};
     };
     nodeVm.runInContext(utilsSrc, host, { filename: 'utils.js' });
+    nodeVm.runInContext(modalManagerSrc, host, { filename: 'modal-manager.js' });
 
     const mk = (id, cls) => {
         const el = host.document.createElement('div');

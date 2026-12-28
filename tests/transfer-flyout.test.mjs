@@ -351,6 +351,7 @@ function loadUtilsVm() {
     ctx.globalThis = ctx;
     vm.createContext(ctx);
     vm.runInContext(src('utils.js'), ctx, { filename: 'utils.js' });
+    vm.runInContext(src('modal-manager.js'), ctx, { filename: 'modal-manager.js' });
     return ctx;
 }
 

@@ -1,8 +1,8 @@
 // Hostkey mismatch dialog: EVERY dismissal path must resolve the backend's
 // suspended decision exactly once (reject by default — never auto-accept).
 // Driven through the REAL ipc.js ssh-hostkey-mismatch handler plus the REAL
-// utils.js closeAllOverlays / showConfirm in the shared renderer VM
-// (tests/helpers/renderer-vm.mjs).
+// modal-manager.js closeAllOverlays / showConfirm / showHostkeyChallenge in the
+// shared renderer VM (tests/helpers/renderer-vm.mjs).
 //
 // Old-code failure notes per test: the three non-button disappearance paths
 // (Escape via closeAllOverlays, superseded by a second mismatch, superseded
@@ -17,12 +17,14 @@ import vm from 'node:vm';
 import { loadVm } from './helpers/renderer-vm.mjs';
 
 const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
+const modalManagerSrc = readFileSync(new URL('../src/renderer/modal-manager.js', import.meta.url), 'utf8');
 
-// Load the REAL utils.js into an already-built renderer VM. renderer.html
-// loads utils.js before ipc.js, so both scripts share one global scope (its
-// lexical const ipcRenderer is what ipc.js's handlers resolve at call time).
-// Replicate that here: utils.js's top-level requires must resolve to the SAME
-// fakes the VM was built with, or its bindings would shadow the recording bus.
+// Load the REAL utils.js + modal-manager.js into an already-built renderer VM.
+// renderer.html loads utils.js and modal-manager.js before ipc.js, so all
+// scripts share one global scope (its lexical const ipcRenderer is what
+// ipc.js's handlers resolve at call time). Replicate that here: utils.js's
+// top-level requires must resolve to the SAME fakes the VM was built with, or
+// its bindings would shadow the recording bus.
 function loadUtils(ctx) {
     ctx.window.addEventListener = () => {};
     ctx.require = (name) => {
@@ -36,6 +38,7 @@ function loadUtils(ctx) {
         return {}; // fs / path: only touched by functions these tests never call
     };
     vm.runInContext(utilsSrc, ctx, { filename: 'utils.js' });
+    vm.runInContext(modalManagerSrc, ctx, { filename: 'modal-manager.js' });
 }
 
 // The confirm-dialog DOM surface the real handlers bind by id (the shared VM
@@ -287,4 +290,58 @@ test('host-key verification ssh-error never auto-retries even when host, path, o
         retryable: true,
     });
     assert.equal(ctrlTab._sshRetried, 1, 'control guard: retryable transient error still auto-retries');
+});
+
+test('fail-closed fallback rejects immediately when ModalManager is unavailable', () => {
+    // 1. ModalManager never loaded (undefined).
+    {
+        const ctx = loadVm();
+        const overlay = mountConfirmDom(ctx);
+        const tab = pendingSshTab(ctx, 't_no_mm');
+        assert.equal(typeof ctx.ModalManager, 'undefined');
+
+        emitMismatch(ctx, 'ssh_no_mm', tab._pendingAttempt);
+        const ds = decisions(ctx, 'ssh_no_mm');
+        assert.equal(ds.length, 1, 'reject decision sent immediately when ModalManager is undefined');
+        assert.deepEqual({ accept: ds[0].payload.accept, trust: ds[0].payload.trust }, { accept: false, trust: false });
+        assert.equal(overlay.classList.contains('open'), false, 'dialog never opens on fail-closed fallback');
+    }
+
+    // 2. ModalManager missing showHostkeyChallenge method or nulled out.
+    for (const [label, brokenValue, tabKey, backendId] of [
+        ['empty object', {}, 't_bad_mm_obj', 'ssh_bad_mm_obj'],
+        ['null', null, 't_bad_mm_null', 'ssh_bad_mm_null'],
+    ]) {
+        const ctx = loadVm();
+        loadUtils(ctx);
+        const overlay = mountConfirmDom(ctx);
+        const tab = pendingSshTab(ctx, tabKey);
+        ctx.ModalManager = brokenValue;
+
+        emitMismatch(ctx, backendId, tab._pendingAttempt);
+        const ds = decisions(ctx, backendId);
+        assert.equal(ds.length, 1, `reject decision sent immediately when ModalManager is ${label}`);
+        assert.deepEqual({ accept: ds[0].payload.accept, trust: ds[0].payload.trust }, { accept: false, trust: false });
+        assert.equal(overlay.classList.contains('open'), false);
+    }
+});
+
+test('ModalManager tracks hostkey dialog state and removes legacy _activeHostkeyCleanup global', () => {
+    const ctx = loadVm();
+    loadUtils(ctx);
+    mountConfirmDom(ctx);
+    const tab = pendingSshTab(ctx, 't_hk_state');
+    assert.equal(vm.runInContext('typeof _activeHostkeyCleanup', ctx), 'undefined');
+    assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), null);
+
+    emitMismatch(ctx, 'ssh_hk_state', tab._pendingAttempt);
+    assert.equal(ctx.ModalManager.hasActiveDialog(), true);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), 'hostkey');
+
+    ctx.document.getElementById('confirm-cancel').dispatch('click');
+    assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), null);
+    assert.equal(decisions(ctx, 'ssh_hk_state').length, 1);
+    assert.equal(decisions(ctx, 'ssh_hk_state')[0].payload.accept, false);
 });

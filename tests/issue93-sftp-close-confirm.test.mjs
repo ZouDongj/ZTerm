@@ -17,6 +17,7 @@ const SftpTransferGuard = require('../src/renderer/sftp-transfer-guard.js');
 const { getAllPanes } = require('../src/renderer/split-layout.js');
 
 const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
+const modalManagerSrc = readFileSync(new URL('../src/renderer/modal-manager.js', import.meta.url), 'utf8');
 const mainSrc = readFileSync(new URL('../src/renderer/main.js', import.meta.url), 'utf8');
 const rendererHtml = readFileSync(new URL('../src/renderer.html', import.meta.url), 'utf8');
 
@@ -47,6 +48,7 @@ function installRealShowConfirm(ctx) {
     };
     const origShowToast = ctx.showToast;
     nodeVm.runInContext(utilsSrc, ctx, { filename: 'utils.js' });
+    nodeVm.runInContext(modalManagerSrc, ctx, { filename: 'modal-manager.js' });
     ctx.window.addEventListener = origAdd;
     if (origShowToast) ctx.showToast = origShowToast;
 

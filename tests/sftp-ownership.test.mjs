@@ -641,11 +641,11 @@ test('the real overlay-close route suppresses the late open failure of the hidde
     const vm = await loadSftpVm();
     const p = vm.SFTP.open('sessA');
     await vm.drain();
-    const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
-    const start = utilsSrc.indexOf('function closeOverlay(id)');
-    const end = utilsSrc.indexOf('function openOverlay(id)', start);
-    assert.ok(start >= 0 && end > start, 'real closeOverlay located in utils.js');
-    nodeVm.runInContext(utilsSrc.slice(start, end) + '; closeOverlay("overlay-sftp");', vm.ctx);
+    const modalManagerSrc = readFileSync(new URL('../src/renderer/modal-manager.js', import.meta.url), 'utf8');
+    const start = modalManagerSrc.indexOf('function closeOverlay(id)');
+    const end = modalManagerSrc.indexOf('function openOverlay(id)', start);
+    assert.ok(start >= 0 && end > start, 'real closeOverlay located in modal-manager.js');
+    nodeVm.runInContext(modalManagerSrc.slice(start, end) + '; closeOverlay("overlay-sftp");', vm.ctx);
     assert.equal(vm.SFTP.isOpen, false, 'overlay closed through the real route');
 
     vm.fail(vm.pending('sftp-open')[0], 'connection lost');

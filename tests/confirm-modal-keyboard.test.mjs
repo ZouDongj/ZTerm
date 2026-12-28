@@ -2,9 +2,9 @@
 // dialog is a modal — while open its controls must own the keyboard. The old
 // code only toggled the .open class, so the xterm helper textarea kept focus:
 // typing (including Enter) went straight into the terminal BEHIND the modal.
-// Driven through the REAL utils.js showConfirm / closeAllOverlays and the REAL
-// ipc.js ssh-hostkey-mismatch handler in the shared renderer VM, mirroring
-// tests/ssh-hostkey-decision.test.mjs.
+// Driven through the REAL modal-manager.js showConfirm / closeAllOverlays and
+// the REAL ipc.js ssh-hostkey-mismatch handler in the shared renderer VM,
+// mirroring tests/ssh-hostkey-decision.test.mjs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -12,12 +12,14 @@ import vm from 'node:vm';
 import { loadVm } from './helpers/renderer-vm.mjs';
 
 const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
+const modalManagerSrc = readFileSync(new URL('../src/renderer/modal-manager.js', import.meta.url), 'utf8');
+const rendererHtml = readFileSync(new URL('../src/renderer.html', import.meta.url), 'utf8');
 const shortcutsSrc = readFileSync(new URL('../src/renderer/shortcuts.js', import.meta.url), 'utf8');
 const shortcutUtilsSrc = readFileSync(new URL('../src/renderer/shortcut-utils.js', import.meta.url), 'utf8');
 
-// Same loader as ssh-hostkey-decision.test.mjs: utils.js runs after the VM's
-// scripts, sharing one global scope, with its requires resolving to the VM
-// fakes (see that file for the binding rationale).
+// Same loader as ssh-hostkey-decision.test.mjs: utils.js + modal-manager.js run
+// after the VM's scripts, sharing one global scope, with utils.js requires
+// resolving to the VM fakes (see that file for the binding rationale).
 function loadUtils(ctx) {
     ctx.window.addEventListener = () => {};
     ctx.require = (name) => {
@@ -31,6 +33,7 @@ function loadUtils(ctx) {
         return {};
     };
     vm.runInContext(utilsSrc, ctx, { filename: 'utils.js' });
+    vm.runInContext(modalManagerSrc, ctx, { filename: 'modal-manager.js' });
 }
 
 function mountConfirmDom(ctx) {
@@ -269,15 +272,17 @@ test('onDismiss still runs when restoring terminal focus throws', () => {
     assert.equal(dismissed, 1, 'the dismissal still settles pending work');
 });
 
-test('closeAllOverlays clears _activeConfirmCleanup so later confirm modals work normally', () => {
+test('closeAllOverlays clears active dialog state so later confirm modals work normally', () => {
     const ctx = loadVm();
     loadUtils(ctx);
     const overlayEl = mountConfirmDom(ctx);
     ctx.showConfirm('plain delete', () => {});
-    assert.notEqual(vm.runInContext('_activeConfirmCleanup', ctx), null);
+    assert.equal(ctx.ModalManager.hasActiveDialog(), true);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), 'confirm');
 
     ctx.closeAllOverlays();
-    assert.equal(vm.runInContext('_activeConfirmCleanup', ctx), null, 'Escape clears cleanup pointer');
+    assert.equal(ctx.ModalManager.hasActiveDialog(), false, 'Escape clears active dialog');
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), null, 'Escape clears dialog kind');
 
     let okCount = 0;
     ctx.showConfirm('later prompt', () => { okCount++; });
@@ -286,6 +291,108 @@ test('closeAllOverlays clears _activeConfirmCleanup so later confirm modals work
     okBtn(ctx).dispatch('click');
     assert.equal(okCount, 1);
     assert.equal(overlayEl.classList.contains('open'), false);
+    assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), null);
+});
+
+test('active showConfirm replaced by live showHostkeyChallenge settles old onDismiss once and applies hostkey labels and focus', () => {
+    const ctx = loadVm();
+    loadUtils(ctx);
+    const overlay = mountConfirmDom(ctx);
+    const tab = pendingSshTab(ctx, 't_hk_replace');
+    installRefocusStub(ctx, tab.term);
+    assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), null);
+
+    let confirmOk = 0;
+    let confirmDismissed = 0;
+    ctx.showConfirm('确认覆盖？', () => { confirmOk++; }, '覆盖', 'primary', () => { confirmDismissed++; });
+    assert.equal(ctx.ModalManager.hasActiveDialog(), true);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), 'confirm');
+    assert.equal(okBtn(ctx).className, 'btn-primary');
+
+    emitMismatch(ctx, 'ssh_hk_replace', tab._pendingAttempt);
+    assert.equal(confirmDismissed, 1, 'old confirm onDismiss runs once on hostkey replacement');
+    assert.equal(confirmOk, 0, 'old confirm onOk never runs');
+    assert.equal(ctx.ModalManager.hasActiveDialog(), true);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), 'hostkey');
+    assert.equal(overlay.classList.contains('open'), true);
+    assert.equal(cancelBtn(ctx).textContent, '拒绝');
+    assert.equal(okBtn(ctx).textContent, '信任并连接');
+    assert.equal(okBtn(ctx).className, 'btn-danger');
+    assert.ok(ctx.document.activeElement === cancelBtn(ctx), 'hostkey replacement focuses safe reject button');
+
+    okBtn(ctx).dispatch('click');
+    assert.equal(confirmOk, 0, 'old confirm onOk still never runs after hostkey accept');
+    assert.equal(confirmDismissed, 1, 'old confirm onDismiss still ran exactly once');
+    const ds = decisions(ctx, 'ssh_hk_replace');
+    assert.equal(ds.length, 1);
+    assert.deepEqual({ accept: ds[0].payload.accept, trust: ds[0].payload.trust }, { accept: true, trust: true });
+    assert.equal(overlay.classList.contains('open'), false);
+    assert.equal(cancelBtn(ctx).textContent, '取消');
+    assert.equal(okBtn(ctx).textContent, '删除');
+    assert.equal(okBtn(ctx).className, 'btn-danger');
+    assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), null);
+
+    // Repeat with Escape dismissal after replacement: rejects once and transitions back to null.
+    const tab2 = pendingSshTab(ctx, 't_hk_replace_esc');
+    let confirm2Dismissed = 0;
+    let confirm2Ok = 0;
+    ctx.showConfirm('第二个确认？', () => { confirm2Ok++; }, '继续', undefined, () => { confirm2Dismissed++; });
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), 'confirm');
+    emitMismatch(ctx, 'ssh_hk_replace_esc', tab2._pendingAttempt);
+    assert.equal(confirm2Dismissed, 1);
+    assert.equal(confirm2Ok, 0);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), 'hostkey');
+    ctx.closeAllOverlays();
+    assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), null);
+    const dsEsc = decisions(ctx, 'ssh_hk_replace_esc');
+    assert.equal(dsEsc.length, 1);
+    assert.deepEqual({ accept: dsEsc[0].payload.accept, trust: dsEsc[0].payload.trust }, { accept: false, trust: false });
+});
+
+test('modal-manager.js loads cleanly in minimal VM, exposes ModalManager API, drops legacy globals, and follows utils.js before ipc.js in renderer.html', () => {
+    assert.equal(modalManagerSrc.includes('require('), false, 'modal-manager.js has no top-level require()');
+
+    const minimalCtx = vm.createContext({});
+    assert.doesNotThrow(() => {
+        vm.runInContext(modalManagerSrc, minimalCtx, { filename: 'modal-manager.js' });
+    }, 'modal-manager.js loads cleanly in minimal VM with no DOM or require');
+
+    const expectedApi = [
+        'closeAllOverlays',
+        'closeOverlay',
+        'openOverlay',
+        'pushModalLayer',
+        'removeModalLayer',
+        'popModalLayer',
+        'hasModalLayer',
+        'showConfirm',
+        'showHostkeyChallenge',
+        'hasActiveDialog',
+        'getActiveDialogKind',
+        '_focusConfirmSafeDefault',
+        '_restoreFocusAfterModal',
+    ];
+    for (const key of expectedApi) {
+        assert.equal(typeof minimalCtx.ModalManager[key], 'function', `ModalManager.${key} is a function`);
+    }
+
+    const utilsIdx = rendererHtml.indexOf('renderer/utils.js');
+    const modalIdx = rendererHtml.indexOf('renderer/modal-manager.js');
+    const ipcIdx = rendererHtml.indexOf('renderer/ipc.js');
+    assert.ok(utilsIdx > 0 && modalIdx > utilsIdx && modalIdx < ipcIdx,
+        'renderer.html loads utils.js < modal-manager.js < ipc.js');
+
+    const ctx = loadVm();
+    loadUtils(ctx);
+    assert.equal(vm.runInContext('typeof _activeConfirmCleanup', ctx), 'undefined', '_activeConfirmCleanup global removed');
+    assert.equal(vm.runInContext('typeof _activeHostkeyCleanup', ctx), 'undefined', '_activeHostkeyCleanup global removed');
+    for (const key of expectedApi) {
+        assert.equal(typeof ctx.ModalManager[key], 'function', `full VM exposes ModalManager.${key}`);
+    }
 });
 
 test('Escape opening a follow-up confirm from onDismiss keeps keyboard focus on the second dialog', async () => {
