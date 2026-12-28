@@ -42,9 +42,9 @@ function captureConfirms(vm) {
     return confirms;
 }
 
-// A second VM with the REAL utils.js showConfirm/closeAllOverlays, bridged
-// into the SFTP VM. The SFTP panel does not load utils.js itself, so this is
-// the only way to drive a real Escape/closeAllOverlays through the shared
+// A second VM with the REAL modal-manager.js showConfirm/closeAllOverlays, bridged
+// into the SFTP VM. The SFTP panel does not load modal-manager.js itself, so this
+// is the only way to drive a real Escape/closeAllOverlays through the shared
 // confirm dialog while the product's _confirmUploadOverwrite is running.
 function loadConfirmHost() {
     const host = loadVm();

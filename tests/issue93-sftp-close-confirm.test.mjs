@@ -2,7 +2,7 @@
 // reconnecting an SSH session — when in-flight SFTP transfers would be
 // cancelled. Exercises the real sftp-transfer-guard.js, sftp-path.js,
 // transfer-manager.js, sftp.js, tabs.js,
-// main.js (_handleBeforeQuit / saveConfig), and utils.js (showConfirm /
+// main.js (_handleBeforeQuit / saveConfig), and modal-manager.js (showConfirm /
 // closeAllOverlays).
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,9 +29,9 @@ assert.ok(saveConfigSrc && revealWindowSrc && handleBeforeQuitSrc,
 
 const SUBSYSTEM_REJECTED = 'SFTP subsystem not enabled on the server: the server rejected the "sftp" subsystem request';
 
-// Install the real utils.js showConfirm / closeAllOverlays into a VM context
-// with the real #overlay-confirm DOM structure so tests verify actual DOM
-// state, danger tone, Cancel safe-default focus, backdrop click, and Esc.
+// Install the real modal-manager.js showConfirm / closeAllOverlays (after utils.js)
+// into a VM context with the real #overlay-confirm DOM structure so tests verify
+// actual DOM state, danger tone, Cancel safe-default focus, backdrop click, and Esc.
 function installRealShowConfirm(ctx) {
     const origAdd = ctx.window.addEventListener;
     ctx.window.addEventListener = () => {};

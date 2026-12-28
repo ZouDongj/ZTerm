@@ -58,8 +58,8 @@ function captureConfirms(vm) {
     return confirms;
 }
 
-// Bridge the REAL utils.js showConfirm into the SFTP VM so tests verify the
-// actual #overlay-confirm DOM, danger tone, Cancel/backdrop dismissal, and OK.
+// Bridge the REAL modal-manager.js showConfirm into the SFTP VM so tests verify
+// the actual #overlay-confirm DOM, danger tone, Cancel/backdrop dismissal, and OK.
 function loadConfirmHost() {
     const host = loadVm();
     host.window.addEventListener = () => {};

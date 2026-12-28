@@ -16,9 +16,21 @@ function getActiveDialogKind() {
 }
 
 function _cancelActiveDialog() {
-    if (_activeDialog && typeof _activeDialog.cleanup === 'function') {
-        _activeDialog.cleanup();
+    let guard = 0;
+    while (_activeDialog && typeof _activeDialog.cleanup === 'function') {
+        if (++guard > 16) {
+            console.error('[ZTerm] active dialog cancel loop exceeded re-entrancy limit');
+            return false;
+        }
+        const current = _activeDialog;
+        try {
+            current.cleanup();
+        } catch (error) {
+            console.error('[ZTerm] active dialog cleanup failed:', error);
+            if (_activeDialog === current) _activeDialog = null;
+        }
     }
+    return _activeDialog === null;
 }
 
 // ── Overlay helpers ──
@@ -31,14 +43,21 @@ function closeAllOverlays() {
     // and clears the active dialog state so a follow-up prompt queued after
     // dismissal is not blocked by stale cleanup. Both cleanups are idempotent.
     _cancelActiveDialog();
-    document.querySelectorAll('.overlay.open').forEach(o => o.classList.remove('open'));
+    const doc = (typeof document !== 'undefined' && document) ? document : null;
+    if (doc && typeof doc.querySelectorAll === 'function') {
+        doc.querySelectorAll('.overlay.open').forEach(o => o.classList.remove('open'));
+    }
     // Non-.overlay layers (color picker, tab context menu) belong to the same
     // teardown: a new modal must never open underneath a lingering layer.
     while (popModalLayer()) {}
 }
 
 function closeOverlay(id) {
-    const el = document.getElementById(id);
+    if (id === 'overlay-confirm' && typeof _cancelActiveDialog === 'function') {
+        if (!_cancelActiveDialog()) return;
+    }
+    const doc = (typeof document !== 'undefined' && document) ? document : null;
+    const el = (doc && typeof doc.getElementById === 'function') ? doc.getElementById(id) : null;
     if (el) el.classList.remove('open');
 }
 
@@ -51,7 +70,8 @@ function openOverlay(id) {
     // A hover tip survives keyboard-driven overlay opens (no mousemove -> no
     // leave event); its z-index sits above overlays, so hide it explicitly.
     if (typeof LinkOpen !== 'undefined' && LinkOpen && LinkOpen.hideLinkTip) LinkOpen.hideLinkTip();
-    const el = document.getElementById(id);
+    const doc = (typeof document !== 'undefined' && document) ? document : null;
+    const el = (doc && typeof doc.getElementById === 'function') ? doc.getElementById(id) : null;
     if (el) el.classList.add('open');
 }
 
@@ -102,7 +122,8 @@ function _focusConfirmSafeDefault(cancelBtn) {
 // handoff must never abort the caller's remaining overlay cleanup, so the
 // exception stops here.
 function _restoreFocusAfterModal() {
-    if (document.querySelector('.overlay.open')) return;
+    const doc = (typeof document !== 'undefined' && document) ? document : null;
+    if (doc && typeof doc.querySelector === 'function' && doc.querySelector('.overlay.open')) return;
     try {
         if (typeof _refocusActiveTerminal === 'function') _refocusActiveTerminal();
     } catch (error) {
@@ -111,19 +132,25 @@ function _restoreFocusAfterModal() {
 }
 
 function _openConfirmDialog(spec) {
-    _cancelActiveDialog();
+    if (!_cancelActiveDialog()) {
+        if (typeof spec.onCleanup === 'function') {
+            spec.onCleanup({ accepted: false });
+        }
+        return () => {};
+    }
 
-    const overlay = document.getElementById('overlay-confirm');
-    const msgEl = document.getElementById('confirm-msg');
-    const cancelBtn = document.getElementById('confirm-cancel');
-    const okBtn = document.getElementById('confirm-ok');
+    const doc = (typeof document !== 'undefined' && document) ? document : null;
+    const overlay = (doc && typeof doc.getElementById === 'function') ? doc.getElementById('overlay-confirm') : null;
+    const msgEl = (doc && typeof doc.getElementById === 'function') ? doc.getElementById('confirm-msg') : null;
+    const cancelBtn = (doc && typeof doc.getElementById === 'function') ? doc.getElementById('confirm-cancel') : null;
+    const okBtn = (doc && typeof doc.getElementById === 'function') ? doc.getElementById('confirm-ok') : null;
     if (!overlay || !msgEl || !cancelBtn || !okBtn) {
         if (typeof spec.onCleanup === 'function') {
             spec.onCleanup({ accepted: false });
         }
         return () => {};
     }
-    const backdrop = overlay.querySelector('.overlay-backdrop');
+    const backdrop = typeof overlay.querySelector === 'function' ? overlay.querySelector('.overlay-backdrop') : null;
 
     msgEl.textContent = spec.message;
     cancelBtn.textContent = spec.cancelText || '取消';
@@ -214,7 +241,11 @@ function showHostkeyChallenge(message, onDecision) {
         if (decided) return;
         decided = true;
         if (typeof onDecision === 'function') {
-            onDecision(accept, trust);
+            try {
+                onDecision(accept, trust);
+            } catch (error) {
+                console.error('[ZTerm] hostkey decision callback failed:', error);
+            }
         }
     };
     return _openConfirmDialog({

@@ -463,3 +463,235 @@ test('Escape opening a follow-up confirm from onDismiss keeps keyboard focus on 
     assert.equal(secondDismissed, 1);
     assert.equal(overlayEl.classList.contains('open'), false);
 });
+
+test('missing DOM or missing document fails closed once for both showConfirm and showHostkeyChallenge', () => {
+    // 1. Minimal VM without document at all.
+    {
+        const minCtx = vm.createContext({});
+        vm.runInContext(modalManagerSrc, minCtx, { filename: 'modal-manager.js' });
+        let okCalls = 0;
+        let dismissCalls = 0;
+        assert.doesNotThrow(() => {
+            minCtx.showConfirm('no doc', () => { okCalls++; }, '确定', undefined, () => { dismissCalls++; });
+        });
+        assert.equal(okCalls, 0);
+        assert.equal(dismissCalls, 1);
+        assert.equal(minCtx.ModalManager.hasActiveDialog(), false);
+
+        const hkDecisions = [];
+        assert.doesNotThrow(() => {
+            minCtx.showHostkeyChallenge('no doc hk', (accept, trust) => hkDecisions.push({ accept, trust }));
+        });
+        assert.deepEqual(hkDecisions, [{ accept: false, trust: false }]);
+        assert.equal(minCtx.ModalManager.hasActiveDialog(), false);
+        assert.doesNotThrow(() => minCtx.closeAllOverlays());
+        assert.doesNotThrow(() => minCtx.closeOverlay('overlay-confirm'));
+    }
+
+    // 2. Document present without #overlay-confirm, and with partial #overlay-confirm nodes.
+    for (const partialIds of [[], ['confirm-msg', 'confirm-cancel']]) {
+        const ctx = loadVm();
+        loadUtils(ctx);
+        if (partialIds.length > 0) {
+            const ov = ctx.document.createElement('div');
+            ov.setAttribute('id', 'overlay-confirm');
+            ov.className = 'overlay';
+            for (const id of partialIds) {
+                const el = ctx.document.createElement('div');
+                el.setAttribute('id', id);
+                ov.appendChild(el);
+            }
+            ctx.__body.appendChild(ov);
+        }
+        let okCalls = 0;
+        let dismissCalls = 0;
+        ctx.showConfirm('missing dom', () => { okCalls++; }, '确定', undefined, () => { dismissCalls++; });
+        assert.equal(okCalls, 0);
+        assert.equal(dismissCalls, 1, 'showConfirm settles onDismiss once without DOM');
+        assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+
+        const hkDecisions = [];
+        ctx.showHostkeyChallenge('missing dom hk', (accept, trust) => hkDecisions.push({ accept, trust }));
+        assert.deepEqual(hkDecisions, [{ accept: false, trust: false }]);
+        assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    }
+});
+
+test('closeOverlay("overlay-confirm") settles active dialog, detaches listeners, and restores defaults and focus', () => {
+    const ctx = loadVm();
+    loadUtils(ctx);
+    const overlay = mountConfirmDom(ctx);
+    const tab = tabWithTerminal(ctx, 't_close_ov', 'b_close_ov');
+    installRefocusStub(ctx, tab.term);
+    let okCalls = 0;
+    let dismissCalls = 0;
+
+    ctx.showConfirm('confirm closeOverlay', () => { okCalls++; }, '继续', 'primary', () => { dismissCalls++; });
+    assert.equal(ctx.ModalManager.hasActiveDialog(), true);
+    assert.equal(okBtn(ctx).className, 'btn-primary');
+
+    ctx.closeOverlay('overlay-other');
+    assert.equal(overlay.classList.contains('open'), true, 'closing another overlay leaves #overlay-confirm open');
+    assert.equal(dismissCalls, 0);
+
+    ctx.closeOverlay('overlay-confirm');
+    assert.equal(overlay.classList.contains('open'), false);
+    assert.equal(dismissCalls, 1, 'closeOverlay("overlay-confirm") settles onDismiss once');
+    assert.equal(okCalls, 0);
+    assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    assert.equal(ctx.ModalManager.getActiveDialogKind(), null);
+    assert.equal(cancelBtn(ctx).textContent, '取消');
+    assert.equal(okBtn(ctx).textContent, '删除');
+    assert.equal(okBtn(ctx).className, 'btn-danger');
+    assert.equal(ctx.__refocusCalls, 1);
+    assert.equal((okBtn(ctx)._listeners.get('click') || []).length, 0);
+    assert.equal((cancelBtn(ctx)._listeners.get('click') || []).length, 0);
+
+    okBtn(ctx).dispatch('click');
+    assert.equal(okCalls, 0, 'detached OK listener does not fire after closeOverlay');
+});
+
+test('synchronous re-entrancy in onOk and cancel onDismiss opens follow-up dialog cleanly', () => {
+    // 1. onOk synchronously opens a follow-up confirm.
+    {
+        const ctx = loadVm();
+        loadUtils(ctx);
+        const overlay = mountConfirmDom(ctx);
+        const tab = tabWithTerminal(ctx, 't_re_ok', 'b_re_ok');
+        installRefocusStub(ctx, tab.term);
+        let secondOk = 0;
+        let secondDismiss = 0;
+
+        ctx.showConfirm('first ok', () => {
+            ctx.showConfirm('second from ok', () => { secondOk++; }, '继续', 'primary', () => { secondDismiss++; });
+        });
+        okBtn(ctx).dispatch('click');
+
+        assert.equal(overlay.classList.contains('open'), true, 'follow-up from onOk stays open');
+        assert.equal(ctx.ModalManager.getActiveDialogKind(), 'confirm');
+        assert.equal(ctx.document.getElementById('confirm-msg').textContent, 'second from ok');
+        assert.equal(okBtn(ctx).className, 'btn-primary');
+        assert.equal(ctx.document.activeElement, cancelBtn(ctx));
+        assert.equal(secondDismiss, 0);
+
+        okBtn(ctx).dispatch('click');
+        assert.equal(secondOk, 1);
+        assert.equal(secondDismiss, 0);
+        assert.equal(overlay.classList.contains('open'), false);
+        assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    }
+
+    // 2. Cancel onDismiss synchronously opens a follow-up confirm.
+    {
+        const ctx = loadVm();
+        loadUtils(ctx);
+        const overlay = mountConfirmDom(ctx);
+        const tab = tabWithTerminal(ctx, 't_re_cancel', 'b_re_cancel');
+        installRefocusStub(ctx, tab.term);
+        let secondOk = 0;
+
+        ctx.showConfirm('first cancel', () => {}, '覆盖', undefined, () => {
+            ctx.showConfirm('second from cancel', () => { secondOk++; });
+        });
+        cancelBtn(ctx).dispatch('click');
+
+        assert.equal(overlay.classList.contains('open'), true, 'follow-up from cancel onDismiss stays open');
+        assert.equal(ctx.ModalManager.getActiveDialogKind(), 'confirm');
+        assert.equal(ctx.document.getElementById('confirm-msg').textContent, 'second from cancel');
+        assert.equal(ctx.document.activeElement, cancelBtn(ctx));
+
+        okBtn(ctx).dispatch('click');
+        assert.equal(secondOk, 1);
+        assert.equal(overlay.classList.contains('open'), false);
+        assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    }
+});
+
+test('synchronous re-entrancy during superseding open and closeAllOverlays drains all dialogs without listener leak or zombie state', () => {
+    // 1. A.onDismiss synchronously opens B; C supersedes A -> both A and B settle, only C receives clicks.
+    {
+        const ctx = loadVm();
+        loadUtils(ctx);
+        const overlay = mountConfirmDom(ctx);
+        let aOk = 0, aDismiss = 0;
+        let bOk = 0, bDismiss = 0;
+        let cOk = 0, cDismiss = 0;
+
+        ctx.showConfirm('A', () => { aOk++; }, '确认A', undefined, () => {
+            aDismiss++;
+            ctx.showConfirm('B', () => { bOk++; }, '确认B', undefined, () => { bDismiss++; });
+        });
+        ctx.showConfirm('C', () => { cOk++; }, '确认C', 'primary', () => { cDismiss++; });
+
+        assert.equal(aDismiss, 1);
+        assert.equal(bDismiss, 1, 're-entrantly opened B is also drained before C opens');
+        assert.equal(cDismiss, 0);
+        assert.equal(aOk, 0);
+        assert.equal(bOk, 0);
+        assert.equal(overlay.classList.contains('open'), true);
+        assert.equal(ctx.document.getElementById('confirm-msg').textContent, 'C');
+        assert.equal((okBtn(ctx)._listeners.get('click') || []).length, 1, 'only C click listener is attached');
+        assert.equal((cancelBtn(ctx)._listeners.get('click') || []).length, 1);
+
+        okBtn(ctx).dispatch('click');
+        assert.equal(cOk, 1, 'clicking OK triggers only C');
+        assert.equal(bOk, 0, 'B listener did not leak');
+        assert.equal(aOk, 0);
+        assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+    }
+
+    // 2. A.onDismiss synchronously opens B; closeAllOverlays drains both without leaving a hidden zombie.
+    {
+        const ctx = loadVm();
+        loadUtils(ctx);
+        const overlay = mountConfirmDom(ctx);
+        let aDismiss = 0;
+        let bOk = 0, bDismiss = 0;
+
+        ctx.showConfirm('A2', () => {}, '确认A2', undefined, () => {
+            aDismiss++;
+            ctx.showConfirm('B2', () => { bOk++; }, '确认B2', undefined, () => { bDismiss++; });
+        });
+
+        ctx.closeAllOverlays();
+        assert.equal(aDismiss, 1);
+        assert.equal(bDismiss, 1, 'closeAllOverlays also drains re-entrantly opened B2');
+        assert.equal(overlay.classList.contains('open'), false);
+        assert.equal(ctx.ModalManager.hasActiveDialog(), false);
+        assert.equal(ctx.ModalManager.getActiveDialogKind(), null);
+        assert.equal((okBtn(ctx)._listeners.get('click') || []).length, 0);
+        assert.equal((cancelBtn(ctx)._listeners.get('click') || []).length, 0);
+
+        okBtn(ctx).dispatch('click');
+        assert.equal(bOk, 0);
+    }
+
+    // 3. Pathological infinite synchronous re-entrancy hits the loop cap cleanly and fails closed on C without stacking listeners.
+    {
+        const ctx = loadVm();
+        loadUtils(ctx);
+        mountConfirmDom(ctx);
+        const errors = [];
+        ctx.console = { ...ctx.console, error: (...args) => errors.push(args.join(' ')) };
+
+        let loopCount = 0;
+        const openLoop = () => {
+            loopCount++;
+            ctx.showConfirm(`loop-${loopCount}`, () => {}, '确定', undefined, () => {
+                openLoop();
+            });
+        };
+        openLoop();
+
+        let cOk = 0;
+        let cDismiss = 0;
+        assert.doesNotThrow(() => {
+            ctx.showConfirm('C-capped', () => { cOk++; }, '确定', undefined, () => { cDismiss++; });
+        });
+        assert.equal(cOk, 0);
+        assert.equal(cDismiss, 1, 'incoming dialog fails closed when re-entrancy guard trips');
+        assert.ok(errors.some(e => e.includes('re-entrancy limit')), 're-entrancy limit error logged');
+        assert.equal((okBtn(ctx)._listeners.get('click') || []).length, 1, 'no duplicate OK listener stacked');
+        assert.equal((cancelBtn(ctx)._listeners.get('click') || []).length, 1, 'no duplicate cancel listener stacked');
+    }
+});

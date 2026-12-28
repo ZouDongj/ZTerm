@@ -633,9 +633,9 @@ test('cwd paths with spaces round-trip through the real navigate (control)', asy
 // Four acceptance failures found by main against the first implementation,
 // ported verbatim in method (REAL product code paths, same settlement
 // orderings), plus the positive controls the correction asks for. The REAL
-// closeOverlay of utils.js is executed in the VM because the shared seam does
-// not load utils.js — the extraction mirrors the global close routes' actual
-// class-removal behavior instead of modeling it.
+// closeOverlay of modal-manager.js is executed in the VM because the shared seam
+// does not load modal-manager.js — the extraction mirrors the global close routes'
+// actual class-removal behavior instead of modeling it.
 
 test('the real overlay-close route suppresses the late open failure of the hidden panel', async () => {
     const vm = await loadSftpVm();
