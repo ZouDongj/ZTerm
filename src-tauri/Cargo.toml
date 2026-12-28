@@ -25,6 +25,8 @@ winapi = { version = "0.3", features = ["bcrypt", "combaseapi", "dpapi", "fileap
 arboard = "3"
 # Electron safeStorage compatibility (OSCrypt AES-GCM decryption)
 aes-gcm = "0.10"
+# Enable aes's zeroize feature directly so Aes256Gcm round-keys scrub on drop.
+aes = { version = "0.8", features = ["zeroize"] }
 # Update channel runs on WinHTTP (windows crate) for corporate-proxy parity
 # with browsers: WinINET proxy config (static + PAC) and Negotiate/NTLM SSO.
 # The crate version is pinned by the lockfile to the same one wry 0.55 pulls

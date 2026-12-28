@@ -603,7 +603,20 @@ const TransferManager = {
     openInExplorer(index) {
         const h = this._history[index];
         if (h && h.localPath) {
-            ipcRenderer.send('open-in-explorer', { path: h.localPath });
+            Promise.resolve(ipcRenderer.invoke('open-in-explorer', { path: h.localPath }))
+                .then(res => {
+                    if (res && (res.ok === false || res.error)) {
+                        if (typeof showToast === 'function') {
+                            showToast('无法打开所在文件夹：' + (res.error || '未知错误'), true);
+                        }
+                    }
+                })
+                .catch(err => {
+                    const detail = err && err.message ? err.message : String(err);
+                    if (typeof showToast === 'function') {
+                        showToast('无法打开所在文件夹：' + detail, true);
+                    }
+                });
         }
     },
 

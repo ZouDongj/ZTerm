@@ -195,6 +195,39 @@ fn known_hosts_lock_path(path: &std::path::Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+const KNOWN_HOSTS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const KNOWN_HOSTS_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn lock_known_hosts_file_with_timeout(
+    file: &std::fs::File,
+    lock_path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    // Avoid "timeout"/"timed out" phrasing so host-key checks do
+                    // not match transient SSH handshake auto-retry patterns.
+                    return Err(format!(
+                        "known_hosts lock {} busy (held by another process)",
+                        lock_path.display()
+                    ));
+                }
+                std::thread::sleep(KNOWN_HOSTS_LOCK_POLL_INTERVAL);
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!(
+                    "lock known_hosts lock {}: {e}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+}
+
 /// Acquire the OS exclusive lock on the sibling `.lock` file. Callers must hold
 /// `KNOWN_HOSTS_WRITE_LOCK` first so in-process and cross-process locking share
 /// a single acquisition order. The 0-byte `.lock` file is intentionally left on
@@ -209,8 +242,7 @@ fn acquire_known_hosts_file_lock(path: &std::path::Path) -> Result<std::fs::File
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("open known_hosts lock {}: {e}", lock_path.display()))?;
-    file.lock()
-        .map_err(|e| format!("lock known_hosts lock {}: {e}", lock_path.display()))?;
+    lock_known_hosts_file_with_timeout(&file, &lock_path, KNOWN_HOSTS_LOCK_TIMEOUT)?;
     Ok(file)
 }
 
@@ -1264,6 +1296,39 @@ mod tests {
         assert!(matches!(outcome, HostKeyTofuOutcome::Accepted));
         let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(stored["crossproc.test:22"]["fingerprint"], "SHA256:locked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_hosts_file_lock_returns_non_retryable_busy_error_when_held() {
+        let dir = config_test_dir("known_hosts_lock_busy");
+        let path = dir.join("known_hosts.json");
+        let lock_path = known_hosts_lock_path(&path);
+        let holder = acquire_known_hosts_file_lock(&path).unwrap();
+
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let err = lock_known_hosts_file_with_timeout(
+            &contender,
+            &lock_path,
+            std::time::Duration::from_millis(120),
+        )
+        .unwrap_err();
+        let lower = err.to_ascii_lowercase();
+        assert!(
+            lower.contains("busy"),
+            "busy error should identify contention: {err}"
+        );
+        assert!(
+            !lower.contains("timeout") && !lower.contains("timed out"),
+            "lock contention error must not match transient handshake retry text: {err}"
+        );
+
+        drop(contender);
+        drop(holder);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

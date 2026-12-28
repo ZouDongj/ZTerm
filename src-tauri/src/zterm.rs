@@ -8331,7 +8331,7 @@ pub async fn open_in_explorer(args: Vec<Value>) -> Result<Value, String> {
         .trim()
         .to_string();
     if path.is_empty() {
-        return Ok(json!({ "error": "missing path" }));
+        return Ok(json!({ "ok": false, "error": "missing path" }));
     }
     // Validate path syntax and select via Win32 Shell PIDL APIs off the UI thread.
     let result =
@@ -8339,8 +8339,10 @@ pub async fn open_in_explorer(args: Vec<Value>) -> Result<Value, String> {
             .await;
     match result {
         Ok(Ok(())) => Ok(json!({ "ok": true })),
-        Ok(Err(err)) => Ok(json!({ "error": err })),
-        Err(err) => Ok(json!({ "error": format!("open_in_explorer task failed: {err}") })),
+        Ok(Err(err)) => Ok(json!({ "ok": false, "error": err })),
+        Err(err) => {
+            Ok(json!({ "ok": false, "error": format!("open_in_explorer task failed: {err}") }))
+        }
     }
 }
 

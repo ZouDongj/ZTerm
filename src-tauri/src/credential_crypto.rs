@@ -160,15 +160,9 @@ fn aes_gcm_decrypt_payload(key: &[u8], payload: &[u8]) -> Option<Zeroizing<Vec<u
 }
 
 fn default_oscrypt_local_state_path() -> Option<std::path::PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    if appdata.is_empty() {
-        return None;
-    }
-    let base = std::path::PathBuf::from(appdata);
-    if !base.is_absolute() {
-        return None;
-    }
-    Some(base.join("ZTerm").join("Local State"))
+    crate::account_dirs::account_dirs_from(std::env::var_os("APPDATA"), None)
+        .ok()
+        .map(|dirs| dirs.anchor_config_path().with_file_name("Local State"))
 }
 
 // Read the OSCrypt AES key from Electron's Local State (DPAPI-decrypt it)
