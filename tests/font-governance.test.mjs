@@ -19,6 +19,7 @@ const { governTerminalFontChain, suggestNfMonoCounterpart, BUNDLED_NF_MONO_FAMIL
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
 const fontGovernanceSrc = readFileSync(path.join(root, 'src/renderer/font-governance.js'), 'utf8');
+const settingsDropdownSrc = readFileSync(path.join(root, 'src/renderer/settings-dropdown.js'), 'utf8');
 const settingsSrc = readFileSync(path.join(root, 'src/renderer/settings.js'), 'utf8');
 
 const INSTALLED = ['Cascadia Mono', 'HarmonyOS Sans SC', 'JetBrainsMonoNL NFM', 'JetBrainsMonoNL NF'];
@@ -214,6 +215,7 @@ function loadSettingsHintVm(fontFamily, installedFonts) {
     context.window = context;
     vm.createContext(context);
     vm.runInContext(fontGovernanceSrc, context, { filename: 'font-governance.js' });
+    vm.runInContext(settingsDropdownSrc, context, { filename: 'settings-dropdown.js' });
     vm.runInContext(settingsSrc, context, { filename: 'settings.js' });
     return { context, hint };
 }
@@ -413,6 +415,7 @@ function loadSaveVm(fontFamily, installedFonts, tabs) {
     context.window = context;
     vm.createContext(context);
     vm.runInContext(fontGovernanceSrc, context, { filename: 'font-governance.js' });
+    vm.runInContext(settingsDropdownSrc, context, { filename: 'settings-dropdown.js' });
     vm.runInContext(settingsSrc, context, { filename: 'settings.js' });
     return {
         context, sends,

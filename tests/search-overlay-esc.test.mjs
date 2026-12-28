@@ -17,7 +17,7 @@
 //        search bar's own Esc (its inline keydown never ran).
 //
 // Fixture K drives the REAL shortcuts.js dispatcher + REAL utils.js stack +
-// REAL settings.js color picker (page load order) over a fake DOM. Fixture R
+// REAL color-picker.js overlay (page load order) over a fake DOM. Fixture R
 // drives the shared renderer VM (REAL terminal.js + terminal-search.js + tabs.js + vendored
 // addon-search.js) with the REAL utils.js/shortcut-utils.js/shortcuts.js
 // injected in page order. Faked in both: only DOM, timers, ipc.
@@ -65,9 +65,9 @@ function keyboardFixture(over = {}) {
     ctx.globalThis = ctx;
     vm.createContext(ctx);
     // Page load order (renderer.html): utils < shortcut-utils < color-utils <
-    // settings < shortcuts. settings.js's capture listener therefore runs
-    // before the dispatcher, exactly as in the page.
-    for (const f of ['utils.js', 'shortcut-utils.js', 'color-utils.js', 'settings.js', 'shortcuts.js']) {
+    // settings-dropdown < settings < color-picker < shortcuts. The capture listener
+    // in settings-dropdown.js therefore runs before the dispatcher, as in the page.
+    for (const f of ['utils.js', 'shortcut-utils.js', 'color-utils.js', 'settings-dropdown.js', 'settings.js', 'color-picker.js', 'shortcuts.js']) {
         vm.runInContext(src(f), ctx, { filename: f });
     }
     const keydown = (init = {}) => {

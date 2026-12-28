@@ -1,8 +1,8 @@
 // ZTerm - appearance settings persistence unit tests (node --test)
 // settings.js is a browser global script (relies on preload-injected globals)
-// and cannot be imported in node, so node:vm loads the REAL settings.js (plus
-// the real color-utils.js it calls) with a minimal fake DOM; only unrelated
-// collaborators (TabManager, toggles, accent dot) are stubbed.
+// and cannot be imported in node, so node:vm loads the REAL settings-dropdown.js,
+// settings.js, and color-picker.js (plus color-utils.js) with a minimal fake DOM;
+// only unrelated collaborators (TabManager, toggles, accent dot) are stubbed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -15,6 +15,8 @@ const root = path.resolve(__dirname, '..');
 const read = (f) => readFileSync(path.join(root, f), 'utf8');
 
 const colorUtilsSrc = read('src/renderer/color-utils.js');
+const settingsDropdownSrc = read('src/renderer/settings-dropdown.js');
+const colorPickerSrc = read('src/renderer/color-picker.js');
 const settingsSrc = read('src/renderer/settings.js');
 
 // ── Fake DOM elements ───────────────────────────────────────────────────────
@@ -122,7 +124,9 @@ function loadSettingsVm() {
     context.window = context;
     vm.createContext(context);
     vm.runInContext(colorUtilsSrc, context, { filename: 'color-utils.js' });
+    vm.runInContext(settingsDropdownSrc, context, { filename: 'settings-dropdown.js' });
     vm.runInContext(settingsSrc, context, { filename: 'settings.js' });
+    vm.runInContext(colorPickerSrc, context, { filename: 'color-picker.js' });
     return {
         context, els, sends, toasts, toggles,
         run: (code) => vm.runInContext(code, context),
