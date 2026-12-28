@@ -17,7 +17,15 @@ function _clearColorPickerDrag() {
 function _startColorPickerDrag(handler, e) {
     _clearColorPickerDrag();
     handler(e);
-    const move = (ev) => handler(ev);
+    const move = (ev) => {
+        // Recover cleanly when the primary button was released outside the
+        // viewport (where WebView2 misses mouseup without window blur).
+        if (typeof ev.buttons === 'number' && (ev.buttons & 1) === 0) {
+            _clearColorPickerDrag();
+            return;
+        }
+        handler(ev);
+    };
     const stop = () => _clearColorPickerDrag();
     _cpDragCleanup = () => {
         document.removeEventListener('mousemove', move);

@@ -121,7 +121,7 @@ function loadPickerTestVm() {
     };
 
     for (const id of ['cp-r', 'cp-g', 'cp-b', 'cp-hex', 'cp-canvas', 'cp-canvas-dot', 'cp-hue', 'cp-hue-dot', 'color-picker-overlay']) {
-        const el = mkDomEl(id.startsWith('cp-') && id.length <= 6 ? 'INPUT' : 'DIV');
+        const el = mkDomEl(['cp-r', 'cp-g', 'cp-b', 'cp-hex'].includes(id) ? 'INPUT' : 'DIV');
         el.id = id;
         els.set(id, el);
     }
@@ -129,7 +129,6 @@ function loadPickerTestVm() {
     const context = {
         console,
         setTimeout: () => 0,
-        buildFontCombo() {},
         pushModalLayer() {},
         removeModalLayer() {},
         updateAccentDot() {},
@@ -226,54 +225,68 @@ test('settings dropdown wheel handler prevents scroll chaining without forced ge
     assert.equal(menu._rectCalls, 0, 'wheel handler must not call getBoundingClientRect');
 });
 
-test('color picker cleans up drag listeners on mouseup, blur, pointercancel, closeColorPicker, and re-drag', () => {
+test('color picker cleans up drag listeners on mouseup, blur, pointercancel, buttons=0, re-open, and closeColorPicker', () => {
     const env = loadPickerTestVm();
+    const assertAllCleared = (label) => {
+        assert.equal(env.docListenerCount('mousemove'), 0, `${label}: mousemove cleared`);
+        assert.equal(env.docListenerCount('mouseup'), 0, `${label}: mouseup cleared`);
+        assert.equal(env.docListenerCount('pointercancel'), 0, `${label}: pointercancel cleared`);
+        assert.equal(env.winListenerCount('blur'), 0, `${label}: blur cleared`);
+    };
+    const assertAllArmed = (label) => {
+        assert.equal(env.docListenerCount('mousemove'), 1, `${label}: mousemove armed`);
+        assert.equal(env.docListenerCount('mouseup'), 1, `${label}: mouseup armed`);
+        assert.equal(env.docListenerCount('pointercancel'), 1, `${label}: pointercancel armed`);
+        assert.equal(env.winListenerCount('blur'), 1, `${label}: blur armed`);
+    };
+
     env.context.openColorPicker('#336699', () => {});
     const canvas = env.els.get('cp-canvas');
     const hue = env.els.get('cp-hue');
 
-    // 1. Canvas mousedown -> mouseup removes all listeners cleanly.
+    // 1. Canvas mousedown -> mousemove(buttons=1) updates -> mouseup clears all listeners.
     canvas.onmousedown({ clientX: 25, clientY: 25 });
-    assert.equal(env.docListenerCount('mousemove'), 1);
-    assert.equal(env.docListenerCount('mouseup'), 1);
-    assert.equal(env.docListenerCount('pointercancel'), 1);
-    assert.equal(env.winListenerCount('blur'), 1);
+    assertAllArmed('after canvas mousedown');
+    env.dispatchDoc('mousemove', { clientX: 60, clientY: 40, buttons: 1 });
+    assertAllArmed('while primary button held');
     env.dispatchDoc('mouseup');
-    assert.equal(env.docListenerCount('mousemove'), 0);
-    assert.equal(env.docListenerCount('mouseup'), 0);
-    assert.equal(env.docListenerCount('pointercancel'), 0);
-    assert.equal(env.winListenerCount('blur'), 0);
+    assertAllCleared('after mouseup');
 
     // 2. Starting a second drag before releasing replaces prior listeners rather than stacking them.
     canvas.onmousedown({ clientX: 10, clientY: 10 });
     hue.onmousedown({ clientX: 50, clientY: 5 });
-    assert.equal(env.docListenerCount('mousemove'), 1);
-    assert.equal(env.docListenerCount('mouseup'), 1);
+    assertAllArmed('after canvas->hue re-drag');
 
     // 3. Closing picker mid-drag clears active listeners so subsequent mousemove does not mutate color.
     env.context.closeColorPicker();
-    assert.equal(env.docListenerCount('mousemove'), 0);
-    assert.equal(env.docListenerCount('mouseup'), 0);
-    assert.equal(env.docListenerCount('pointercancel'), 0);
-    assert.equal(env.winListenerCount('blur'), 0);
+    assertAllCleared('after closeColorPicker');
     const hexBefore = env.els.get('cp-hex').value;
-    env.dispatchDoc('mousemove', { clientX: 99, clientY: 99 });
+    env.dispatchDoc('mousemove', { clientX: 99, clientY: 99, buttons: 1 });
     assert.equal(env.els.get('cp-hex').value, hexBefore);
 
     // 4. Window blur mid-drag also cleans up listeners.
     env.context.openColorPicker('#336699', () => {});
     hue.onmousedown({ clientX: 20, clientY: 5 });
-    assert.equal(env.docListenerCount('mousemove'), 1);
+    assertAllArmed('before blur');
     env.dispatchWin('blur');
-    assert.equal(env.docListenerCount('mousemove'), 0);
-    assert.equal(env.docListenerCount('mouseup'), 0);
-    assert.equal(env.docListenerCount('pointercancel'), 0);
-    assert.equal(env.winListenerCount('blur'), 0);
+    assertAllCleared('after blur');
 
     // 5. pointercancel mid-drag also cleans up listeners.
     canvas.onmousedown({ clientX: 40, clientY: 40 });
-    assert.equal(env.docListenerCount('mousemove'), 1);
+    assertAllArmed('before pointercancel');
     env.dispatchDoc('pointercancel');
-    assert.equal(env.docListenerCount('mousemove'), 0);
-    assert.equal(env.winListenerCount('blur'), 0);
+    assertAllCleared('after pointercancel');
+
+    // 6. mousemove with buttons=0 (e.g. button released outside WebView2) aborts drag without applying point.
+    canvas.onmousedown({ clientX: 40, clientY: 40 });
+    const hexHeld = env.els.get('cp-hex').value;
+    env.dispatchDoc('mousemove', { clientX: 99, clientY: 99, buttons: 0 });
+    assertAllCleared('after buttons=0 mousemove');
+    assert.equal(env.els.get('cp-hex').value, hexHeld);
+
+    // 7. Reopening picker mid-drag clears prior drag listeners defensively.
+    canvas.onmousedown({ clientX: 30, clientY: 30 });
+    assertAllArmed('before re-open');
+    env.context.openColorPicker('#112233', () => {});
+    assertAllCleared('after re-open');
 });
