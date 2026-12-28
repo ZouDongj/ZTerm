@@ -7,7 +7,7 @@ fn is_invalid_explorer_segment(segment: &str) -> bool {
         || segment == "."
         || segment == ".."
         || segment.chars().any(char::is_control)
-        || segment.contains([':', '/', '\\'])
+        || segment.contains([':', '/', '\\', '?'])
 }
 
 /// Validate and normalize a local drive or standard UNC target before handing
@@ -198,6 +198,9 @@ mod tests {
             r"\\.\PhysicalDrive0",
             r"\\.\C:\Users\dev\file.txt",
             r"\\?\Volume{1234}\file.txt",
+            r"//?/Volume{1234}/file.txt",
+            r"\\?\UNC\?\Volume{1234}\file.txt",
+            r"//?/GLOBALROOT/Device/HarddiskVolume1/file.txt",
             r"\\server\..\a.txt",
             r"\\server\.\a.txt",
             r"\\server\share:ads\a.txt",
