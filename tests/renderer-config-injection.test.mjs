@@ -84,6 +84,7 @@ test('existing delegated profile and settings rows retain their safe attribute b
         }),
     };
     vm.runInContext(read('ssh.js'), ctx, { filename: 'ssh.js' });
+    vm.runInContext(read('session-selector.js'), ctx, { filename: 'session-selector.js' });
     const profile = { id: complexId, name: complexId, host: '127.0.0.1', username: 'user', group: complexId };
     const rows = [
         ctx._qcRowHtml({ ...profile, command: 'echo safe' }),

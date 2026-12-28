@@ -1,4 +1,4 @@
-// Shared VM harness for the manager/dialog renderer scripts (ssh.js,
+// Shared VM harness for the manager/dialog renderer scripts (ssh.js, session-selector.js,
 // quick-commands.js + qc-utils.js): runs the REAL source files in one VM,
 // faked is only the environment — a minimal DOM, an ipcRenderer recording
 // bus, a queued timer wheel and toast/overlay spies. Modelled on
@@ -235,6 +235,7 @@ export function loadSshVm() {
     vm.createContext(ctx);
     vm.runInContext(src('ssh-connect-orchestrator.js'), ctx, { filename: 'ssh-connect-orchestrator.js' });
     vm.runInContext(src('ssh.js'), ctx, { filename: 'ssh.js' });
+    vm.runInContext(src('session-selector.js'), ctx, { filename: 'session-selector.js' });
     return ctx;
 }
 

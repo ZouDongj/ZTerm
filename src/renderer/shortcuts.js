@@ -1076,7 +1076,7 @@ document.addEventListener('keydown', e => {
         if (document.querySelector('.dd-menu.open')) {
             return;
         }
-        // The session selector routes Esc/IME/focus through its own capture listener (registered on open in ssh.js); let it pass here to avoid double handling.
+        // The session selector routes Esc/IME/focus through its own capture listener (registered on open in session-selector.js); let it pass here to avoid double handling.
         const sessionsOv = document.getElementById('overlay-sessions');
         if (sessionsOv && sessionsOv.classList.contains('open')) {
             return;

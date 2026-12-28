@@ -1,10 +1,10 @@
 // input-1: the command palette, the quick-commands panel and the terminal
 // search bar handle their keydown WITHOUT an IME composition guard, unlike
-// the session selector (ssh.js: "IME composition: never select, connect or
+// the session selector (session-selector.js: "IME composition: never select, connect or
 // close; confirming a candidate is not 'open session'"). Confirming a
 // candidate with Enter fired the highlighted palette action (close tab, split
 // layout...) or injected the selected quick command into the terminal. The
-// fix mirrors ssh.js: return early while e.isComposing / keyCode 229.
+// fix mirrors session-selector.js: return early while e.isComposing / keyCode 229.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
