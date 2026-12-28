@@ -152,10 +152,13 @@ async function openAndFailSubsystem(vm, sessionId, err = SUBSYSTEM_REJECTED) {
 test('subsystem refusal and 10s timeout classifiers match exact contract strings', async () => {
     // SftpOpenStage::Subsystem formatting and explicit server refusal are
     // verified behaviorally by Rust's sftp_channel_reports_subsystem_stage_when_the_server_lacks_sftp
-    // test; only the two inline 10s timeout detail anchors (which sit behind
-    // hardcoded 10s tokio timeouts without test-util time control) are checked
-    // as non-formatting string literals across src-tauri/src.
+    // test; lock the full refusal contract string and the two inline 10s
+    // timeout detail anchors via formatting-independent raw literals in Rust.
     const rustSrc = readCombinedRustSources(REPO_ROOT);
+    assert.ok(
+        rustSrc.includes(JSON.stringify(SUBSYSTEM_REJECTED)),
+        'Rust subsystem refusal contract string stays aligned with frontend classifier',
+    );
     assert.ok(
         rustSrc.includes('"could not send the subsystem request within 10s"'),
         'Rust subsystem send timeout detail exists in Rust sources',

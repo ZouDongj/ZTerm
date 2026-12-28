@@ -152,7 +152,7 @@ test('ownsSandboxProfile accepts only a real, unambiguous --user-data-dir switch
   assert.equal(ownsSandboxProfile(`msedgewebview2.exe --user-data-dir="${SBX}""\\webview-1"`, SBX), false, 'consecutive quotes keep the literal quote');
 });
 
-test('sandboxProfileVerdict separates owned / positively foreign / unknown', { skip: process.platform !== 'win32' }, () => {
+test('sandboxProfileVerdict separates owned / positively foreign / unknown', () => {
   const line = (udf) => `msedgewebview2.exe --user-data-dir=${udf}`;
   // Positively foreign: a valid effective profile that resolves elsewhere.
   assert.equal(sandboxProfileVerdict(line('C:\\Users\\u\\WB2'), SBX), 'foreign');
