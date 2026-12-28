@@ -205,7 +205,7 @@ test('convertSelects rebuilds when an option label changes at the same value and
     assert.equal(rebuiltWrapper.querySelectorAll('.dd-option')[0].textContent, 'Prod v2 (Renamed)');
 });
 
-test('settings dropdown wheel handler prevents scroll chaining without forced getBoundingClientRect reflow', () => {
+test('settings dropdown wheel handler prevents scroll chaining without calling unused getBoundingClientRect', () => {
     const env = loadPickerTestVm();
     const field = mkDomEl('DIV');
     const sel = mkDomEl('SELECT');
@@ -244,18 +244,21 @@ test('color picker cleans up drag listeners on mouseup, blur, pointercancel, but
     const canvas = env.els.get('cp-canvas');
     const hue = env.els.get('cp-hue');
 
-    // 1. Canvas mousedown -> mousemove(buttons=1) updates -> mouseup clears all listeners.
-    canvas.onmousedown({ clientX: 25, clientY: 25 });
+    // 1. Canvas mousedown -> mousemove(buttons=1) updates color/dot -> mouseup clears all listeners.
+    canvas.onmousedown({ clientX: 25, clientY: 25, button: 0 });
     assertAllArmed('after canvas mousedown');
+    assert.equal(env.els.get('cp-canvas-dot').style.left, '25%');
     env.dispatchDoc('mousemove', { clientX: 60, clientY: 40, buttons: 1 });
     assertAllArmed('while primary button held');
+    assert.equal(env.els.get('cp-canvas-dot').style.left, '60%');
     env.dispatchDoc('mouseup');
     assertAllCleared('after mouseup');
 
     // 2. Starting a second drag before releasing replaces prior listeners rather than stacking them.
-    canvas.onmousedown({ clientX: 10, clientY: 10 });
-    hue.onmousedown({ clientX: 50, clientY: 5 });
+    canvas.onmousedown({ clientX: 10, clientY: 10, button: 0 });
+    hue.onmousedown({ clientX: 50, clientY: 5, button: 0 });
     assertAllArmed('after canvas->hue re-drag');
+    assert.equal(env.els.get('cp-hue-dot').style.left, '50%');
 
     // 3. Closing picker mid-drag clears active listeners so subsequent mousemove does not mutate color.
     env.context.closeColorPicker();
@@ -285,8 +288,27 @@ test('color picker cleans up drag listeners on mouseup, blur, pointercancel, but
     assert.equal(env.els.get('cp-hex').value, hexHeld);
 
     // 7. Reopening picker mid-drag clears prior drag listeners defensively.
-    canvas.onmousedown({ clientX: 30, clientY: 30 });
+    canvas.onmousedown({ clientX: 30, clientY: 30, button: 0 });
     assertAllArmed('before re-open');
     env.context.openColorPicker('#112233', () => {});
     assertAllCleared('after re-open');
+
+    // 8. Right-click on canvas or hue ignores mousedown and leaves listeners idle and color unchanged.
+    const hexBeforeRightClick = env.els.get('cp-hex').value;
+    canvas.onmousedown({ clientX: 80, clientY: 80, button: 2 });
+    hue.onmousedown({ clientX: 80, clientY: 5, button: 2 });
+    assertAllCleared('after right-click');
+    assert.equal(env.els.get('cp-hex').value, hexBeforeRightClick);
+
+    // 9. Releasing a canvas drag outside onto the backdrop does not close the picker,
+    // while clicking directly on the backdrop does close it.
+    const overlay = env.els.get('color-picker-overlay');
+    assert.equal(overlay.classList.contains('open'), true);
+    overlay.onmousedown({ target: canvas });
+    overlay.onclick({ target: overlay });
+    assert.equal(overlay.classList.contains('open'), true, 'drag release onto backdrop keeps picker open');
+
+    overlay.onmousedown({ target: overlay });
+    overlay.onclick({ target: overlay });
+    assert.equal(overlay.classList.contains('open'), false, 'direct backdrop click closes picker');
 });

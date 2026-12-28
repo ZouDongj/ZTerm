@@ -6,6 +6,7 @@ let _cpHue = 210, _cpSat = 0.5, _cpVal = 0.9;
 
 let _cpCallback = null;
 let _cpDragCleanup = null;
+let _cpOverlayMouseDownOnBackdrop = false;
 
 function _clearColorPickerDrag() {
     if (_cpDragCleanup) {
@@ -15,6 +16,7 @@ function _clearColorPickerDrag() {
 }
 
 function _startColorPickerDrag(handler, e) {
+    if (typeof e?.button === 'number' && e.button !== 0) return;
     _clearColorPickerDrag();
     handler(e);
     const move = (ev) => {
@@ -45,6 +47,7 @@ function _startColorPickerDrag(handler, e) {
 
 function openColorPicker(initialHex, callback) {
     _clearColorPickerDrag();
+    _cpOverlayMouseDownOnBackdrop = false;
     const overlay = document.getElementById('color-picker-overlay');
     const hex = initialHex || document.getElementById('set-accent')?.value || '#61afef';
     _cpCallback = callback || null;
@@ -64,6 +67,7 @@ function openColorPicker(initialHex, callback) {
 
 function closeColorPicker() {
     _clearColorPickerDrag();
+    _cpOverlayMouseDownOnBackdrop = false;
     document.getElementById('color-picker-overlay').classList.remove('open');
     if (typeof removeModalLayer === 'function') removeModalLayer('color-picker-overlay');
     _cpCallback = null;
@@ -128,6 +132,18 @@ function initColorPickerEvents() {
         _cpHue = Math.max(0, Math.min(360, (e.clientX - rect.left) / rect.width * 360));
         updateColorPickerUI();
     };
+
+    const overlay = document.getElementById('color-picker-overlay');
+    if (overlay) {
+        overlay.onmousedown = (e) => {
+            _cpOverlayMouseDownOnBackdrop = (e.target === overlay);
+        };
+        overlay.onclick = (e) => {
+            const shouldClose = _cpOverlayMouseDownOnBackdrop && e.target === overlay;
+            _cpOverlayMouseDownOnBackdrop = false;
+            if (shouldClose) closeColorPicker();
+        };
+    }
 
     canvas.onmousedown = (e) => _startColorPickerDrag(canvasHandler, e);
 
