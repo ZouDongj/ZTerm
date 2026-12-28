@@ -12,7 +12,7 @@ function convertSelects() {
         // system fonts, rebuilding every visit recreates thousands of
         // .dd-option nodes on a timer that can fire after the settings tab
         // already closed (the post-close tab-hover jank report).
-        const sig = sel.selectedIndex + '|' + sel.options.length + '|' + Array.from(sel.options, o => o.value).join(' ');
+        const sig = sel.selectedIndex + '|' + sel.options.length + '|' + Array.from(sel.options, o => o.value + '\x00' + o.text).join('\x01');
         if (existingWrapper && sel._convSig === sig) return;
         if (existingWrapper) existingWrapper.remove();
         sel._convSig = sig;
@@ -56,7 +56,6 @@ function convertSelects() {
         });
         // Prevent scroll from propagating to settings page when menu is open
         menu.addEventListener('wheel', (e) => {
-            const menuRect = menu.getBoundingClientRect();
             const isAtTop = menu.scrollTop <= 0 && e.deltaY < 0;
             const isAtBottom = menu.scrollTop + menu.clientHeight >= menu.scrollHeight && e.deltaY > 0;
             if (!isAtTop && !isAtBottom) {
