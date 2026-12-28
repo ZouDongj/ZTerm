@@ -24,12 +24,12 @@ fn is_invalid_explorer_segment(segment: &str) -> bool {
 /// `\\?\` prefixes, embedded separators, control characters, and NTFS ADS `:`
 /// segments are rejected fail-closed.
 pub(crate) fn normalize_explorer_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("explorer path contains control characters".to_string());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("missing path".to_string());
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err("explorer path contains control characters".to_string());
     }
 
     let mut components = Path::new(trimmed).components();
@@ -100,6 +100,30 @@ pub(crate) fn validate_explorer_target(raw: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(windows)]
+fn run_on_sta_thread<T, F>(op: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    match crate::zterm::ComStaGuard::try_enter() {
+        Ok(_com) => op(),
+        Err(hr) if hr == windows::Win32::Foundation::RPC_E_CHANGED_MODE => {
+            // Tokio's blocking pool reuses worker threads; if another component
+            // already bound this thread to MTA, dispatch Shell COM work on a
+            // short-lived dedicated STA thread instead of calling into MTA.
+            std::thread::spawn(move || {
+                let _com = crate::zterm::ComStaGuard::try_enter()
+                    .map_err(|err| format!("COM STA fallback initialization failed: {err}"))?;
+                op()
+            })
+            .join()
+            .map_err(|_| "COM STA fallback thread panicked".to_string())?
+        }
+        Err(hr) => Err(format!("COM STA initialization failed: {hr}")),
+    }
+}
+
+#[cfg(windows)]
 fn open_path_via_shell(target: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::UI::Shell::{
@@ -124,18 +148,17 @@ fn open_path_via_shell(target: &Path) -> Result<(), String> {
     if wide.len() <= 1 {
         return Err("explorer target path cannot be empty".to_string());
     }
+    let display_path = target.display().to_string();
 
-    let _com = crate::zterm::ComStaGuard::enter();
-    let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
-    if pidl.is_null() {
-        return Err(format!(
-            "failed to resolve shell item for '{}'",
-            target.display()
-        ));
-    }
-    let _pidl_guard = PidlGuard(pidl);
-    unsafe { SHOpenFolderAndSelectItems(pidl.cast_const(), None, 0) }
-        .map_err(|err| format!("SHOpenFolderAndSelectItems failed: {err}"))
+    run_on_sta_thread(move || {
+        let pidl = unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) };
+        if pidl.is_null() {
+            return Err(format!("failed to resolve shell item for '{display_path}'"));
+        }
+        let _pidl_guard = PidlGuard(pidl);
+        unsafe { SHOpenFolderAndSelectItems(pidl.cast_const(), None, 0) }
+            .map_err(|err| format!("SHOpenFolderAndSelectItems failed: {err}"))
+    })
 }
 
 #[cfg(not(windows))]
@@ -215,6 +238,8 @@ mod tests {
             r"\\?\C:\Users\dev\.\file.txt",
             r"C:\Users\dev\file.txt:stream",
             "C:\\Users\\dev\nfile.txt",
+            "C:\\Users\\dev\\file.txt\n",
+            "\r\nC:\\Users\\dev\\file.txt",
             "/select,calc.exe",
         ] {
             assert!(
@@ -266,5 +291,45 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_on_sta_thread_falls_back_from_mta_thread() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+        struct ComMtaGuard {
+            should_uninit: bool,
+        }
+        impl Drop for ComMtaGuard {
+            fn drop(&mut self) {
+                if self.should_uninit {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+
+        // Fresh uninitialized thread runs inline without spawning.
+        std::thread::spawn(|| {
+            let caller = std::thread::current().id();
+            let executed_on = run_on_sta_thread(|| Ok(std::thread::current().id())).unwrap();
+            assert_eq!(executed_on, caller);
+        })
+        .join()
+        .unwrap();
+
+        // Thread bound to MTA encounters RPC_E_CHANGED_MODE and falls back to a dedicated STA thread.
+        std::thread::spawn(|| {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            assert!(hr.is_ok(), "expected MTA init on fresh thread, got {hr}");
+            let _mta = ComMtaGuard {
+                should_uninit: true,
+            };
+            let mta_thread = std::thread::current().id();
+            let sta_thread = run_on_sta_thread(|| Ok(std::thread::current().id())).unwrap();
+            assert_ne!(sta_thread, mta_thread);
+        })
+        .join()
+        .unwrap();
     }
 }

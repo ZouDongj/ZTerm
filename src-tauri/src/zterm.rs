@@ -7104,13 +7104,26 @@ pub(crate) struct ComStaGuard {
 
 #[cfg(windows)]
 impl ComStaGuard {
-    pub(crate) fn enter() -> Self {
+    pub(crate) fn try_enter() -> Result<Self, windows_core::HRESULT> {
         use windows::Win32::System::Com::{
             CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        Self {
-            should_uninit: hr.is_ok(),
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else {
+            Err(hr)
+        }
+    }
+
+    pub(crate) fn enter() -> Self {
+        match Self::try_enter() {
+            Ok(guard) => guard,
+            Err(_) => Self {
+                should_uninit: false,
+            },
         }
     }
 }

@@ -57,6 +57,45 @@ pub(crate) fn base64_encode_bytes(data: &[u8]) -> String {
 
 // ── DPAPI password encryption (parity with Electron safeStorage) ──
 
+struct DpapiOutBlob {
+    blob: winapi::um::wincrypt::DATA_BLOB,
+    zeroize_on_drop: bool,
+}
+
+impl DpapiOutBlob {
+    fn new(zeroize_on_drop: bool) -> Self {
+        Self {
+            blob: winapi::um::wincrypt::DATA_BLOB {
+                cbData: 0,
+                pbData: std::ptr::null_mut(),
+            },
+            zeroize_on_drop,
+        }
+    }
+
+    unsafe fn as_bytes(&self) -> &[u8] {
+        if !self.blob.pbData.is_null() && self.blob.cbData > 0 {
+            std::slice::from_raw_parts(self.blob.pbData, self.blob.cbData as usize)
+        } else {
+            &[]
+        }
+    }
+}
+
+impl Drop for DpapiOutBlob {
+    fn drop(&mut self) {
+        if !self.blob.pbData.is_null() {
+            unsafe {
+                if self.zeroize_on_drop && self.blob.cbData > 0 {
+                    std::slice::from_raw_parts_mut(self.blob.pbData, self.blob.cbData as usize)
+                        .zeroize();
+                }
+                winapi::um::winbase::LocalFree(self.blob.pbData as *mut _);
+            }
+        }
+    }
+}
+
 pub(crate) fn dpapi_encrypt(plaintext: &str) -> Result<Vec<u8>, String> {
     dpapi_encrypt_raw(plaintext.as_bytes())
 }
@@ -69,10 +108,7 @@ fn dpapi_encrypt_raw(bytes: &[u8]) -> Result<Vec<u8>, String> {
             cbData: bytes.len() as u32,
             pbData: bytes.as_ptr() as *mut u8,
         };
-        let mut out_blob = DATA_BLOB {
-            cbData: 0,
-            pbData: std::ptr::null_mut(),
-        };
+        let mut out_guard = DpapiOutBlob::new(false);
         if CryptProtectData(
             &mut in_blob,
             std::ptr::null(),
@@ -80,7 +116,7 @@ fn dpapi_encrypt_raw(bytes: &[u8]) -> Result<Vec<u8>, String> {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
+            &mut out_guard.blob,
         ) == 0
         {
             return Err(format!(
@@ -88,15 +124,7 @@ fn dpapi_encrypt_raw(bytes: &[u8]) -> Result<Vec<u8>, String> {
                 std::io::Error::last_os_error()
             ));
         }
-        let out = if !out_blob.pbData.is_null() && out_blob.cbData > 0 {
-            std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
-        } else {
-            Vec::new()
-        };
-        if !out_blob.pbData.is_null() {
-            winapi::um::winbase::LocalFree(out_blob.pbData as *mut _);
-        }
-        Ok(out)
+        Ok(out_guard.as_bytes().to_vec())
     }
 }
 
@@ -108,10 +136,7 @@ fn dpapi_decrypt(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
-        let mut out_blob = DATA_BLOB {
-            cbData: 0,
-            pbData: std::ptr::null_mut(),
-        };
+        let mut out_guard = DpapiOutBlob::new(true);
         if CryptUnprotectData(
             &mut in_blob,
             std::ptr::null_mut(),
@@ -119,7 +144,7 @@ fn dpapi_decrypt(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
+            &mut out_guard.blob,
         ) == 0
         {
             return Err(format!(
@@ -127,16 +152,7 @@ fn dpapi_decrypt(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
                 std::io::Error::last_os_error()
             ));
         }
-        let mut out = Zeroizing::new(Vec::new());
-        if !out_blob.pbData.is_null() && out_blob.cbData > 0 {
-            let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
-            out.extend_from_slice(slice);
-            slice.zeroize();
-        }
-        if !out_blob.pbData.is_null() {
-            winapi::um::winbase::LocalFree(out_blob.pbData as *mut _);
-        }
-        Ok(out)
+        Ok(Zeroizing::new(out_guard.as_bytes().to_vec()))
     }
 }
 

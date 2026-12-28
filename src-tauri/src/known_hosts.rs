@@ -195,15 +195,24 @@ fn known_hosts_lock_path(path: &std::path::Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+struct KnownHostsFileLock(std::fs::File);
+
+impl Drop for KnownHostsFileLock {
+    fn drop(&mut self) {
+        // Release LockFileEx before closing the handle to shrink brief
+        // WouldBlock overlap across processes.
+        let _ = self.0.unlock();
+    }
+}
+
 const KNOWN_HOSTS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const KNOWN_HOSTS_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
-fn lock_known_hosts_file_with_timeout(
+fn lock_known_hosts_file_until(
     file: &std::fs::File,
     lock_path: &std::path::Path,
-    timeout: std::time::Duration,
+    deadline: std::time::Instant,
 ) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + timeout;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),
@@ -228,11 +237,15 @@ fn lock_known_hosts_file_with_timeout(
     }
 }
 
-/// Acquire the OS exclusive lock on the sibling `.lock` file. Callers must hold
-/// `KNOWN_HOSTS_WRITE_LOCK` first so in-process and cross-process locking share
-/// a single acquisition order. The 0-byte `.lock` file is intentionally left on
-/// disk and never unlinked so concurrent processes cannot lock different inodes.
-fn acquire_known_hosts_file_lock(path: &std::path::Path) -> Result<std::fs::File, String> {
+/// Acquire the OS exclusive lock on the sibling `.lock` file up to `deadline`.
+/// Callers must hold `KNOWN_HOSTS_WRITE_LOCK` first so in-process and
+/// cross-process locking share a single acquisition order. The 0-byte `.lock`
+/// file is intentionally left on disk and never unlinked so concurrent
+/// processes cannot lock different inodes.
+fn acquire_known_hosts_file_lock_until(
+    path: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Result<KnownHostsFileLock, String> {
     ensure_known_hosts_dir(path)?;
     let lock_path = known_hosts_lock_path(path);
     let file = std::fs::OpenOptions::new()
@@ -242,18 +255,41 @@ fn acquire_known_hosts_file_lock(path: &std::path::Path) -> Result<std::fs::File
         .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("open known_hosts lock {}: {e}", lock_path.display()))?;
-    lock_known_hosts_file_with_timeout(&file, &lock_path, KNOWN_HOSTS_LOCK_TIMEOUT)?;
-    Ok(file)
+    lock_known_hosts_file_until(&file, &lock_path, deadline)?;
+    Ok(KnownHostsFileLock(file))
+}
+
+#[cfg(test)]
+fn acquire_known_hosts_file_lock(path: &std::path::Path) -> Result<KnownHostsFileLock, String> {
+    acquire_known_hosts_file_lock_until(path, std::time::Instant::now() + KNOWN_HOSTS_LOCK_TIMEOUT)
+}
+
+fn with_known_hosts_locked_until<T, F>(
+    path: &std::path::Path,
+    deadline: std::time::Instant,
+    op: F,
+) -> Result<T, String>
+where
+    F: FnOnce(&mut Value) -> Result<T, String>,
+{
+    let Some(_guard) = KNOWN_HOSTS_WRITE_LOCK.try_lock_until(deadline) else {
+        let lock_path = known_hosts_lock_path(path);
+        return Err(format!(
+            "known_hosts lock {} busy (held in-process)",
+            lock_path.display()
+        ));
+    };
+    let _file_lock = acquire_known_hosts_file_lock_until(path, deadline)?;
+    let mut hosts = load_known_hosts_at(path)?;
+    op(&mut hosts)
 }
 
 fn with_known_hosts_locked<T, F>(path: &std::path::Path, op: F) -> Result<T, String>
 where
     F: FnOnce(&mut Value) -> Result<T, String>,
 {
-    let _guard = KNOWN_HOSTS_WRITE_LOCK.lock();
-    let _file_lock = acquire_known_hosts_file_lock(path)?;
-    let mut hosts = load_known_hosts_at(path)?;
-    op(&mut hosts)
+    let deadline = std::time::Instant::now() + KNOWN_HOSTS_LOCK_TIMEOUT;
+    with_known_hosts_locked_until(path, deadline, op)
 }
 
 /// Atomically check a host key and persist it on genuine first use (TOFU)
@@ -1311,10 +1347,10 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        let err = lock_known_hosts_file_with_timeout(
+        let err = lock_known_hosts_file_until(
             &contender,
             &lock_path,
-            std::time::Duration::from_millis(120),
+            std::time::Instant::now() + std::time::Duration::from_millis(120),
         )
         .unwrap_err();
         let lower = err.to_ascii_lowercase();
@@ -1329,6 +1365,47 @@ mod tests {
 
         drop(contender);
         drop(holder);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_hosts_in_process_lock_respects_shared_deadline_and_returns_busy() {
+        let dir = config_test_dir("known_hosts_inproc_busy");
+        let path = dir.join("known_hosts.json");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = KNOWN_HOSTS_WRITE_LOCK.lock();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("holder thread acquired KNOWN_HOSTS_WRITE_LOCK");
+
+        let start = std::time::Instant::now();
+        let err = with_known_hosts_locked_until(
+            &path,
+            start + std::time::Duration::from_millis(80),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        let lower = err.to_ascii_lowercase();
+        assert!(
+            lower.contains("busy"),
+            "in-process contention should report busy: {err}"
+        );
+        assert!(
+            !lower.contains("timeout") && !lower.contains("timed out"),
+            "in-process contention error must not match retry patterns: {err}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "bounded wait should fail quickly"
+        );
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

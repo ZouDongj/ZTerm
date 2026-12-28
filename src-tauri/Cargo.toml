@@ -23,9 +23,9 @@ russh = { version = "0.60", features = ["aws-lc-rs"] }
 anyhow = "1"
 winapi = { version = "0.3", features = ["bcrypt", "combaseapi", "dpapi", "fileapi", "handleapi", "knownfolders", "minwindef", "processthreadsapi", "securitybaseapi", "shellapi", "shlobj", "sysinfoapi", "winbase", "wincrypt", "wingdi", "winnt", "winreg", "winuser"] }
 arboard = "3"
-# Electron safeStorage compatibility (OSCrypt AES-GCM decryption)
-aes-gcm = "0.10"
-# Enable aes's zeroize feature directly so Aes256Gcm round-keys scrub on drop.
+# Electron safeStorage compatibility (OSCrypt AES-GCM decryption; enable zeroize on
+# both aes-gcm and aes so ephemeral GHASH subkeys and AES round-keys scrub on drop).
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 aes = { version = "0.8", features = ["zeroize"] }
 # Update channel runs on WinHTTP (windows crate) for corporate-proxy parity
 # with browsers: WinINET proxy config (static + PAC) and Negotiate/NTLM SSO.

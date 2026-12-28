@@ -566,22 +566,21 @@ test('Fix 2: TransferManager._escAttr delegates to utils escAttr, handles 0 safe
     assert.equal(openCalls.length, openCallsBefore + 1);
     assert.equal(openCalls.at(-1).args.path, 'C:\\hist0.bin');
 
-    const flushPromises = () => new Promise(resolve => setImmediate(resolve));
     const toastsBefore = vmEnv.toasts.length;
     vmEnv.settle(openCalls.at(-1), { ok: true });
-    await flushPromises();
+    await vmEnv.drain();
     assert.equal(vmEnv.toasts.length, toastsBefore, 'successful open-in-explorer emits no toast');
 
     body.dispatch('click', { target: openBtn });
     vmEnv.settle(vmEnv.of('open-in-explorer').at(-1), { ok: false, error: 'missing' });
-    await flushPromises();
+    await vmEnv.drain();
     assert.equal(vmEnv.toasts.length, toastsBefore + 1);
     assert.equal(vmEnv.toasts.at(-1).isErr, true);
     assert.ok(vmEnv.toasts.at(-1).msg.includes('missing'));
 
     body.dispatch('click', { target: openBtn });
     vmEnv.fail(vmEnv.of('open-in-explorer').at(-1), new Error('ipc boom'));
-    await flushPromises();
+    await vmEnv.drain();
     assert.equal(vmEnv.toasts.length, toastsBefore + 2);
     assert.equal(vmEnv.toasts.at(-1).isErr, true);
     assert.ok(vmEnv.toasts.at(-1).msg.includes('ipc boom'));
