@@ -231,7 +231,14 @@ mod tests {
 
     #[test]
     fn account_dirs_reject_relative_profile_roots() {
-        for bad in [".", "./profile", "relative/roaming", "ZTerm"] {
+        for bad in [
+            ".",
+            "./profile",
+            "relative/roaming",
+            "ZTerm",
+            r"C:relative",
+            r"\rooted",
+        ] {
             let err = account_dirs_from(Some(std::ffi::OsString::from(bad)), None).unwrap_err();
             assert!(
                 err.to_lowercase().contains("account"),

@@ -3,8 +3,8 @@
 use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
 
-fn base64_decode_raw(s: &str) -> Vec<u8> {
-    let mut result = Vec::new();
+fn base64_decode_raw(s: &str) -> Zeroizing<Vec<u8>> {
+    let mut result = Zeroizing::new(Vec::with_capacity((s.len() * 3) / 4 + 3));
     let bytes = s.as_bytes();
     let mut buffer = 0u32;
     let mut bits = 0;
@@ -88,8 +88,14 @@ fn dpapi_encrypt_raw(bytes: &[u8]) -> Result<Vec<u8>, String> {
                 std::io::Error::last_os_error()
             ));
         }
-        let out = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-        winapi::um::winbase::LocalFree(out_blob.pbData as *mut _);
+        let out = if !out_blob.pbData.is_null() && out_blob.cbData > 0 {
+            std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
+        } else {
+            Vec::new()
+        };
+        if !out_blob.pbData.is_null() {
+            winapi::um::winbase::LocalFree(out_blob.pbData as *mut _);
+        }
         Ok(out)
     }
 }
@@ -170,7 +176,7 @@ fn load_oscrypt_key_from(path: &std::path::Path) -> Option<Zeroizing<Vec<u8>>> {
     let content = std::fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&content).ok()?;
     let enc = v.get("os_crypt")?.get("encrypted_key")?.as_str()?;
-    let all = Zeroizing::new(base64_decode_raw(enc));
+    let all = base64_decode_raw(enc);
     // The first 5 bytes are the "DPAPI" marker; the rest is the DPAPI-encrypted AES key
     if all.len() < 6 || &all[..5] != b"DPAPI" {
         return None;
@@ -184,8 +190,9 @@ fn electron_oscrypt_decrypt_with(
     local_state_path: Option<&std::path::Path>,
 ) -> Option<String> {
     let key = load_oscrypt_key_from(local_state_path?)?;
-    let plain = aes_gcm_decrypt_payload(&key, &blob[3..])?;
-    Some(String::from_utf8_lossy(&plain).to_string())
+    let payload = blob.get(3..)?;
+    let plain = aes_gcm_decrypt_payload(&key, payload)?;
+    Some(String::from_utf8_lossy(&plain).into_owned())
 }
 
 // Decrypt a stored password value, accepting three formats:
@@ -203,13 +210,13 @@ fn decrypt_password_value_with_local_state(
     local_state_path: Option<&std::path::Path>,
 ) -> Option<String> {
     if let Some(rest) = value.strip_prefix("dpapi:") {
-        let raw = Zeroizing::new(base64_decode_raw(rest));
+        let raw = base64_decode_raw(rest);
         return dpapi_decrypt(&raw)
             .ok()
-            .map(|plain| String::from_utf8_lossy(&plain).to_string());
+            .map(|plain| String::from_utf8_lossy(&plain).into_owned());
     }
     let rest = value.strip_prefix("tauri:").unwrap_or(value);
-    let bytes = Zeroizing::new(base64_decode_raw(rest));
+    let bytes = base64_decode_raw(rest);
     // Electron OSCrypt format probe: 3-byte version header "v10"/"v11"
     if bytes.len() >= 3 && (&bytes[0..3] == b"v10" || &bytes[0..3] == b"v11") {
         // Try AES-GCM first (Local State key); fall back to header-stripped DPAPI (some implementations/early variants).
@@ -257,7 +264,7 @@ mod tests {
         for c in cases {
             let enc = base64_encode_bytes(c.as_bytes());
             let dec = base64_decode_raw(&enc);
-            assert_eq!(dec, c.as_bytes(), "base64 roundtrip failed");
+            assert_eq!(dec.as_slice(), c.as_bytes(), "base64 roundtrip failed");
         }
     }
 
@@ -274,7 +281,10 @@ mod tests {
         // Legacy tauri:<base64> format compatibility
         let plain = "secret123";
         let enc = format!("tauri:{}", base64_encode_bytes(plain.as_bytes()));
-        assert_eq!(decrypt_password_value(&enc).as_deref(), Some(plain));
+        assert_eq!(
+            decrypt_password_value_with_local_state(&enc, None).as_deref(),
+            Some(plain)
+        );
     }
 
     #[test]
@@ -282,7 +292,10 @@ mod tests {
         // Early Tauri plaintext base64 with no prefix
         let plain = "pw-明文-🔑";
         let enc = base64_encode_bytes(plain.as_bytes());
-        assert_eq!(decrypt_password_value(&enc).as_deref(), Some(plain));
+        assert_eq!(
+            decrypt_password_value_with_local_state(&enc, None).as_deref(),
+            Some(plain)
+        );
     }
 
     fn create_synthetic_local_state(dir: &std::path::Path, key: &[u8; 32]) -> std::path::PathBuf {
@@ -406,8 +419,8 @@ mod tests {
         // Invalid characters are skipped and '=' truncates; must not panic
         assert!(base64_decode_raw("!!!").is_empty());
         assert!(base64_decode_raw("").is_empty());
-        assert_eq!(base64_decode_raw("YWJj"), b"abc");
-        assert_eq!(base64_decode_raw("YWJj=="), b"abc");
+        assert_eq!(base64_decode_raw("YWJj").as_slice(), b"abc");
+        assert_eq!(base64_decode_raw("YWJj==").as_slice(), b"abc");
     }
 
     #[test]

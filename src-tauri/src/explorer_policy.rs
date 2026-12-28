@@ -40,12 +40,14 @@ pub(crate) fn normalize_explorer_path(raw: &str) -> Result<PathBuf, String> {
     for component in components {
         match component {
             Component::Normal(segment) => {
-                // Verbatim (`\\?\C:\...`) disables Path's dot normalization and yields
-                // `.` / `..` as Normal segments; also reject `:` to disallow NTFS ADS suffixes.
+                // Verbatim (`\\?\C:\...`) disables Path's dot normalization and leaves `/`
+                // intact inside a Normal segment; reject embedded separators too alongside `:`
+                // (NTFS ADS) so stripping `\\?\` cannot re-enable `/` traversal.
                 let lossy = segment.to_string_lossy();
-                if lossy == "." || lossy == ".." || lossy.contains(':') {
+                if lossy == "." || lossy == ".." || lossy.contains([':', '/', '\\']) {
                     return Err(
-                        "explorer path cannot contain traversal or stream segments".to_string()
+                        "explorer path cannot contain traversal, separator, or stream segments"
+                            .to_string(),
                     );
                 }
                 normalized.push(segment);
@@ -153,6 +155,10 @@ mod tests {
             r"\\.\PhysicalDrive0",
             r"C:\Users\dev\..\secret.txt",
             r"\\?\C:\Users\dev\..\secret.txt",
+            r"\\?\C:\Users\dev/../secret.txt",
+            r"\\?\C:\Users\dev/..\secret.txt",
+            r"\\?\C:\Users\dev/.\file.txt",
+            r"\\?\C:\Users/dev/file.txt",
             r"\\?\C:\Users\dev\.\file.txt",
             r"C:\Users\dev\file.txt:stream",
             "C:\\Users\\dev\nfile.txt",

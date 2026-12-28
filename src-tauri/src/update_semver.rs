@@ -15,7 +15,7 @@ impl SemVer {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PreId {
+enum PreId {
     Numeric(u64),
     Text(String),
 }

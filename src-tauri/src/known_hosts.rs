@@ -73,6 +73,16 @@ fn load_known_hosts_at(path: &std::path::Path) -> Result<Value, String> {
     Ok(parsed)
 }
 
+fn ensure_known_hosts_dir(path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create known_hosts directory {}: {e}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn save_known_hosts_at(path: &std::path::Path, hosts: &Value) -> Result<(), String> {
     if !hosts.is_object() {
         return Err(format!(
@@ -80,12 +90,7 @@ fn save_known_hosts_at(path: &std::path::Path, hosts: &Value) -> Result<(), Stri
             path.display()
         ));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create known_hosts directory {}: {e}", parent.display()))?;
-        }
-    }
+    ensure_known_hosts_dir(path)?;
     let serialized = serde_json::to_string_pretty(hosts)
         .map_err(|e| format!("serialize known_hosts {}: {e}", path.display()))?;
     // Atomic write: tmp + rename (parity with known-hosts.js)
@@ -195,12 +200,7 @@ fn known_hosts_lock_path(path: &std::path::Path) -> PathBuf {
 /// a single acquisition order. The 0-byte `.lock` file is intentionally left on
 /// disk and never unlinked so concurrent processes cannot lock different inodes.
 fn acquire_known_hosts_file_lock(path: &std::path::Path) -> Result<std::fs::File, String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create known_hosts directory {}: {e}", parent.display()))?;
-        }
-    }
+    ensure_known_hosts_dir(path)?;
     let lock_path = known_hosts_lock_path(path);
     let file = std::fs::OpenOptions::new()
         .read(true)
