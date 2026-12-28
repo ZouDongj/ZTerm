@@ -1,45 +1,23 @@
+// Regression: final persistence failures during update install or window quit
+// must halt the exit, restore controls/prompts, and keep settings + tab saves
+// strictly ordered. Runs the FULL real main.js, settings.js, shortcuts.js, and
+// utils.js stack via loadPersistenceVm (no source slicing).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
+import { loadPersistenceVm, waitUntil, drainMicrotasks } from './helpers/persistence-vm.mjs';
 
-const main = fs.readFileSync(new URL('../src/renderer/main.js', import.meta.url), 'utf8');
-const shortcuts = fs.readFileSync(new URL('../src/renderer/shortcuts.js', import.meta.url), 'utf8');
-const settings = fs.readFileSync(new URL('../src/renderer/settings.js', import.meta.url), 'utf8');
-const save = main.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)?.[0];
-const revealWindow = main.match(/async function _revealWindowForPrompt\(\) \{[\s\S]*?\n\}/)?.[0];
-const beforeQuit = main.match(/async function _handleBeforeQuit\(\) \{[\s\S]*?\n\}/)?.[0];
-const apply = shortcuts.match(/async function _doApplyUpdate\(\) \{[\s\S]*?\n\}/)?.[0];
-const persist = settings.match(/function persistSettings\(\) \{[\s\S]*?\n\}/)?.[0];
-assert.ok(save && revealWindow && beforeQuit && apply, 'exercise the production save, quit, and update functions');
-
-function fixture(invoke) {
-    const calls = [];
-    const errors = [];
-    const descriptions = [];
-    const toasts = [];
-    const sent = [];
-    const confirmations = [];
-    const button = { disabled: false, textContent: '重启并安装' };
-    const context = vm.createContext({
-        console: { error: (...args) => errors.push(args) },
-        TabManager: { _restored: true, tabs: [{ id: 'local-1', type: 'local', name: 'Session' }] },
-        _settingsConfig: {},
-        serializeSplitNode: () => { throw new Error('unexpected split fixture'); },
-        document: { getElementById: id => id === 'btn-update-apply' ? button : null },
-        ipcRenderer: {
-            invoke: (command, payload) => {
-                calls.push(command);
-                return invoke(command, payload);
-            },
-            send: (command, payload) => sent.push({ command, payload }),
-        },
-        _setUpdateDesc: (text, color) => descriptions.push({ text, color }),
-        showToast: (...args) => toasts.push(args),
-        showConfirm: (message, onOk, okText) => confirmations.push({ message, onOk, okText }),
+function fixture(invoke = () => Promise.resolve()) {
+    const vm = loadPersistenceVm({
+        invoke,
+        tabs: [{ id: 'local-1', type: 'local', name: 'Session' }],
+        restored: true,
     });
-    vm.runInContext(`${save}\n${revealWindow}\n${beforeQuit}\n${apply}`, context);
-    return { context, calls, errors, descriptions, toasts, sent, confirmations, button };
+    return {
+        ...vm,
+        get button() { return vm.elements.btnUpdateApply; },
+        get updateDesc() { return vm.elements.updateDesc; },
+        commandNames: () => vm.calls.map(c => c.command),
+    };
 }
 
 test('saveConfig rejects to a waiting caller and logs the actual failure', async () => {
@@ -53,12 +31,12 @@ test('failed final save stops installation and restores update controls', async 
     const f = fixture(command => command === 'save-last-tabs'
         ? Promise.reject(new Error('synthetic disk full')) : Promise.resolve());
     await f.context._doApplyUpdate();
-    assert.deepEqual(f.calls, ['save-last-tabs']);
+    assert.deepEqual(f.commandNames(), ['save-appearance', 'save-terminal-settings', 'save-last-tabs']);
     assert.equal(f.button.disabled, false);
     assert.equal(f.button.textContent, '重启并安装');
-    assert.match(f.descriptions.at(-1).text, /保存/);
-    assert.match(f.descriptions.at(-1).text, /synthetic disk full/);
-    assert.ok(!f.toasts.some(([text]) => text.includes('正在退出并启动安装')));
+    assert.match(f.updateDesc.textContent, /保存/);
+    assert.match(f.updateDesc.textContent, /synthetic disk full/);
+    assert.ok(!f.toasts.some(t => t.message.includes('正在退出并启动安装')));
 });
 
 test('installation waits for the final save and still starts after success', async () => {
@@ -66,12 +44,13 @@ test('installation waits for the final save and still starts after success', asy
     const pendingSave = new Promise(resolve => { release = resolve; });
     const f = fixture(command => command === 'save-last-tabs' ? pendingSave : Promise.resolve());
     const updating = f.context._doApplyUpdate();
-    assert.deepEqual(f.calls, ['save-last-tabs']);
+    await waitUntil(() => f.commandNames().includes('save-last-tabs'), 'final save-last-tabs started');
+    assert.deepEqual(f.commandNames(), ['save-appearance', 'save-terminal-settings', 'save-last-tabs']);
     assert.equal(f.button.disabled, true);
-    assert.ok(!f.toasts.some(([text]) => text.includes('正在退出并启动安装')));
+    assert.ok(!f.toasts.some(t => t.message.includes('正在退出并启动安装')));
     release();
     await updating;
-    assert.deepEqual(f.calls, ['save-last-tabs', 'apply-update']);
+    assert.deepEqual(f.commandNames(), ['save-appearance', 'save-terminal-settings', 'save-last-tabs', 'apply-update']);
     assert.equal(f.button.disabled, true, 'successful install owns process exit');
 });
 
@@ -82,22 +61,25 @@ test('retry after save failure persists again before installing', async () => {
     await f.context._doApplyUpdate();
     fails = false;
     await f.context._doApplyUpdate();
-    assert.deepEqual(f.calls, ['save-last-tabs', 'save-last-tabs', 'apply-update']);
+    assert.deepEqual(f.commandNames(), [
+        'save-appearance', 'save-terminal-settings', 'save-last-tabs',
+        'save-appearance', 'save-terminal-settings', 'save-last-tabs', 'apply-update',
+    ]);
 });
 
 test('installer failure after a successful save retains its distinct message', async () => {
     const f = fixture(command => command === 'apply-update'
         ? Promise.reject(new Error('elevation prompt declined')) : Promise.resolve());
     await f.context._doApplyUpdate();
-    assert.deepEqual(f.calls, ['save-last-tabs', 'apply-update']);
+    assert.deepEqual(f.commandNames(), ['save-appearance', 'save-terminal-settings', 'save-last-tabs', 'apply-update']);
     assert.equal(f.button.disabled, false);
-    assert.equal(f.descriptions.at(-1).text, '已取消管理员授权，更新未安装');
+    assert.equal(f.updateDesc.textContent, '已取消管理员授权，更新未安装');
 });
 
 test('fire-and-forget saves remain handled while preserving the rejection for awaiters', async () => {
     const f = fixture(() => Promise.reject(new Error('background save failure')));
     f.context.saveConfig();
-    await new Promise(resolve => setImmediate(resolve));
+    await waitUntil(() => f.errors.length === 1, 'fire-and-forget saveConfig logs failure');
     assert.equal(f.errors.length, 1);
 });
 
@@ -110,38 +92,36 @@ test('update waits for queued settings and saves the latest snapshot before exit
         if (command === 'save-terminal-settings') terminalValues.push(payload.scrollback);
         return Promise.resolve();
     });
-    assert.ok(persist);
-    vm.runInContext(persist, f.context);
     f.context._settingsConfig.scrollback = 10000;
     const prior = f.context.persistSettings();
     f.context._settingsConfig.scrollback = 20000;
     const updating = f.context._doApplyUpdate();
     try {
-        await new Promise(resolve => setImmediate(resolve));
-        assert.deepEqual(f.calls, ['save-appearance'], 'installation must wait for the settings queue');
+        await waitUntil(() => f.commandNames().includes('save-appearance'), 'queued save-appearance dispatched');
+        await drainMicrotasks();
+        assert.deepEqual(f.commandNames(), ['save-appearance'], 'installation must wait for the settings queue');
     } finally {
         release();
         await prior;
         await updating;
     }
     assert.deepEqual(terminalValues, [10000, 20000]);
-    assert.deepEqual(f.calls.slice(-2), ['save-last-tabs', 'apply-update']);
+    assert.deepEqual(f.commandNames().slice(-2), ['save-last-tabs', 'apply-update']);
 });
 
 test('a failed final settings snapshot blocks update before saving tabs or installing', async () => {
     const f = fixture(command => command === 'save-terminal-settings'
         ? Promise.reject(new Error('synthetic settings write failure')) : Promise.resolve());
-    vm.runInContext(persist, f.context);
     await f.context._doApplyUpdate();
-    assert.deepEqual(f.calls, ['save-appearance', 'save-terminal-settings']);
+    assert.deepEqual(f.commandNames(), ['save-appearance', 'save-terminal-settings']);
     assert.equal(f.button.disabled, false);
-    assert.match(f.descriptions.at(-1).text, /synthetic settings write failure/);
+    assert.match(f.updateDesc.textContent, /synthetic settings write failure/);
 });
 
 test('successful ordinary quit saves once and sends quit-ready', async () => {
     const f = fixture(() => Promise.resolve());
     await f.context._handleBeforeQuit();
-    assert.deepEqual(f.calls, ['save-last-tabs']);
+    assert.deepEqual(f.commandNames(), ['save-last-tabs']);
     assert.deepEqual(f.sent.map(call => call.command), ['quit-ready']);
     assert.deepEqual(f.confirmations, []);
 });
@@ -151,17 +131,17 @@ test('failed ordinary-quit save cancels quit, shows an actionable error, and per
     const f = fixture(command => command === 'save-last-tabs' && fails
         ? Promise.reject(new Error('synthetic quit save failure')) : Promise.resolve());
     await f.context._handleBeforeQuit();
-    assert.deepEqual(f.calls, ['save-last-tabs', 'cancel-quit', 'reveal-window-for-prompt']);
+    assert.deepEqual(f.commandNames(), ['save-last-tabs', 'cancel-quit', 'reveal-window-for-prompt']);
     assert.deepEqual(f.sent, [], 'a failed save must never send quit-ready');
-    assert.match(f.toasts.at(-1)[0], /已取消退出/);
-    assert.match(f.toasts.at(-1)[0], /写入权限和可用空间/);
-    assert.match(f.toasts.at(-1)[0], /synthetic quit save failure/);
+    assert.match(f.toasts.at(-1).message, /已取消退出/);
+    assert.match(f.toasts.at(-1).message, /写入权限和可用空间/);
+    assert.match(f.toasts.at(-1).message, /synthetic quit save failure/);
     assert.equal(f.confirmations.length, 1);
     assert.match(f.confirmations[0].message, /修复问题后重试/);
 
     fails = false;
     await f.context._handleBeforeQuit();
-    assert.deepEqual(f.calls, ['save-last-tabs', 'cancel-quit', 'reveal-window-for-prompt', 'save-last-tabs']);
+    assert.deepEqual(f.commandNames(), ['save-last-tabs', 'cancel-quit', 'reveal-window-for-prompt', 'save-last-tabs']);
     assert.deepEqual(f.sent.map(call => call.command), ['quit-ready']);
 });
 
@@ -172,7 +152,8 @@ test('only the deliberate discard action can quit after a failed final save', as
     assert.deepEqual(f.sent, []);
     assert.equal(f.confirmations[0].okText, '放弃未保存状态并退出');
 
-    f.confirmations[0].onOk();
+    // Click the real #confirm-ok button wired by utils.js showConfirm.
+    f.elements.confirmOk.click();
     assert.deepEqual(f.sent.map(call => call.command), ['quit-ready']);
-    assert.deepEqual(f.calls, ['save-last-tabs', 'cancel-quit', 'reveal-window-for-prompt'], 'discard must not retry the save');
+    assert.deepEqual(f.commandNames(), ['save-last-tabs', 'cancel-quit', 'reveal-window-for-prompt'], 'discard must not retry the save');
 });

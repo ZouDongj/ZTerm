@@ -1,17 +1,22 @@
 // Real migration, output capture and serialization paths with synthetic sessions.
+// Runs the FULL renderer stack + full tab-serialize.js, restore-content.js,
+// and main.js (no source slicing).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import vm from 'node:vm';
-import { loadVm, wiredTab, wiredSplitTab } from './helpers/renderer-vm.mjs';
+import {
+    loadRendererPersistenceVm,
+    wiredTab,
+    wiredSplitTab,
+    waitUntil,
+    drainMicrotasks,
+} from './helpers/persistence-vm.mjs';
 
 const require = createRequire(import.meta.url);
 const { serializeSplitNode, deserializeSplitNode } = require('../src/renderer/tab-serialize.js');
-const source = file => readFileSync(new URL('../src/renderer/' + file, import.meta.url), 'utf8');
 
 test('a local pane moved through an SSH container restores as local', () => {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const ssh = wiredTab(ctx, 'ssh-root', 'ssh_1', '', {
         type: 'ssh', host: 'synthetic.example', port: 2222, user: 'synthetic', sshProfileId: 'synthetic-profile',
     });
@@ -33,7 +38,7 @@ test('a local pane moved through an SSH container restores as local', () => {
 });
 
 test('an SSH pane keeps its own connection and credential through another SSH container', () => {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const container = wiredTab(ctx, 'container', 'ssh_container', '', {
         type: 'ssh', host: 'container.example', port: 22, user: 'container-user',
         sshProfileId: 'container-profile', _credId: 'container-credential',
@@ -63,7 +68,7 @@ function collapseCredentialFixture(route, survivorType, {
     survivorCredential = 'survivor-credential',
     preserveContainerCredential = false,
 } = {}) {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const { tab, p1, p2 } = wiredSplitTab(ctx, 'container', 'ssh_departing', '', 'ssh_survivor', '', {
         type: 'ssh', host: 'container.example', port: 22, user: 'container-user',
         sshProfileId: 'container-profile', _credId: 'container-credential',
@@ -166,7 +171,7 @@ test('extract-collapse onto a local survivor preserves a credential still used b
 });
 
 test('a manually renamed source keeps priority after move, save, restore and extract', async () => {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const sourceTab = wiredTab(ctx, 'source', 'local_1');
     sourceTab.name = 'Manual';
     sourceTab._customName = true;
@@ -190,7 +195,7 @@ test('a manually renamed source keeps priority after move, save, restore and ext
 });
 
 test('a moved split pane carries its own manual name rather than a container rename', () => {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const { tab, p2 } = wiredSplitTab(ctx, 'source', 'local_1', '', 'local_2', '');
     tab.name = 'Container label';
     tab._customName = true;
@@ -207,7 +212,7 @@ test('a moved split pane carries its own manual name rather than a container ren
 });
 
 test('an unrenamed pane does not inherit its source container name lock', () => {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const { tab, p2 } = wiredSplitTab(ctx, 'source', 'local_1', '', 'local_2', '');
     tab.name = 'Container label';
     tab._customName = true;
@@ -221,7 +226,6 @@ test('an unrenamed pane does not inherit its source container name lock', () => 
 });
 
 async function capturedSplit(ctx, { firstAlternate = false } = {}) {
-    vm.runInContext(source('restore-content.js'), ctx);
     ctx._settingsConfig.restoreLocalContent = true;
     ctx.applyHighlight = data => data;
     const tab = wiredTab(ctx, 'source', 'local_1');
@@ -235,9 +239,6 @@ async function capturedSplit(ctx, { firstAlternate = false } = {}) {
 }
 
 async function saveTabs(ctx) {
-    ctx.serializeSplitNode = serializeSplitNode;
-    const main = source('main.js');
-    vm.runInContext(main.slice(main.indexOf('function saveConfig()'), main.indexOf('setInterval(() => { saveConfig(); }')), ctx);
     ctx.TabManager._restored = true;
     ctx._settingsConfig.restoreLocalContent = true;
     let persisted;
@@ -250,7 +251,7 @@ async function saveTabs(ctx) {
 }
 
 test('extract-collapse does not persist the extracted session history on the survivor', async () => {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const { tab, p1, p2 } = await capturedSplit(ctx);
     const liveTerm = p1.term;
     const liveLine = liveTerm.buffer.active.getLine(0).translateToString();
@@ -268,7 +269,7 @@ test('extract-collapse does not persist the extracted session history on the sur
 });
 
 test('move-collapse does not persist the moved session history on the survivor', async () => {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const { tab, p1, p2 } = await capturedSplit(ctx);
     const liveTerm = p1.term;
     const liveLine = liveTerm.buffer.active.getLine(0).translateToString();
@@ -300,7 +301,7 @@ for (const route of ['extract', 'move', 'close']) {
     };
 
     test(`${route}-collapse resumes the normal survivor capture after the original session entered alternate screen`, async () => {
-        const ctx = loadVm();
+        const ctx = loadRendererPersistenceVm();
         const { tab, p1 } = await capturedSplit(ctx, { firstAlternate: true });
         collapse(ctx, tab, p1);
         ctx.__emit('pty-output', { tabId: 'local_2', data: 'B NORMAL OUTPUT\r\n' });
@@ -309,7 +310,7 @@ for (const route of ['extract', 'move', 'close']) {
     });
 
     test(`${route}-collapse does not capture a survivor TUI that entered alternate screen while split`, async () => {
-        const ctx = loadVm();
+        const ctx = loadRendererPersistenceVm();
         const { tab, p1 } = await capturedSplit(ctx);
         ctx.__emit('pty-output', { tabId: 'local_2', data: '\x1b[?1049hB TUI START' });
         collapse(ctx, tab, p1);
@@ -324,7 +325,7 @@ for (const route of ['extract', 'move', 'close']) {
 }
 
 test('the extracted session keeps its alternate-screen gate until its own exit', async () => {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const { tab, p1 } = await capturedSplit(ctx, { firstAlternate: true });
     ctx.TabManager._extractPaneToTab(tab.id, p1.id);
     const extracted = ctx.TabManager.tabs.find(candidate => candidate.tabId === 'local_1');
@@ -336,7 +337,7 @@ test('the extracted session keeps its alternate-screen gate until its own exit',
 });
 
 test('a terminal moved into another split retains its alternate-screen gate on extraction', async () => {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const { tab, p1 } = await capturedSplit(ctx, { firstAlternate: true });
     const target = wiredTab(ctx, 'target', 'local_target');
     ctx.TabManager._focusPane(tab, p1.id);
@@ -349,8 +350,7 @@ test('a terminal moved into another split retains its alternate-screen gate on e
 });
 
 async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate = false, handshakeFailure = false }) {
-    const ctx = loadVm();
-    vm.runInContext(source('restore-content.js'), ctx);
+    const ctx = loadRendererPersistenceVm();
     ctx._settingsConfig.restoreLocalContent = true;
     ctx.applyHighlight = data => data;
     ctx.TabManager.sshProfiles = [{ id: 'synthetic-profile', host: 'synthetic.example', port: 22, username: 'synthetic', clearOnConnect }];
@@ -379,8 +379,7 @@ async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate =
     else ctx.TabManager.reconnectTab(tab.id);
     assert.equal(owner.term, clearOnConnect ? null : oldTerm);
     ctx.__tq.advance(500);
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(connects.length, 1);
+    await waitUntil(() => connects.length === 1, 'initial ssh-connect dispatched');
     let attemptId = owner._pendingAttempt;
     assert.equal(connects[0].payload.attemptId, attemptId);
     let backendId = 'ssh_new';
@@ -389,10 +388,9 @@ async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate =
     if (handshakeFailure) {
         ctx.__emit('ssh-error', { tabId: backendId, attemptId, error: 'handshake timeout' });
         connect.resolve({ cancelled: true });
-        await new Promise(resolve => setImmediate(resolve));
+        await drainMicrotasks();
         ctx.__tq.advance(2000);
-        await new Promise(resolve => setImmediate(resolve));
-        assert.equal(connects.length, 2);
+        await waitUntil(() => connects.length === 2, 'retry ssh-connect dispatched');
         connect = connects[1];
         attemptId = owner._pendingAttempt;
         assert.equal(connect.payload.attemptId, attemptId);
@@ -404,8 +402,7 @@ async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate =
     }
     ctx.__emit('ssh-connected', { tabId: backendId, attemptId });
     connect.resolve({ tabId: backendId });
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(owner.tabId, backendId);
+    await waitUntil(() => owner.tabId === backendId, 'owner adopted new backendId');
     if (clearOnConnect) assert.notEqual(owner.term, oldTerm);
     else assert.equal(owner.term, oldTerm);
     if (sibling) ctx.TabManager._extractPaneToTab(tab.id, sibling.id);

@@ -5,41 +5,26 @@
 // (2) gate the persisted terminal `content` on the opt-in
 // 'restoreLocalContent' setting (default off) — the captured scrollback used
 // to hit config.json every 15s even with the switch off, while the replay
-// side alone checked the setting. The REAL saveConfig (main.js) is extracted
-// so the test tracks the implementation instead of a copied stub.
+// side alone checked the setting. Loads the REAL main.js / restore-content.js /
+// tab-serialize.js stack in a VM instead of slicing function bodies.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
-
-const mainSrc = fs.readFileSync(new URL('../src/renderer/main.js', import.meta.url), 'utf8');
-
-const saveSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/);
-assert.ok(saveSrc, 'saveConfig source found in main.js');
+import { loadPersistenceVm } from './helpers/persistence-vm.mjs';
 
 function fixture(tabs, settingsConfig = {}) {
-    const invokes = [];
-    const context = {
-        console,
-        // _restored: the profiles restore has completed (the normal state by
-        // the time any save fires); the pre-restore guard has its own test.
-        TabManager: { tabs, _restored: true },
-        _settingsConfig: settingsConfig,
-        serializeSplitNode: () => ({ serialized: true }),
-        ipcRenderer: { invoke: async (cmd, payload) => { invokes.push({ cmd, payload }); } },
-    };
-    context.window = context;
-    vm.createContext(context);
-    vm.runInContext(saveSrc[0], context);
-    return { context, invokes };
+    return loadPersistenceVm({
+        tabs,
+        restored: true,
+        initialSettings: settingsConfig,
+    });
 }
 
 async function savedEntries(tabs, settingsConfig) {
     const f = fixture(tabs, settingsConfig);
     await f.context.saveConfig();
-    assert.equal(f.invokes.length, 1, 'saveConfig issues exactly one invoke');
-    assert.equal(f.invokes[0].cmd, 'save-last-tabs');
-    return f.invokes[0].payload;
+    assert.equal(f.calls.length, 1, 'saveConfig issues exactly one invoke');
+    assert.equal(f.calls[0].command, 'save-last-tabs');
+    return f.calls[0].payload;
 }
 
 test('a manually renamed tab persists customName: true', async () => {
@@ -60,11 +45,17 @@ test('a renamed split tab persists customName: true', async () => {
     const tabs = [{
         id: 't1', name: 'pair-prog', type: 'local', command: 'powershell.exe', args: [],
         _customName: true,
-        splitRoot: { orientation: 'h', children: [{ id: 'p1' }, { id: 'p2' }], ratios: [0.5, 0.5] },
+        splitRoot: {
+            orientation: 'h',
+            children: [{ id: 'p1', name: 'left', type: 'local' }, { id: 'p2', name: 'right', type: 'local' }],
+            ratios: [0.5, 0.5],
+        },
     }];
     const entries = await savedEntries(tabs);
     assert.equal(entries[0].customName, true);
-    assert.deepEqual(entries[0].splitRoot, { serialized: true }, 'split tree still serialized');
+    assert.equal(entries[0].splitRoot.orientation, 'h', 'split tree still serialized');
+    assert.equal(entries[0].splitRoot.children.length, 2, 'both split leaves serialized');
+    assert.deepEqual(Array.from(entries[0].splitRoot.ratios), [0.5, 0.5]);
 });
 
 test('(guard) settings tabs are still excluded from the payload', async () => {
@@ -94,7 +85,11 @@ test('captured scrollback is persisted when restoreLocalContent is on', async ()
 test('(guard) split tabs never persist content, even with the setting on', async () => {
     const tabs = [{
         id: 't1', name: 'split', type: 'local', command: 'powershell.exe', args: [], _contentBuffer: 'pane output',
-        splitRoot: { orientation: 'h', children: [{ id: 'p1' }, { id: 'p2' }], ratios: [0.5, 0.5] },
+        splitRoot: {
+            orientation: 'h',
+            children: [{ id: 'p1', name: 'left', type: 'local' }, { id: 'p2', name: 'right', type: 'local' }],
+            ratios: [0.5, 0.5],
+        },
     }];
     const entries = await savedEntries(tabs, { restoreLocalContent: true });
     assert.equal(entries[0].content, '');
@@ -107,5 +102,5 @@ test('(guard) before the profiles restore completes, saveConfig persists nothing
     const f = fixture([{ id: 't1', name: 'shell', type: 'local', command: 'powershell.exe', args: [] }]);
     f.context.TabManager._restored = false;
     await f.context.saveConfig();
-    assert.equal(f.invokes.length, 0, 'no save-last-tabs may be issued pre-restore');
+    assert.equal(f.calls.length, 0, 'no save-last-tabs may be issued pre-restore');
 });
