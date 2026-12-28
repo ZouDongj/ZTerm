@@ -9,7 +9,7 @@ import {
     wiredTab,
     wiredSplitTab,
     waitUntil,
-    drainMicrotasks,
+    drain,
 } from './helpers/persistence-vm.mjs';
 
 const require = createRequire(import.meta.url);
@@ -389,7 +389,7 @@ async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate =
     if (handshakeFailure) {
         ctx.__emit('ssh-error', { tabId: backendId, attemptId, error: 'handshake timeout' });
         connect.resolve({ cancelled: true });
-        await drainMicrotasks();
+        await drain();
         ctx.__tq.advance(2000);
         await waitUntil(() => connects.length >= 2, 'retry ssh-connect dispatched');
         assert.equal(connects.length, 2);
@@ -404,7 +404,8 @@ async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate =
     }
     ctx.__emit('ssh-connected', { tabId: backendId, attemptId });
     connect.resolve({ tabId: backendId });
-    await waitUntil(() => owner.tabId === backendId, 'owner adopted new backendId');
+    await waitUntil(() => ctx.sshAttempts.finalState(attemptId) === 'ok', 'ssh-connect RPC settled');
+    assert.equal(owner.tabId, backendId);
     if (clearOnConnect) assert.notEqual(owner.term, oldTerm);
     else assert.equal(owner.term, oldTerm);
     if (sibling) ctx.TabManager._extractPaneToTab(tab.id, sibling.id);

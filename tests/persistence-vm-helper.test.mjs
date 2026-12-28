@@ -8,6 +8,7 @@ import {
     realEscHtml,
     realEscAttr,
     waitUntil,
+    drain,
 } from './helpers/persistence-vm.mjs';
 
 test('waitUntil throws a clear diagnostic Error with label on timeout', async () => {
@@ -115,4 +116,31 @@ test('loadPersistenceVm wires real resetSaveConfigCache to invalidate saveConfig
     vm.context.resetSaveConfigCache();
     await vm.context.saveConfig();
     assert.equal(vm.calls.length, 2);
+});
+
+test('drain flushes deep microtask chains across macrotask boundaries', async () => {
+    let p = Promise.resolve();
+    let settled = false;
+    for (let i = 0; i < 40; i++) p = p.then(() => {});
+    p.then(() => { settled = true; });
+    await drain();
+    assert.equal(settled, true);
+});
+
+test('loadPersistenceVm executes real split-layout.js getAllPanes on split tabs', async () => {
+    const paneTerm = { options: {} };
+    const vm = loadPersistenceVm({
+        tabs: [{
+            id: 'split-1',
+            type: 'local',
+            splitRoot: {
+                orientation: 'h',
+                ratios: [0.5, 0.5],
+                children: [{ id: 'p1', term: paneTerm }, { id: 'p2', term: null }],
+            },
+        }],
+        inputs: { 'set-font-size': '18' },
+    });
+    await vm.context.saveAppearance();
+    assert.equal(paneTerm.options.fontSize, 18);
 });

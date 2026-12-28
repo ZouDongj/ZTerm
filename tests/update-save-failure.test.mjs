@@ -4,7 +4,7 @@
 // utils.js stack via loadPersistenceVm (no source slicing).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadPersistenceVm, waitUntil, drainMicrotasks } from './helpers/persistence-vm.mjs';
+import { loadPersistenceVm, waitUntil, drain } from './helpers/persistence-vm.mjs';
 
 function fixture(invoke = () => Promise.resolve()) {
     const vm = loadPersistenceVm({
@@ -98,7 +98,7 @@ test('update waits for queued settings and saves the latest snapshot before exit
     const updating = f.context._doApplyUpdate();
     try {
         await waitUntil(() => f.commandNames().includes('save-appearance'), 'queued save-appearance dispatched');
-        await drainMicrotasks();
+        await drain();
         assert.deepEqual(f.commandNames(), ['save-appearance'], 'installation must wait for the settings queue');
     } finally {
         release();

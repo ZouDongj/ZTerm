@@ -104,11 +104,16 @@ export async function waitUntil(predicate, label, options) {
     }
 }
 
-// Deterministic microtask turn drainer (no wall-clock timers).
-export async function drainMicrotasks(turns = 16) {
-    for (let i = 0; i < turns; i++) {
-        await Promise.resolve();
-    }
+// Full macrotask+microtask drainer (two setImmediate hops; each lets the
+// entire pending microtask queue flush without arbitrary hop limits).
+export function drain() {
+    return new Promise(resolve => setImmediate(resolve))
+        .then(() => new Promise(resolve => setImmediate(resolve)));
+}
+
+// Backward-compatible alias backed by full macrotask+microtask draining.
+export function drainMicrotasks() {
+    return drain();
 }
 
 // ── Fake DOM ────────────────────────────────────────────────────────────────

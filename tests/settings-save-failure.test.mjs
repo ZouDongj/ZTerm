@@ -4,7 +4,7 @@
 // settings.js / state.js / utils.js stack via loadPersistenceVm.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadPersistenceVm, waitUntil, drainMicrotasks } from './helpers/persistence-vm.mjs';
+import { loadPersistenceVm, waitUntil, drain } from './helpers/persistence-vm.mjs';
 
 function fixture(invoke = () => Promise.resolve()) {
     return loadPersistenceVm({
@@ -87,7 +87,7 @@ test('overlapping snapshots cannot let an older terminal save overwrite the late
     let bFinished = false;
     savingB.then(() => { bFinished = true; });
     releaseB();
-    await drainMicrotasks();
+    await drain();
     const bFinishedBeforeA = bFinished;
     releaseA();
     await Promise.all([savingA, savingB]);
@@ -115,7 +115,7 @@ test('a failed snapshot rejects only its caller and does not stall the next queu
     f.context._settingsConfig = { ...f.context._settingsConfig, fontSize: 18, scrollback: 20000 };
     const savingB = f.context.persistSettings();
     await waitUntil(() => f.calls.length >= 1, 'first snapshot save-appearance dispatched');
-    await drainMicrotasks();
+    await drain();
     const callsBeforeFailure = f.calls.map(call => call.command);
     rejectA(new Error('synthetic first snapshot failure'));
     await Promise.all([failedA, savingB]);

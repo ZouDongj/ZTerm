@@ -53,13 +53,11 @@ test('SHORTCUT_ACTIONS 提供 toggle-statusbar 处理器（翻转 + toast）', a
     assert.match(vm.toasts[0].message, /状态栏已隐藏/);
     assert.equal(vm.calls.filter(c => c.command === 'save-appearance').at(-1)?.payload.showStatusbar, false);
 
-    // Second invocation (via real Ctrl+Shift+B keydown when bound to default): hidden → visible.
-    if (vm.DEFAULT_SHORTCUTS['toggle-statusbar'] === 'Ctrl+Shift+B') {
-        const ev = vm.dispatchKeydown({ ctrlKey: true, shiftKey: true, code: 'KeyB', key: 'B' });
-        assert.equal(ev.defaultPrevented, true);
-    } else {
-        vm.SHORTCUT_ACTIONS['toggle-statusbar']();
-    }
+    // Second invocation (via real Ctrl+Shift+B keydown): hidden → visible.
+    assert.equal(vm.DEFAULT_SHORTCUTS['toggle-statusbar'], 'Ctrl+Shift+B',
+        'default toggle-statusbar binding changed; update keydown test');
+    const ev = vm.dispatchKeydown({ ctrlKey: true, shiftKey: true, code: 'KeyB', key: 'B' });
+    assert.equal(ev.defaultPrevented, true);
     assert.equal(vm.doc.body.classList.contains('hide-statusbar'), false);
     assert.equal(vm.context._settingsConfig.showStatusbar, true);
     assert.equal(vm.toasts.length, 2);

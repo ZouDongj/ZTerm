@@ -1,7 +1,17 @@
-// Full-script VM harnesses for persistence, settings, statusbar, shortcuts,
-// and update-card tests. Loads the REAL production renderer scripts in
-// renderer.html order (no regex/indexOf slicing) with deterministic DOM,
-// timer, and IPC boundaries.
+// Shared VM harnesses for persistence, settings, statusbar, shortcuts, and
+// update-card tests. Modelled on tests/helpers/renderer-vm.mjs (kept separate:
+// renderer-vm.mjs owns the terminal/xterm/tabs/ipc stack with stubbed settings
+// and main globals; loading full state/settings/shortcuts/main top-level DOM
+// and IPC listeners here keeps those 69+ terminal tests isolated from unrelated
+// persistence/settings globals).
+//
+// - loadPersistenceVm: loads the REAL state/settings/shortcuts/main scripts
+//   (plus real utils/split-layout/tab-serialize/restore-content/update-utils
+//   and sftp-transfer-guard) in exact src/renderer.html script order.
+// - loadRendererPersistenceVm: starts from renderer-vm.mjs (which loads
+//   tabs.js, terminal.js, ipc.js, etc.) and then loads tab-serialize.js,
+//   restore-content.js, and main.js on top so migration + saveConfig paths run
+//   on real production code without slicing.
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -15,6 +25,7 @@ import {
     realEscHtml,
     realEscAttr,
     waitUntil,
+    drain,
     drainMicrotasks,
 } from './renderer-vm.mjs';
 
@@ -22,6 +33,7 @@ export {
     realEscHtml,
     realEscAttr,
     waitUntil,
+    drain,
     drainMicrotasks,
     wiredTab,
     wiredSplitTab,
@@ -38,6 +50,7 @@ const PERSISTENCE_SCRIPTS = [
     'icons.js',
     'utils.js',
     'state.js',
+    'split-layout.js',
     'shortcut-utils.js',
     'sftp-transfer-guard.js',
     'update-utils.js',
@@ -155,10 +168,6 @@ function createFakeDom(inputs = {}) {
         const styleProps = new Map();
         const listeners = new Map();
         let _innerHTML = '';
-        let _value = '';
-        let _valueTouched = false;
-        let _selectedIndex = -1;
-        let _text;
 
         const style = {
             _props: styleProps,
@@ -180,6 +189,7 @@ function createFakeDom(inputs = {}) {
             parentElement: null,
             className: '',
             id: '',
+            value: '',
             textContent: '',
             disabled: false,
             offsetParent: {},
@@ -190,12 +200,6 @@ function createFakeDom(inputs = {}) {
                 if (_innerHTML === '') {
                     for (const c of this.children) c.parentElement = null;
                     this.children.length = 0;
-                    if (upperTag === 'SELECT') {
-                        this.options.length = 0;
-                        _value = '';
-                        _valueTouched = false;
-                        _selectedIndex = -1;
-                    }
                 }
             },
             setAttribute(k, v) {
@@ -223,15 +227,6 @@ function createFakeDom(inputs = {}) {
                 }
                 c.parentElement = this;
                 this.children.push(c);
-                if (upperTag === 'SELECT') {
-                    c.index = this.options.length;
-                    this.options.push(c);
-                    if (this.options.length === 1 && !_valueTouched) {
-                        _value = String(c.value ?? '');
-                        _selectedIndex = 0;
-                        c.selected = true;
-                    }
-                }
                 return c;
             },
             prepend(c) {
@@ -336,38 +331,6 @@ function createFakeDom(inputs = {}) {
             contains: (c) => classSet(el.className).has(c),
         };
 
-        if (upperTag === 'SELECT') {
-            el.options = [];
-            Object.defineProperty(el, 'value', {
-                get() { return _value; },
-                set(v) {
-                    _value = v === undefined || v === null ? '' : String(v);
-                    _valueTouched = true;
-                    const idx = el.options.findIndex(o => String(o.value ?? '') === _value);
-                    _selectedIndex = idx;
-                    el.options.forEach((o, i) => { o.selected = i === idx; });
-                },
-            });
-            Object.defineProperty(el, 'selectedIndex', {
-                get() { return _selectedIndex; },
-                set(idx) {
-                    _selectedIndex = idx;
-                    if (idx >= 0 && idx < el.options.length) {
-                        _value = String(el.options[idx].value ?? '');
-                        _valueTouched = true;
-                    }
-                    el.options.forEach((o, i) => { o.selected = i === idx; });
-                },
-            });
-        } else if (upperTag === 'OPTION') {
-            el.value = '';
-            el.selected = false;
-            Object.defineProperty(el, 'text', {
-                get() { return _text !== undefined ? _text : el.textContent; },
-                set(v) { _text = String(v); el.textContent = String(v); },
-            });
-        }
-
         Object.assign(el, over);
         return el;
     };
@@ -471,10 +434,7 @@ export function loadPersistenceVm({
     tabs = [],
     closingTabs = new Set(),
     restored = true,
-    profiles = [],
-    sshProfiles = [],
     inputs = {},
-    autoBoot = false,
 } = {}) {
     const tq = new TimerQueue();
     const intervals = new Map();
@@ -483,9 +443,7 @@ export function loadPersistenceVm({
     const sent = [];
     const toasts = [];
     const confirmations = [];
-    const descriptions = [];
     const errors = [];
-    const warnings = [];
     const ipcHandlers = new Map();
     const windowListeners = new Map();
 
@@ -499,14 +457,11 @@ export function loadPersistenceVm({
         }
     };
 
-    // Boot-time invoke holds get-data-dir-info pending unless autoBoot is true
-    // so main.js's startup IIFE does not overwrite test-staged _settingsConfig
-    // or TabManager.tabs after load.
+    // Boot-time invoke holds get-data-dir-info pending so main.js's startup IIFE
+    // does not overwrite test-staged _settingsConfig or TabManager.tabs after load.
     let activeInvoke = (command, payload) => {
-        if (!autoBoot) {
-            if (command === 'renderer-ready') return Promise.resolve();
-            if (command === 'get-data-dir-info') return new Promise(() => {});
-        }
+        if (command === 'renderer-ready') return Promise.resolve();
+        if (command === 'get-data-dir-info') return new Promise(() => {});
         calls.push({ command, payload });
         return safeInvoke(command, payload);
     };
@@ -556,7 +511,7 @@ export function loadPersistenceVm({
     const ctx = {
         console: {
             log() {},
-            warn: (...args) => warnings.push(args),
+            warn() {},
             error: (...args) => errors.push(args),
         },
         URL,
@@ -605,8 +560,8 @@ export function loadPersistenceVm({
             _closingTabs: closingTabs,
             _restored: restored,
             _counter: 1,
-            profiles,
-            sshProfiles,
+            profiles: [],
+            sshProfiles: [],
             activeId: null,
             render() {},
             init() {},
@@ -616,7 +571,6 @@ export function loadPersistenceVm({
             orderedTabs() { return this.tabs; },
             aliveCount() { return this.tabs.length; },
         },
-        getAllPanes: () => [],
         // Collaborator stubs for scripts not loaded in this focused harness
         loadQuickCommands() {},
         loadHighlightRules() {},
@@ -627,8 +581,6 @@ export function loadPersistenceVm({
         renderSSHManagerInto() {},
         _sshMgrView: () => ({}),
         getDefaultLocalProfile: () => null,
-        loadAboutInfo() {},
-        loadDataDirInfo() {},
         openSessionSelector() {},
         openSSHManager() {},
         openQC() {},
@@ -644,9 +596,7 @@ export function loadPersistenceVm({
         __sent: sent,
         __toasts: toasts,
         __confirmations: confirmations,
-        __descriptions: descriptions,
         __errors: errors,
-        __warnings: warnings,
         __docListeners: docListeners,
         __windowListeners: windowListeners,
         __emit: (ch, payload) => {
@@ -666,6 +616,7 @@ export function loadPersistenceVm({
     for (const file of PERSISTENCE_SCRIPTS) {
         vm.runInContext(readRenderer(file), ctx, { filename: file });
     }
+    calls.length = 0;
 
     // Bridge lexical let/const bindings from state.js and shortcuts.js onto ctx
     // so tests can read/mutate _settingsConfig directly and inspect real
@@ -706,12 +657,6 @@ export function loadPersistenceVm({
         confirmations.push({ message, onOk, okText, tone, onDismiss });
         return result;
     };
-    const realSetUpdateDesc = ctx._setUpdateDesc;
-    ctx._setUpdateDesc = (text, color) => {
-        const result = realSetUpdateDesc(text, color);
-        descriptions.push({ text, color });
-        return result;
-    };
 
     // Enable the test's recording invoke handler now that main.js has finished
     // synchronous load.
@@ -750,25 +695,20 @@ export function loadPersistenceVm({
         context: ctx,
         doc,
         elements,
-        tq,
-        intervals,
         calls,
         sent,
         toasts,
         confirmations,
-        descriptions,
         errors,
-        warnings,
         DEFAULT_SHORTCUTS: ctx.DEFAULT_SHORTCUTS,
         SHORTCUT_ACTIONS: ctx.SHORTCUT_ACTIONS,
         SHORTCUT_LABELS: ctx.SHORTCUT_LABELS,
         dispatchKeydown,
-        eval: (code) => vm.runInContext(code, ctx),
     };
 }
 
-// Load the full renderer VM (tabs/terminal/ipc) plus full real
-// tab-serialize.js, restore-content.js, and main.js (no source slicing).
+// Load the full renderer VM via renderer-vm.mjs (tabs.js, terminal.js, ipc.js,
+// etc.) followed by real tab-serialize.js, restore-content.js, and main.js.
 export function loadRendererPersistenceVm(options = {}) {
     const ctx = loadVm(options);
     const intervals = new Map();
