@@ -379,7 +379,8 @@ async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate =
     else ctx.TabManager.reconnectTab(tab.id);
     assert.equal(owner.term, clearOnConnect ? null : oldTerm);
     ctx.__tq.advance(500);
-    await waitUntil(() => connects.length === 1, 'initial ssh-connect dispatched');
+    await waitUntil(() => connects.length >= 1, 'initial ssh-connect dispatched');
+    assert.equal(connects.length, 1);
     let attemptId = owner._pendingAttempt;
     assert.equal(connects[0].payload.attemptId, attemptId);
     let backendId = 'ssh_new';
@@ -390,7 +391,8 @@ async function reconnectCaptureFixture({ split, clearOnConnect, earlyAlternate =
         connect.resolve({ cancelled: true });
         await drainMicrotasks();
         ctx.__tq.advance(2000);
-        await waitUntil(() => connects.length === 2, 'retry ssh-connect dispatched');
+        await waitUntil(() => connects.length >= 2, 'retry ssh-connect dispatched');
+        assert.equal(connects.length, 2);
         connect = connects[1];
         attemptId = owner._pendingAttempt;
         assert.equal(connect.payload.attemptId, attemptId);

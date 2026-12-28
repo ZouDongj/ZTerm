@@ -79,7 +79,7 @@ test('installer failure after a successful save retains its distinct message', a
 test('fire-and-forget saves remain handled while preserving the rejection for awaiters', async () => {
     const f = fixture(() => Promise.reject(new Error('background save failure')));
     f.context.saveConfig();
-    await waitUntil(() => f.errors.length === 1, 'fire-and-forget saveConfig logs failure');
+    await waitUntil(() => f.errors.length >= 1, 'fire-and-forget saveConfig logs failure');
     assert.equal(f.errors.length, 1);
 });
 

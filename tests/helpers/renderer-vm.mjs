@@ -44,29 +44,68 @@ const { realEscHtml, realEscAttr } = (() => {
 
 export { realEscHtml, realEscAttr };
 
+const MAX_TIMER_MS = 2_147_483_647;
+
 // Strict monotonic polling wait: throws a clear diagnostic Error naming the
 // predicate label on timeout instead of silently continuing or timing out in
-// test-runner limbo.
-export async function waitUntil(predicate, label, { timeoutMs = 5000, intervalMs = 5 } = {}) {
+// test-runner limbo. Enforces timeoutMs on async predicates and keeps sync
+// predicates on a zero-timer fast path.
+export async function waitUntil(predicate, label, options) {
     if (typeof predicate !== 'function') {
         throw new TypeError('waitUntil requires a predicate function');
     }
-    const timeout = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : 5000;
-    const interval = Number.isFinite(intervalMs) && intervalMs >= 0 ? intervalMs : 5;
+    const opts = options ?? {};
+    if (typeof opts !== 'object') {
+        throw new TypeError('waitUntil options must be an object');
+    }
+    const { timeoutMs = 5000, intervalMs = 5 } = opts;
+    if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_TIMER_MS) {
+        throw new RangeError(`waitUntil timeoutMs must be a finite number in [0, ${MAX_TIMER_MS}], got: ${timeoutMs}`);
+    }
+    if (typeof intervalMs !== 'number' || !Number.isFinite(intervalMs) || intervalMs <= 0 || intervalMs > MAX_TIMER_MS) {
+        throw new RangeError(`waitUntil intervalMs must be a finite number in (0, ${MAX_TIMER_MS}], got: ${intervalMs}`);
+    }
     const name = label || predicate.name || predicate.toString();
-    const deadlineNs = process.hrtime.bigint() + BigInt(Math.round(timeout * 1e6));
+    const timeoutErr = () => new Error(`waitUntil timed out after ${timeoutMs}ms waiting for: ${name}`);
+    const deadlineNs = process.hrtime.bigint() + BigInt(Math.round(timeoutMs * 1e6));
+
     for (;;) {
-        if (await predicate()) return;
+        const raw = predicate();
+        let ready;
+        if (raw !== null && (typeof raw === 'object' || typeof raw === 'function') && typeof raw.then === 'function') {
+            const remainingBeforeMs = Number(deadlineNs - process.hrtime.bigint()) / 1e6;
+            const promise = Promise.resolve(raw);
+            promise.catch(() => {});
+            if (remainingBeforeMs <= 0) {
+                throw timeoutErr();
+            }
+            let timerId = null;
+            try {
+                ready = await Promise.race([
+                    promise,
+                    new Promise((_, reject) => {
+                        timerId = setTimeout(() => reject(timeoutErr()), Math.ceil(remainingBeforeMs));
+                    }),
+                ]);
+            } finally {
+                if (timerId !== null) clearTimeout(timerId);
+            }
+        } else {
+            ready = raw;
+        }
+
+        if (ready) return;
+
         const remainingMs = Number(deadlineNs - process.hrtime.bigint()) / 1e6;
         if (remainingMs <= 0) {
-            throw new Error(`waitUntil timed out after ${timeout}ms waiting for: ${name}`);
+            throw timeoutErr();
         }
-        await new Promise(resolve => setTimeout(resolve, Math.min(interval, Math.max(0, Math.ceil(remainingMs)))));
+        await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, Math.max(1, Math.ceil(remainingMs)))));
     }
 }
 
 // Deterministic microtask turn drainer (no wall-clock timers).
-export async function drainMicrotasks(turns = 4) {
+export async function drainMicrotasks(turns = 16) {
     for (let i = 0; i < turns; i++) {
         await Promise.resolve();
     }

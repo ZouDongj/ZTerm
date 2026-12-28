@@ -24,7 +24,7 @@ function fixture(invoke = () => Promise.resolve()) {
 test('settings save failure is visible even when the UI event ignores its promise', async () => {
     const f = fixture(() => Promise.reject(new Error('synthetic primary write failure')));
     f.context.saveAppearance();
-    await waitUntil(() => f.toasts.length === 1, 'appearance save failure toast shown');
+    await waitUntil(() => f.toasts.length >= 1, 'appearance save failure toast shown');
     assert.equal(f.toasts.length, 1, 'the user must see the persistence failure');
     assert.equal(f.toasts[0].isError, true);
     assert.match(f.toasts[0].message, /保存失败/);
@@ -38,7 +38,7 @@ test('terminal-settings failure stays distinct from a successful appearance save
     const saving = f.context.saveTerminal();
     assert.ok(saving && typeof saving.then === 'function');
     const rejected = assert.rejects(saving, /synthetic terminal write failure/);
-    await waitUntil(() => f.toasts.length === 1, 'terminal save failure toast shown');
+    await waitUntil(() => f.toasts.length >= 1, 'terminal save failure toast shown');
     assert.equal(f.toasts.length, 1);
     assert.match(f.toasts[0].message, /synthetic terminal write failure/);
     await rejected;
@@ -63,7 +63,7 @@ test('UI-font toggle returns the persistence result to explicit callers', async 
     const saving = f.context.toggleUiFollowTerminal();
     assert.ok(saving && typeof saving.then === 'function');
     const rejected = assert.rejects(saving, /synthetic toggle write failure/);
-    await waitUntil(() => f.toasts.length === 1, 'toggle failure toast shown');
+    await waitUntil(() => f.toasts.length >= 1, 'toggle failure toast shown');
     await rejected;
     assert.equal(f.toasts.length, 1);
 });
@@ -114,7 +114,8 @@ test('a failed snapshot rejects only its caller and does not stall the next queu
     const failedA = assert.rejects(savingA, /synthetic first snapshot failure/);
     f.context._settingsConfig = { ...f.context._settingsConfig, fontSize: 18, scrollback: 20000 };
     const savingB = f.context.persistSettings();
-    await waitUntil(() => f.calls.length === 1, 'first snapshot save-appearance dispatched');
+    await waitUntil(() => f.calls.length >= 1, 'first snapshot save-appearance dispatched');
+    await drainMicrotasks();
     const callsBeforeFailure = f.calls.map(call => call.command);
     rejectA(new Error('synthetic first snapshot failure'));
     await Promise.all([failedA, savingB]);

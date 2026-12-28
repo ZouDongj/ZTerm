@@ -64,8 +64,9 @@ test('SHORTCUT_ACTIONS 提供 toggle-statusbar 处理器（翻转 + toast）', a
     assert.equal(vm.context._settingsConfig.showStatusbar, true);
     assert.equal(vm.toasts.length, 2);
     assert.equal(vm.toasts[1].message, '状态栏已显示');
-    await waitUntil(() => vm.calls.filter(c => c.command === 'save-appearance').length === 2,
+    await waitUntil(() => vm.calls.filter(c => c.command === 'save-appearance').length >= 2,
         'second queued save-appearance dispatched');
+    assert.equal(vm.calls.filter(c => c.command === 'save-appearance').length, 2);
     assert.equal(vm.calls.filter(c => c.command === 'save-appearance').at(-1)?.payload.showStatusbar, true);
 });
 
@@ -110,7 +111,7 @@ test('toggleStatusbar：翻转可见性、写回配置并持久化', async () =>
     assert.equal(r2, true);
     assert.equal(vm.doc.body.classList.contains('hide-statusbar'), false);
     assert.equal(vm.context._settingsConfig.showStatusbar, true);
-    await waitUntil(() => vm.calls.filter(c => c.command === 'save-appearance').length === 2,
+    await waitUntil(() => vm.calls.filter(c => c.command === 'save-appearance').length >= 2,
         'second queued toggleStatusbar save-appearance dispatched');
     assert.equal(vm.calls.filter(c => c.command === 'save-appearance').length, 2);
 });

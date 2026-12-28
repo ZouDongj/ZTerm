@@ -37,14 +37,14 @@ const readRenderer = (file) => readFileSync(new URL(`../../src/renderer/${file}`
 const PERSISTENCE_SCRIPTS = [
     'icons.js',
     'utils.js',
-    'color-utils.js',
-    'font-governance.js',
+    'state.js',
     'shortcut-utils.js',
     'sftp-transfer-guard.js',
     'update-utils.js',
     'tab-serialize.js',
     'restore-content.js',
-    'state.js',
+    'color-utils.js',
+    'font-governance.js',
     'split.js',
     'settings-dropdown.js',
     'settings.js',
@@ -491,6 +491,14 @@ export function loadPersistenceVm({
 
     const { doc, docListeners, elements } = createFakeDom(inputs);
 
+    const safeInvoke = (command, payload) => {
+        try {
+            return Promise.resolve(invoke(command, payload));
+        } catch (err) {
+            return Promise.reject(err);
+        }
+    };
+
     // Boot-time invoke holds get-data-dir-info pending unless autoBoot is true
     // so main.js's startup IIFE does not overwrite test-staged _settingsConfig
     // or TabManager.tabs after load.
@@ -500,7 +508,7 @@ export function loadPersistenceVm({
             if (command === 'get-data-dir-info') return new Promise(() => {});
         }
         calls.push({ command, payload });
-        return Promise.resolve(invoke(command, payload));
+        return safeInvoke(command, payload);
     };
 
     const ipcTarget = {
@@ -536,7 +544,7 @@ export function loadPersistenceVm({
             readFileSync: () => '',
             writeFileSync() {},
         },
-        path,
+        path: path.posix,
         '@xterm/xterm': { Terminal: RealTerm },
         '@xterm/addon-fit': { FitAddon: class {} },
         '@xterm/addon-webgl': { WebglAddon: class {} },
@@ -684,29 +692,32 @@ export function loadPersistenceVm({
         ctx._settingsConfig = { ...initialSettings };
     }
 
-    // Wrap real production UI feedback functions to record observations while
-    // still executing the real DOM mutations.
+    // Wrap real production UI feedback functions to record observations after
+    // the real DOM mutation succeeds.
     const realShowToast = ctx.showToast;
     ctx.showToast = (message, isError = false) => {
+        const result = realShowToast(message, isError);
         toasts.push({ message, isError: Boolean(isError) });
-        return realShowToast(message, isError);
+        return result;
     };
     const realShowConfirm = ctx.showConfirm;
     ctx.showConfirm = (message, onOk, okText, tone, onDismiss) => {
+        const result = realShowConfirm(message, onOk, okText, tone, onDismiss);
         confirmations.push({ message, onOk, okText, tone, onDismiss });
-        return realShowConfirm(message, onOk, okText, tone, onDismiss);
+        return result;
     };
     const realSetUpdateDesc = ctx._setUpdateDesc;
     ctx._setUpdateDesc = (text, color) => {
+        const result = realSetUpdateDesc(text, color);
         descriptions.push({ text, color });
-        return realSetUpdateDesc(text, color);
+        return result;
     };
 
     // Enable the test's recording invoke handler now that main.js has finished
     // synchronous load.
     activeInvoke = (command, payload) => {
         calls.push({ command, payload });
-        return Promise.resolve(invoke(command, payload));
+        return safeInvoke(command, payload);
     };
 
     const dispatchKeydown = (init = {}) => {
