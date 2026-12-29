@@ -15,7 +15,9 @@
 ; 3. Target-binary lock guard (UPD-01): replaces CheckIfAppIsRunning in both
 ;    Install (before NSIS_HOOK_PREINSTALL) and Uninstall (before
 ;    NSIS_HOOK_PREUNINSTALL / Delete) with a directory-scoped CreateFileW
-;    sharing probe on "$INSTDIR\${MAINBINARYNAME}.exe" (zero KillProcess).
+;    sharing probe on "$INSTDIR\${MAINBINARYNAME}.exe" and a two-stage
+;    path-verified interactive close prompt (WM_CLOSE first, then explicit
+;    user-confirmed handle-verified TerminateProcess; zero KillProcess).
 ; 4. Dual-install MultiUser fallback (UPD-02): preserves AllUsers in .onInit
 ;    when both HKLM and HKCU installs exist without an explicit mode switch,
 ;    and matches $INSTDIR against HKLM/HKCU install paths in un.onInit.
@@ -586,8 +588,405 @@ Function ${UNPREFIX}ZTermPollTargetUnlock
   Exch $2
 FunctionEnd
 
+; Strip extended-length \\?\ or \\?\UNC\ prefixes so GetFinalPathNameByHandleW
+; output matches QueryFullProcessImageNameW Win32 paths consistently.
+Function ${UNPREFIX}ZTermNormalizeWin32Path
+  Exch $0
+  Push $1
+  StrCpy $1 $0 8
+  ${If} $1 == "\\?\UNC\"
+    StrCpy $0 $0 "" 8
+    StrCpy $0 "\\$0"
+  ${Else}
+    StrCpy $1 $0 4
+    ${If} $1 == "\\?\"
+      StrCpy $1 $0 7 4
+      ${If} $1 != "Volume{"
+        StrCpy $0 $0 "" 4
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Resolve canonical target path for $INSTDIR\${MAINBINARYNAME}.exe via
+; GetFinalPathNameByHandleW (handling 8.3 short paths, junctions, and drive
+; casing) with GetFullPathNameW fallback.
+Function ${UNPREFIX}ZTermResolveCanonicalTargetPath
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  StrCpy $0 ""
+
+  System::Alloc 2048
+  Pop $1
+  ${If} $1 P<> 0
+    StrCpy $3 "$INSTDIR\${MAINBINARYNAME}.exe"
+    ; FILE_READ_ATTRIBUTES (0x80), FILE_SHARE_READ|WRITE|DELETE (7),
+    ; OPEN_EXISTING (3), FILE_ATTRIBUTE_NORMAL (0x80).
+    System::Call 'kernel32::CreateFileW(w r3, i 0x80, i 7, p 0, i 3, i 0x80, p 0) p .r2'
+    ${If} $2 P<> -1
+    ${AndIf} $2 P<> 0
+      ; VOLUME_NAME_DOS (0); cap below 1024 to fit NSIS_MAX_STRLEN.
+      System::Call 'kernel32::GetFinalPathNameByHandleW(p r2, p r1, i 1020, i 0) i .r3'
+      System::Call 'kernel32::CloseHandle(p r2)'
+      ${If} $3 > 0
+      ${AndIf} $3 < 1020
+        System::Call '*$1(&w1020 .r0)'
+      ${EndIf}
+    ${EndIf}
+
+    ${If} $0 == ""
+      StrCpy $3 "$INSTDIR\${MAINBINARYNAME}.exe"
+      System::Call 'kernel32::GetFullPathNameW(w r3, i 1020, p r1, p 0) i .r3'
+      ${If} $3 > 0
+      ${AndIf} $3 < 1020
+        System::Call '*$1(&w1020 .r0)'
+      ${EndIf}
+    ${EndIf}
+
+    System::Free $1
+  ${EndIf}
+
+  ${If} $0 != ""
+    Push $0
+    Call ${UNPREFIX}ZTermNormalizeWin32Path
+    Pop $0
+  ${EndIf}
+
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Enumerate active PIDs via K32EnumProcesses, resizing when the buffer fills.
+; Returns (top -> bottom): bufPtr (0 on failure/empty), pidCount. Caller frees bufPtr.
+Function ${UNPREFIX}ZTermEnumerateProcessIds
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+
+  StrCpy $0 0 ; pidCount
+  StrCpy $1 0 ; bufPtr
+  StrCpy $2 4096 ; initial byte size (1024 DWORDs); grows 4x up to 1 MiB
+
+  ${Do}
+    System::Alloc $2
+    Pop $1
+    ${If} $1 P= 0
+      StrCpy $0 0
+      ${ExitDo}
+    ${EndIf}
+
+    StrCpy $3 0
+    System::Call 'kernel32::K32EnumProcesses(p r1, i r2, *i .r3) i .r4'
+    ${If} $4 = 0
+      System::Free $1
+      StrCpy $1 0
+      StrCpy $0 0
+      ${ExitDo}
+    ${EndIf}
+
+    ; K32EnumProcesses signals a full buffer by returning bytesNeeded >= bufBytes.
+    ${If} $3 U< $2
+      IntOp $0 $3 / 4
+      ${ExitDo}
+    ${EndIf}
+
+    ${If} $2 >= 1048576
+      IntOp $0 $2 / 4
+      ${ExitDo}
+    ${EndIf}
+
+    System::Free $1
+    StrCpy $1 0
+    IntOp $2 $2 * 4
+  ${Loop}
+
+  ${If} $0 <= 0
+  ${AndIf} $1 P<> 0
+    System::Free $1
+    StrCpy $1 0
+    StrCpy $0 0
+  ${EndIf}
+
+  Pop $4
+  Pop $3
+  Pop $2
+  Exch $1
+  Exch
+  Exch $0
+  Exch
+FunctionEnd
+
+; Args on stack (top -> bottom): hProc, pathBuf (2048 bytes), canonicalTarget.
+; Returns 1 on stack if hProc's normalized image path matches canonicalTarget, else 0.
+Function ${UNPREFIX}ZTermProcessHandleMatchesTarget
+  Exch $0 ; hProc
+  Exch 2
+  Exch $2 ; canonicalTarget
+  Exch 1
+  Exch $1 ; pathBuf
+  Push $3
+  Push $4
+  Push $5
+
+  StrCpy $5 0
+  ${If} $0 P<> 0
+  ${AndIf} $1 P<> 0
+  ${AndIf} $2 != ""
+    System::Call 'kernel32::QueryFullProcessImageNameW(p r0, i 0, p r1, *i 1020 r3) i .r4'
+    ${If} $4 <> 0
+    ${AndIf} $3 > 0
+    ${AndIf} $3 < 1020
+      System::Call '*$1(&w1020 .r4)'
+      ${If} $4 != ""
+        Push $4
+        Call ${UNPREFIX}ZTermNormalizeWin32Path
+        Pop $4
+        ; CSTR_EQUAL (2) under ordinal case-insensitive comparison.
+        System::Call 'kernel32::CompareStringOrdinal(w r2, i -1, w r4, i -1, i 1) i .r3'
+        ${If} $3 = 2
+          StrCpy $5 1
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
+  StrCpy $0 $5
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $1
+  Pop $2
+  Exch $0
+FunctionEnd
+
+; Post non-blocking WM_CLOSE (0x0010) to visible non-tool top-level windows of targetPid.
+; Excludes WS_EX_TOOLWINDOW (0x80) windows such as tao's "Tao Thread Event Target"
+; so cancelling quit never destroys the backend event target window.
+; Returns on stack: count of PostMessageW calls that succeeded (non-zero).
+Function ${UNPREFIX}ZTermPostCloseToPidWindows
+  Exch $0 ; targetPid
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+
+  StrCpy $4 0 ; collectedCount
+  StrCpy $5 0 ; postedCount
+  ; Snapshot matching HWNDs (up to 512 = 2048 bytes on 32-bit NSIS) before
+  ; posting WM_CLOSE so DestroyWindow cannot invalidate FindWindowExW mid-walk.
+  System::Alloc 2048
+  Pop $6
+  ${If} $6 P<> 0
+    StrCpy $1 0 ; hwnd
+    StrCpy $3 0 ; walkIter
+    ${DoWhile} $3 < 16384
+      ${If} $4 >= 512
+        ${Break}
+      ${EndIf}
+      System::Call 'user32::FindWindowExW(p 0, p r1, p 0, p 0) p .r1'
+      ${If} $1 P= 0
+        ${Break}
+      ${EndIf}
+      StrCpy $2 0
+      System::Call 'user32::GetWindowThreadProcessId(p r1, *i .r2) i .r7'
+      ${If} $7 <> 0
+      ${AndIf} $2 = $0
+        System::Call 'user32::IsWindowVisible(p r1) i .r7'
+        ${If} $7 <> 0
+          ; GWL_EXSTYLE (-20): skip WS_EX_TOOLWINDOW (0x80) helper/event windows.
+          System::Call 'user32::GetWindowLongW(p r1, i -20) i .r7'
+          IntOp $7 $7 & 0x80
+          ${If} $7 = 0
+            IntOp $2 $4 * 4
+            ${IntPtrOp} $2 $6 + $2
+            System::Call '*$2(p r1)'
+            IntOp $4 $4 + 1
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      IntOp $3 $3 + 1
+    ${Loop}
+
+    StrCpy $1 0
+    ${DoWhile} $1 < $4
+      IntOp $2 $1 * 4
+      ${IntPtrOp} $2 $6 + $2
+      System::Call '*$2(p .r3)'
+      ${If} $3 P<> 0
+        System::Call 'user32::PostMessageW(p r3, i 0x0010, p 0, p 0) i .r7'
+        ${If} $7 <> 0
+          IntOp $5 $5 + 1
+        ${EndIf}
+      ${EndIf}
+      IntOp $1 $1 + 1
+    ${Loop}
+
+    System::Free $6
+  ${EndIf}
+
+  StrCpy $0 $5
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Arg on stack: mode (0 = graceful sequential WM_CLOSE + 16s per-instance WaitForSingleObject, 1 = force TerminateProcess).
+; Returns on stack (top -> bottom): matchedCount, actionCount (postedCount or terminatedCount).
+Function ${UNPREFIX}ZTermOperateTargetProcesses
+  Exch $0 ; mode
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  Push $R0
+  Push $R1
+  Push $R2
+  Push $R3
+
+  StrCpy $R1 $0 ; mode
+  StrCpy $1 0   ; pidBuf
+  StrCpy $3 0   ; pathBuf
+  StrCpy $9 0   ; matchedCount
+  StrCpy $R0 0  ; actionCount
+  StrCpy $R2 0  ; accessMask
+
+  ${If} $R1 = 0
+    ; PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | SYNCHRONIZE (0x00100000)
+    StrCpy $R2 0x00101000
+  ${ElseIf} $R1 = 1
+    ; PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | PROCESS_TERMINATE (0x0001)
+    StrCpy $R2 0x1001
+  ${Else}
+    Goto operate_cleanup
+  ${EndIf}
+  ${If} $R2 = 0
+    Goto operate_cleanup
+  ${EndIf}
+
+  Call ${UNPREFIX}ZTermResolveCanonicalTargetPath
+  Pop $0
+  ${If} $0 == ""
+    Goto operate_cleanup
+  ${EndIf}
+
+  Call ${UNPREFIX}ZTermEnumerateProcessIds
+  Pop $1
+  Pop $2
+  ${If} $1 P= 0
+  ${OrIf} $2 <= 0
+    Goto operate_cleanup
+  ${EndIf}
+
+  System::Alloc 2048
+  Pop $3
+  ${If} $3 P= 0
+    Goto operate_cleanup
+  ${EndIf}
+
+  System::Call 'kernel32::GetCurrentProcessId() i .r4'
+  StrCpy $5 0
+  ${DoWhile} $5 < $2
+    IntOp $7 $5 * 4
+    ${IntPtrOp} $7 $1 + $7
+    System::Call '*$7(i .r6)'
+    ${If} $6 <> 0
+    ${AndIf} $6 <> $4
+      ; OpenProcess once per PID and verify canonical image path on the exact same
+      ; handle before posting WM_CLOSE or calling TerminateProcess (zero PID-reuse TOCTOU).
+      System::Call 'kernel32::OpenProcess(i R2, i 0, i r6) p .r7'
+      ${If} $7 P<> 0
+        Push $0
+        Push $3
+        Push $7
+        Call ${UNPREFIX}ZTermProcessHandleMatchesTarget
+        Pop $8
+        ${If} $8 = 1
+          IntOp $9 $9 + 1
+          ${If} $R1 = 0
+            Push $6
+            Call ${UNPREFIX}ZTermPostCloseToPidWindows
+            Pop $8
+            ${If} $8 > 0
+              IntOp $R0 $R0 + $8
+              ; Wait sequentially up to 16s (80 x 200ms) for this instance to exit
+              ; before closing the next so each instance gets its full save window
+              ; without colliding on shared config.json.tmp.
+              StrCpy $R3 80
+              ${DoWhile} $R3 > 0
+                System::Call 'kernel32::WaitForSingleObject(p r7, i 200) i .r8'
+                ${If} $8 <> 258
+                  ${Break}
+                ${EndIf}
+                IntOp $R3 $R3 - 1
+              ${Loop}
+            ${EndIf}
+          ${ElseIf} $R1 = 1
+            System::Call 'kernel32::TerminateProcess(p r7, i 1) i .r8'
+            ${If} $8 <> 0
+              IntOp $R0 $R0 + 1
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+        System::Call 'kernel32::CloseHandle(p r7)'
+      ${EndIf}
+    ${EndIf}
+    IntOp $5 $5 + 1
+  ${Loop}
+
+  operate_cleanup:
+  ${If} $3 P<> 0
+    System::Free $3
+  ${EndIf}
+  ${If} $1 P<> 0
+    System::Free $1
+  ${EndIf}
+
+  StrCpy $0 $9
+  StrCpy $1 $R0
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Exch $1
+  Exch
+  Exch $0
+FunctionEnd
+
 Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
   Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
   Call ${UNPREFIX}ZTermIsTargetBinaryLocked
   Pop $0
   ${If} $0 = 0
@@ -619,8 +1018,108 @@ Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
       Abort
     ${EndIf}
 
-    MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "$(targetAppRunningRetry)" IDRETRY retry_wait
+    Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+    Pop $0
+    ${If} $0 = 0
+      Goto done
+    ${EndIf}
+
+    ; Stage 1: safe default focus on Cancel (MB_DEFBUTTON3).
+    MessageBox MB_ICONEXCLAMATION|MB_YESNOCANCEL|MB_DEFBUTTON3 "$(targetAppRunningPrompt)" IDYES graceful_close IDNO retry_wait
     Abort "$(targetAppRunningAbort)"
+
+  graceful_close:
+    Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+    Pop $0
+    ${If} $0 = 0
+      Goto done
+    ${EndIf}
+    DetailPrint "$(waitingForAppExit)"
+    System::Call 'kernel32::GetTickCount64() l .r3'
+    Push 0
+    Call ${UNPREFIX}ZTermOperateTargetProcesses
+    Pop $1 ; matchedCount
+    Pop $2 ; postedCount
+
+    ${If} $1 = 0
+      Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+      Pop $0
+      ${If} $0 = 0
+        Goto done
+      ${EndIf}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(targetAppTerminateFailed)"
+      Goto prompt_loop
+    ${EndIf}
+
+    ${If} $2 = 0
+      Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+      Pop $0
+      ${If} $0 = 0
+        Goto done
+      ${EndIf}
+    ${Else}
+      Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+      Pop $0
+      ${If} $0 = 0
+        Goto done
+      ${EndIf}
+      ; Finish any remaining share of the 16s (80 x 200ms) graceful exit budget
+      ; when processes exited cleanly and a transient file lock lingers briefly.
+      System::Call 'kernel32::GetTickCount64() l .r4'
+      System::Int64Op $4 - $3
+      Pop $4
+      ${If} $4 L< 16000
+        System::Int64Op 16000 - $4
+        Pop $4
+        IntOp $4 $4 + 199
+        IntOp $4 $4 / 200
+        ${If} $4 > 80
+          StrCpy $4 80
+        ${EndIf}
+        ${If} $4 > 0
+          Push $4
+          Call ${UNPREFIX}ZTermPollTargetUnlock
+          Pop $0
+          ${If} $0 = 0
+            Goto done
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+
+    ; Stage 2 (if still locked after 16s or no closeable main window received WM_CLOSE):
+    ; safe default focus on No (MB_DEFBUTTON2).
+    MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "$(targetAppForceCloseConfirm)" IDYES force_close
+    Goto prompt_loop
+
+  force_close:
+    Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+    Pop $0
+    ${If} $0 = 0
+      Goto done
+    ${EndIf}
+    Push 1
+    Call ${UNPREFIX}ZTermOperateTargetProcesses
+    Pop $1 ; matchedCount
+    Pop $2 ; terminatedCount
+    ${If} $2 = 0
+      Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+      Pop $0
+      ${If} $0 = 0
+        Goto done
+      ${EndIf}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(targetAppTerminateFailed)"
+      Goto prompt_loop
+    ${EndIf}
+    ; Poll up to 3s (15 x 200ms) for kernel handle teardown.
+    Push 15
+    Call ${UNPREFIX}ZTermPollTargetUnlock
+    Pop $0
+    ${If} $0 = 0
+      Goto done
+    ${EndIf}
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(targetAppTerminateFailed)"
+    Goto prompt_loop
 
   retry_wait:
     Call ${UNPREFIX}ZTermIsTargetBinaryLocked
@@ -638,6 +1137,10 @@ Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
     Goto prompt_loop
 
   done:
+    Pop $4
+    Pop $3
+    Pop $2
+    Pop $1
     Pop $0
 FunctionEnd
 !macroend

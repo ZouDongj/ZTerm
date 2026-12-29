@@ -37,5 +37,7 @@ LangString webview2InstallSuccess ${LANG_ENGLISH} "WebView2 installed successful
 LangString deleteAppData ${LANG_ENGLISH} "Delete current account app data (custom data directory excluded)"
 LangString waitingForAppExit ${LANG_ENGLISH} "Waiting for ${PRODUCTNAME} in $INSTDIR to close..."
 LangString targetAppRunning ${LANG_ENGLISH} "${PRODUCTNAME} in $INSTDIR is still running. Please close it and try again."
-LangString targetAppRunningRetry ${LANG_ENGLISH} "${PRODUCTNAME} is still running in:$\n$INSTDIR$\n$\nPlease close all windows of this installation, then click Retry to continue or Cancel to abort."
+LangString targetAppRunningPrompt ${LANG_ENGLISH} "${PRODUCTNAME} is still running in:$\n$INSTDIR$\n$\nClick Yes to close ${PRODUCTNAME} in this folder and continue.$\nClick No to recheck after you close it manually.$\nClick Cancel to abort."
+LangString targetAppForceCloseConfirm ${LANG_ENGLISH} "${PRODUCTNAME} in $INSTDIR did not exit in time (it may have an active transfer, a confirmation dialog, or an unresponsive window).$\n$\nForce-terminating ${PRODUCTNAME} processes running from $INSTDIR may lose unsaved session state.$\n$\nClick Yes to force-terminate them now, or No to return to the previous prompt."
+LangString targetAppTerminateFailed ${LANG_ENGLISH} "Could not close or unlock ${PRODUCTNAME} in $INSTDIR (it may be held by another program, running in another user session, or running under a higher-privilege account). Please close any program using that folder manually and try again."
 LangString targetAppRunningAbort ${LANG_ENGLISH} "${PRODUCTNAME} in $INSTDIR is still running; operation aborted."
