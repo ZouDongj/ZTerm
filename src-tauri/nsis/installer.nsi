@@ -846,7 +846,7 @@ Function ${UNPREFIX}ZTermPostCloseToPidWindows
   Exch $0
 FunctionEnd
 
-; Arg on stack: mode (0 = graceful sequential WM_CLOSE + WaitForSingleObject, 1 = force TerminateProcess).
+; Arg on stack: mode (0 = graceful sequential WM_CLOSE + 16s per-instance WaitForSingleObject, 1 = force TerminateProcess).
 ; Returns on stack (top -> bottom): matchedCount, actionCount (postedCount or terminatedCount).
 Function ${UNPREFIX}ZTermOperateTargetProcesses
   Exch $0 ; mode
@@ -869,14 +869,19 @@ Function ${UNPREFIX}ZTermOperateTargetProcesses
   StrCpy $3 0   ; pathBuf
   StrCpy $9 0   ; matchedCount
   StrCpy $R0 0  ; actionCount
-  StrCpy $R3 80 ; 80 x 200ms = 16s shared sequential WaitForSingleObject budget
+  StrCpy $R2 0  ; accessMask
 
   ${If} $R1 = 0
     ; PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | SYNCHRONIZE (0x00100000)
     StrCpy $R2 0x00101000
-  ${Else}
+  ${ElseIf} $R1 = 1
     ; PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | PROCESS_TERMINATE (0x0001)
     StrCpy $R2 0x1001
+  ${Else}
+    Goto operate_cleanup
+  ${EndIf}
+  ${If} $R2 = 0
+    Goto operate_cleanup
   ${EndIf}
 
   Call ${UNPREFIX}ZTermResolveCanonicalTargetPath
@@ -924,17 +929,19 @@ Function ${UNPREFIX}ZTermOperateTargetProcesses
             Pop $8
             ${If} $8 > 0
               IntOp $R0 $R0 + $8
-              ; Wait sequentially on this process handle before closing the next
-              ; instance so concurrent exits do not collide on shared config.json.tmp.
+              ; Wait sequentially up to 16s (80 x 200ms) for this instance to exit
+              ; before closing the next so each instance gets its full save window
+              ; without colliding on shared config.json.tmp.
+              StrCpy $R3 80
               ${DoWhile} $R3 > 0
                 System::Call 'kernel32::WaitForSingleObject(p r7, i 200) i .r8'
-                ${If} $8 = 0
+                ${If} $8 <> 258
                   ${Break}
                 ${EndIf}
                 IntOp $R3 $R3 - 1
               ${Loop}
             ${EndIf}
-          ${Else}
+          ${ElseIf} $R1 = 1
             System::Call 'kernel32::TerminateProcess(p r7, i 1) i .r8'
             ${If} $8 <> 0
               IntOp $R0 $R0 + 1

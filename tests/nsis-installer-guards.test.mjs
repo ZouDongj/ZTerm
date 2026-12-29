@@ -232,16 +232,31 @@ test('UPD-01 targeted close resolves canonical paths, posts bounded WM_CLOSE fir
     'FunctionEnd',
   );
   assert.match(opFn, /kernel32::GetCurrentProcessId/);
-  assert.match(opFn, /StrCpy\s+\$R2\s+0x00101000/);
-  assert.match(opFn, /StrCpy\s+\$R2\s+0x1001/);
-  const budgetMatch = opFn.match(/StrCpy\s+\$R3\s+(\d+)/);
-  assert.ok(budgetMatch && Number(budgetMatch[1]) >= 80, 'graceful sequential wait budget is at least 16s (80 x 200ms)');
+
+  // Fail-closed mode -> access mask mapping (0 => 0x00101000, 1 => 0x1001, unknown => operate_cleanup)
+  const maskDispatchBlock = extractBlock(opFn, '${If} $R1 = 0', '${EndIf}');
+  assert.match(maskDispatchBlock, /StrCpy\s+\$R2\s+0x00101000[\s\S]*?\$\{ElseIf\}\s+\$R1\s*=\s*1[\s\S]*?StrCpy\s+\$R2\s+0x1001[\s\S]*?\$\{Else\}[\s\S]*?Goto\s+operate_cleanup/);
+  assert.match(opFn, /\$\{If\}\s+\$R2\s*=\s*0[\s\S]*?Goto\s+operate_cleanup/);
   assert.equal((opFn.match(/OpenProcess/g) ?? []).length, 1, 'ZTermOperateTargetProcesses opens each PID handle once');
 
   const enumCallAt = opFn.indexOf('Call ${UNPREFIX}ZTermEnumerateProcessIds');
   const openProcAt = opFn.indexOf('OpenProcess(i R2, i 0, i r6)');
   const verifyHandleAt = opFn.indexOf('Call ${UNPREFIX}ZTermProcessHandleMatchesTarget');
   const matchGateAt = opFn.indexOf('${If} $8 = 1', verifyHandleAt);
+
+  // Explicit mode 0 vs mode 1 action dispatch inside matched handle gate
+  const mode0Block = extractBlock(opFn.slice(matchGateAt), '${If} $R1 = 0', '${ElseIf} $R1 = 1');
+  assert.match(mode0Block, /Call\s+\$\{UNPREFIX\}ZTermPostCloseToPidWindows/);
+  const budgetMatch = mode0Block.match(/StrCpy\s+\$R3\s+(\d+)\s*[\r\n]+\s*\$\{DoWhile\}\s+\$R3\s*>\s*0/);
+  assert.ok(budgetMatch && Number(budgetMatch[1]) >= 80, 'mode 0 resets per-instance 16s (80 x 200ms) WaitForSingleObject budget');
+  assert.match(mode0Block, /kernel32::WaitForSingleObject\(p r7, i 200\) i \.r8[\s\S]*?\$\{If\}\s+\$8\s*<>\s*258[\s\S]*?\$\{Break\}/);
+  assert.equal(mode0Block.includes('TerminateProcess'), false, 'mode 0 branch must never call TerminateProcess');
+
+  const mode1Slice = opFn.slice(matchGateAt + mode0Block.length - '${ElseIf} $R1 = 1'.length);
+  const mode1Block = extractBlock(mode1Slice, '${ElseIf} $R1 = 1', '${EndIf}');
+  assert.match(mode1Block, /kernel32::TerminateProcess\(p r7, i 1\) i \.r8/);
+  assert.equal((opFn.match(/TerminateProcess/g) ?? []).length, 1, 'only mode 1 branch invokes TerminateProcess');
+
   const postCloseCallAt = opFn.indexOf('Call ${UNPREFIX}ZTermPostCloseToPidWindows', matchGateAt);
   const waitObjAt = opFn.indexOf('kernel32::WaitForSingleObject(p r7, i 200)', postCloseCallAt);
   const terminateAt = opFn.indexOf('kernel32::TerminateProcess(p r7, i 1) i .r8', matchGateAt);
@@ -294,7 +309,7 @@ test('UPD-01 targeted close resolves canonical paths, posts bounded WM_CLOSE fir
   );
   assert.match(
     gracefulBlock,
-    /\$\{If\}\s+\$2\s*=\s*0[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermIsTargetBinaryLocked[\s\S]*?\$\{Else\}[\s\S]*?16000[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermPollTargetUnlock/,
+    /\$\{If\}\s+\$2\s*=\s*0[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermIsTargetBinaryLocked[\s\S]*?\$\{Else\}[\s\S]*?kernel32::GetTickCount64[\s\S]*?System::Int64Op[\s\S]*?L<\s*16000[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermPollTargetUnlock/,
   );
   assert.match(
     gracefulBlock,
