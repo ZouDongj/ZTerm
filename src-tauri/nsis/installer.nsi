@@ -749,8 +749,9 @@ Function ${UNPREFIX}ZTermProcessHandleMatchesTarget
         Push $4
         Call ${UNPREFIX}ZTermNormalizeWin32Path
         Pop $4
-        System::Call 'kernel32::lstrcmpiW(w r2, w r4) i .r3'
-        ${If} $3 = 0
+        ; CSTR_EQUAL (2) under ordinal case-insensitive comparison.
+        System::Call 'kernel32::CompareStringOrdinal(w r2, i -1, w r4, i -1, i 1) i .r3'
+        ${If} $3 = 2
           StrCpy $5 1
         ${EndIf}
       ${EndIf}
@@ -766,38 +767,79 @@ Function ${UNPREFIX}ZTermProcessHandleMatchesTarget
   Exch $0
 FunctionEnd
 
-; Post non-blocking WM_CLOSE (0x0010) to top-level windows belonging to targetPid.
+; Post non-blocking WM_CLOSE (0x0010) to visible top-level windows of targetPid.
+; Returns on stack: count of PostMessageW calls that succeeded (non-zero).
 Function ${UNPREFIX}ZTermPostCloseToPidWindows
   Exch $0 ; targetPid
   Push $1
   Push $2
   Push $3
   Push $4
+  Push $5
+  Push $6
+  Push $7
 
-  StrCpy $1 0
-  StrCpy $4 0
-  ; Cap iteration count to guard against pathological window churn.
-  ${DoWhile} $4 < 16384
-    System::Call 'user32::FindWindowExW(p 0, p r1, p 0, p 0) p .r1'
-    ${If} $1 P= 0
-      ${Break}
-    ${EndIf}
-    StrCpy $2 0
-    System::Call 'user32::GetWindowThreadProcessId(p r1, *i .r2) i .r3'
-    ${If} $3 <> 0
-    ${AndIf} $2 = $0
-      System::Call 'user32::PostMessageW(p r1, i 0x0010, p 0, p 0)'
-    ${EndIf}
-    IntOp $4 $4 + 1
-  ${Loop}
+  StrCpy $4 0 ; collectedCount
+  StrCpy $5 0 ; postedCount
+  ; Snapshot matching visible HWNDs (up to 512 = 2048 bytes on 32-bit NSIS) before
+  ; posting WM_CLOSE so DestroyWindow cannot invalidate FindWindowExW mid-walk.
+  System::Alloc 2048
+  Pop $6
+  ${If} $6 P<> 0
+    StrCpy $1 0 ; hwnd
+    StrCpy $3 0 ; walkIter
+    ${DoWhile} $3 < 16384
+      ${If} $4 >= 512
+        ${Break}
+      ${EndIf}
+      System::Call 'user32::FindWindowExW(p 0, p r1, p 0, p 0) p .r1'
+      ${If} $1 P= 0
+        ${Break}
+      ${EndIf}
+      StrCpy $2 0
+      System::Call 'user32::GetWindowThreadProcessId(p r1, *i .r2) i .r7'
+      ${If} $7 <> 0
+      ${AndIf} $2 = $0
+        System::Call 'user32::IsWindowVisible(p r1) i .r7'
+        ${If} $7 <> 0
+          IntOp $2 $4 * 4
+          ${IntPtrOp} $2 $6 + $2
+          System::Call '*$2(p r1)'
+          IntOp $4 $4 + 1
+        ${EndIf}
+      ${EndIf}
+      IntOp $3 $3 + 1
+    ${Loop}
 
+    StrCpy $1 0
+    ${DoWhile} $1 < $4
+      IntOp $2 $1 * 4
+      ${IntPtrOp} $2 $6 + $2
+      System::Call '*$2(p .r3)'
+      ${If} $3 P<> 0
+        System::Call 'user32::PostMessageW(p r3, i 0x0010, p 0, p 0) i .r7'
+        ${If} $7 <> 0
+          IntOp $5 $5 + 1
+        ${EndIf}
+      ${EndIf}
+      IntOp $1 $1 + 1
+    ${Loop}
+
+    System::Free $6
+  ${EndIf}
+
+  StrCpy $0 $5
+  Pop $7
+  Pop $6
+  Pop $5
   Pop $4
   Pop $3
   Pop $2
   Pop $1
-  Pop $0
+  Exch $0
 FunctionEnd
 
+; Returns on stack (top -> bottom): matchedCount, postedCount.
 Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
   Push $0
   Push $1
@@ -808,9 +850,13 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
   Push $6
   Push $7
   Push $8
+  Push $9
+  Push $R0
 
   StrCpy $1 0
   StrCpy $3 0
+  StrCpy $9 0  ; matchedCount
+  StrCpy $R0 0 ; postedCount
 
   Call ${UNPREFIX}ZTermResolveCanonicalTargetPath
   Pop $0
@@ -841,6 +887,7 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
     ${If} $6 <> 0
     ${AndIf} $6 <> $4
       ; PROCESS_QUERY_LIMITED_INFORMATION (0x1000): WoW64-safe path inspection.
+      ; Keep hProc open across WM_CLOSE dispatch so the PID cannot be reused mid-post.
       System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i r6) p .r7'
       ${If} $7 P<> 0
         Push $0
@@ -848,11 +895,14 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
         Push $7
         Call ${UNPREFIX}ZTermProcessHandleMatchesTarget
         Pop $8
-        System::Call 'kernel32::CloseHandle(p r7)'
         ${If} $8 = 1
+          IntOp $9 $9 + 1
           Push $6
           Call ${UNPREFIX}ZTermPostCloseToPidWindows
+          Pop $8
+          IntOp $R0 $R0 + $8
         ${EndIf}
+        System::Call 'kernel32::CloseHandle(p r7)'
       ${EndIf}
     ${EndIf}
     IntOp $5 $5 + 1
@@ -866,6 +916,10 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
     System::Free $1
   ${EndIf}
 
+  StrCpy $0 $9
+  StrCpy $1 $R0
+  Pop $R0
+  Pop $9
   Pop $8
   Pop $7
   Pop $6
@@ -873,10 +927,12 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
   Pop $4
   Pop $3
   Pop $2
-  Pop $1
-  Pop $0
+  Exch $1
+  Exch
+  Exch $0
 FunctionEnd
 
+; Returns on stack: terminatedCount (count of TerminateProcess calls returning non-zero).
 Function ${UNPREFIX}ZTermForceTerminateTargetProcesses
   Push $0
   Push $1
@@ -887,9 +943,11 @@ Function ${UNPREFIX}ZTermForceTerminateTargetProcesses
   Push $6
   Push $7
   Push $8
+  Push $9
 
   StrCpy $1 0
   StrCpy $3 0
+  StrCpy $9 0 ; terminatedCount
 
   Call ${UNPREFIX}ZTermResolveCanonicalTargetPath
   Pop $0
@@ -929,7 +987,10 @@ Function ${UNPREFIX}ZTermForceTerminateTargetProcesses
         Call ${UNPREFIX}ZTermProcessHandleMatchesTarget
         Pop $8
         ${If} $8 = 1
-          System::Call 'kernel32::TerminateProcess(p r7, i 1)'
+          System::Call 'kernel32::TerminateProcess(p r7, i 1) i .r8'
+          ${If} $8 <> 0
+            IntOp $9 $9 + 1
+          ${EndIf}
         ${EndIf}
         System::Call 'kernel32::CloseHandle(p r7)'
       ${EndIf}
@@ -945,6 +1006,8 @@ Function ${UNPREFIX}ZTermForceTerminateTargetProcesses
     System::Free $1
   ${EndIf}
 
+  StrCpy $0 $9
+  Pop $9
   Pop $8
   Pop $7
   Pop $6
@@ -953,11 +1016,13 @@ Function ${UNPREFIX}ZTermForceTerminateTargetProcesses
   Pop $3
   Pop $2
   Pop $1
-  Pop $0
+  Exch $0
 FunctionEnd
 
 Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
   Push $0
+  Push $1
+  Push $2
   Call ${UNPREFIX}ZTermIsTargetBinaryLocked
   Pop $0
   ${If} $0 = 0
@@ -989,6 +1054,12 @@ Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
       Abort
     ${EndIf}
 
+    Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+    Pop $0
+    ${If} $0 = 0
+      Goto done
+    ${EndIf}
+
     ; Stage 1: safe default focus on Cancel (MB_DEFBUTTON3).
     MessageBox MB_ICONEXCLAMATION|MB_YESNOCANCEL|MB_DEFBUTTON3 "$(targetAppRunningPrompt)" IDYES graceful_close IDNO retry_wait
     Abort "$(targetAppRunningAbort)"
@@ -1001,20 +1072,57 @@ Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
     ${EndIf}
     DetailPrint "$(waitingForAppExit)"
     Call ${UNPREFIX}ZTermGracefulCloseTargetProcesses
-    ; Poll up to 5s (25 x 200ms) for graceful WM_CLOSE exit.
-    Push 25
-    Call ${UNPREFIX}ZTermPollTargetUnlock
-    Pop $0
-    ${If} $0 = 0
-      Goto done
+    Pop $1 ; matchedCount
+    Pop $2 ; postedCount
+
+    ${If} $1 = 0
+      Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+      Pop $0
+      ${If} $0 = 0
+        Goto done
+      ${EndIf}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(targetAppTerminateFailed)"
+      Goto prompt_loop
     ${EndIf}
 
-    ; Stage 2 (only if still locked after 5s): safe default focus on No (MB_DEFBUTTON2).
+    ${If} $2 = 0
+      Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+      Pop $0
+      ${If} $0 = 0
+        Goto done
+      ${EndIf}
+    ${Else}
+      ; Poll up to 5s (25 x 200ms) for graceful WM_CLOSE exit.
+      Push 25
+      Call ${UNPREFIX}ZTermPollTargetUnlock
+      Pop $0
+      ${If} $0 = 0
+        Goto done
+      ${EndIf}
+    ${EndIf}
+
+    ; Stage 2 (if still locked after 5s or no closeable window received WM_CLOSE):
+    ; safe default focus on No (MB_DEFBUTTON2).
     MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "$(targetAppForceCloseConfirm)" IDYES force_close
     Goto prompt_loop
 
   force_close:
+    Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+    Pop $0
+    ${If} $0 = 0
+      Goto done
+    ${EndIf}
     Call ${UNPREFIX}ZTermForceTerminateTargetProcesses
+    Pop $1 ; terminatedCount
+    ${If} $1 = 0
+      Call ${UNPREFIX}ZTermIsTargetBinaryLocked
+      Pop $0
+      ${If} $0 = 0
+        Goto done
+      ${EndIf}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "$(targetAppTerminateFailed)"
+      Goto prompt_loop
+    ${EndIf}
     ; Poll up to 3s (15 x 200ms) for kernel handle teardown.
     Push 15
     Call ${UNPREFIX}ZTermPollTargetUnlock
@@ -1041,6 +1149,8 @@ Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
     Goto prompt_loop
 
   done:
+    Pop $2
+    Pop $1
     Pop $0
 FunctionEnd
 !macroend
