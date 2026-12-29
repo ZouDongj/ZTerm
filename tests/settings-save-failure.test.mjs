@@ -1,58 +1,30 @@
+// Regression: settings persistence failures must surface visibly even on
+// fire-and-forget UI events, and queued snapshots must stay strictly ordered
+// without leaking mutations or stalling subsequent writes. Loads the FULL real
+// settings.js / state.js / utils.js stack via loadPersistenceVm.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
+import { loadPersistenceVm, waitUntil, drain } from './helpers/persistence-vm.mjs';
 
-const source = fs.readFileSync(new URL('../src/renderer/settings.js', import.meta.url), 'utf8');
-const functions = ['persistSettings', 'saveAppearance', 'saveTerminal', 'toggleUiFollowTerminal'].map(name => {
-    const match = source.match(new RegExp(`function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`));
-    assert.ok(match, `production ${name} is present`);
-    return match[0];
-}).join('\n');
-
-function fixture(implementation = () => Promise.resolve()) {
-    const calls = [];
-    const toasts = [];
-    const errors = [];
-    const inputs = new Map(Object.entries({
-        'set-scrollback': '10000', 'set-line-height': '1.125',
-        'set-font-size': '16', 'set-font-weight': '400',
-        'set-font-weight-bold': '600', 'set-accent': '#61afef',
-    }).map(([id, value]) => [id, { value }]));
-    const invoke = (command, payload) => {
-        calls.push({ command, payload });
-        return implementation(command, payload);
-    };
-    const context = vm.createContext({
-        console: { error: (...args) => errors.push(args) },
-        _settingsConfig: { fontSize: 16, scrollback: 10000, accentColor: '#61afef' },
-        TabManager: { tabs: [], profiles: [], render() {} },
-        document: { getElementById: id => inputs.get(id) || null, querySelector: () => null },
-        ipcRenderer: {
-            invoke,
-            // Match the fire-and-forget polyfill so the regression can expose
-            // backend failures that only reach the console in the old path.
-            send: (command, payload) => { invoke(command, payload).catch(error => errors.push(error)); },
+function fixture(invoke = () => Promise.resolve()) {
+    return loadPersistenceVm({
+        invoke,
+        initialSettings: { fontSize: 16, scrollback: 10000, accentColor: '#61afef' },
+        inputs: {
+            'set-scrollback': '10000',
+            'set-line-height': '1.125',
+            'set-font-size': '16',
+            'set-font-weight': '400',
+            'set-font-weight-bold': '600',
+            'set-accent': '#61afef',
         },
-        showToast: (message, isError) => toasts.push({ message, isError }),
-        getToggle: () => true,
-        getAllPanes: () => [],
-        _normalizeWordSeparators: value => value || '',
-        _fontSelectValue: (_id, fallback) => fallback || '',
-        _clampFontWeight: (value, fallback) => Number(value || fallback),
-        _normalizeFontFamily: value => value,
-        updateAccentDot() {}, applyUiFont() {}, _updateNfMonoHint() {},
-        applyNoAnimationsClass() {},
-        applyTerminalScheme() {}, syncUiFollowUI() {},
     });
-    vm.runInContext(functions, context);
-    return { context, calls, toasts, errors };
 }
 
 test('settings save failure is visible even when the UI event ignores its promise', async () => {
     const f = fixture(() => Promise.reject(new Error('synthetic primary write failure')));
     f.context.saveAppearance();
-    await new Promise(resolve => setImmediate(resolve));
+    await waitUntil(() => f.toasts.length >= 1, 'appearance save failure toast shown');
     assert.equal(f.toasts.length, 1, 'the user must see the persistence failure');
     assert.equal(f.toasts[0].isError, true);
     assert.match(f.toasts[0].message, /保存失败/);
@@ -64,11 +36,12 @@ test('terminal-settings failure stays distinct from a successful appearance save
     const f = fixture(command => command === 'save-terminal-settings'
         ? Promise.reject(new Error('synthetic terminal write failure')) : Promise.resolve());
     const saving = f.context.saveTerminal();
-    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(saving && typeof saving.then === 'function');
+    const rejected = assert.rejects(saving, /synthetic terminal write failure/);
+    await waitUntil(() => f.toasts.length >= 1, 'terminal save failure toast shown');
     assert.equal(f.toasts.length, 1);
     assert.match(f.toasts[0].message, /synthetic terminal write failure/);
-    assert.ok(saving && typeof saving.then === 'function');
-    await assert.rejects(saving, /synthetic terminal write failure/);
+    await rejected;
 });
 
 test('settings writes are sequential and use the same captured snapshot', async () => {
@@ -88,9 +61,10 @@ test('settings writes are sequential and use the same captured snapshot', async 
 test('UI-font toggle returns the persistence result to explicit callers', async () => {
     const f = fixture(() => Promise.reject(new Error('synthetic toggle write failure')));
     const saving = f.context.toggleUiFollowTerminal();
-    await new Promise(resolve => setImmediate(resolve));
     assert.ok(saving && typeof saving.then === 'function');
-    await assert.rejects(saving, /synthetic toggle write failure/);
+    const rejected = assert.rejects(saving, /synthetic toggle write failure/);
+    await waitUntil(() => f.toasts.length >= 1, 'toggle failure toast shown');
+    await rejected;
     assert.equal(f.toasts.length, 1);
 });
 
@@ -113,7 +87,7 @@ test('overlapping snapshots cannot let an older terminal save overwrite the late
     let bFinished = false;
     savingB.then(() => { bFinished = true; });
     releaseB();
-    await new Promise(resolve => setImmediate(resolve));
+    await drain();
     const bFinishedBeforeA = bFinished;
     releaseA();
     await Promise.all([savingA, savingB]);
@@ -140,7 +114,8 @@ test('a failed snapshot rejects only its caller and does not stall the next queu
     const failedA = assert.rejects(savingA, /synthetic first snapshot failure/);
     f.context._settingsConfig = { ...f.context._settingsConfig, fontSize: 18, scrollback: 20000 };
     const savingB = f.context.persistSettings();
-    await new Promise(resolve => setImmediate(resolve));
+    await waitUntil(() => f.calls.length >= 1, 'first snapshot save-appearance dispatched');
+    await drain();
     const callsBeforeFailure = f.calls.map(call => call.command);
     rejectA(new Error('synthetic first snapshot failure'));
     await Promise.all([failedA, savingB]);

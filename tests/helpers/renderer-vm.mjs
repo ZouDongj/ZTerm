@@ -25,19 +25,96 @@ import { webcrypto } from 'node:crypto';
 const src = f => readFileSync(new URL(`../../src/renderer/${f}`, import.meta.url), 'utf8');
 const vendor = f => readFileSync(new URL(`../../src/vendor/${f}`, import.meta.url), 'utf8');
 
-// Extract the real escHtml/escAttr pair from utils.js once so VM harnesses
-// expose production attribute escaping without altering existing escHtml stubs.
-const realEscAttr = (() => {
-    const utilsSrc = src('utils.js');
-    const escHtmlDecl = utilsSrc.match(/^function escHtml\([^)]*\)\s*\{[^}]*\}/m)?.[0];
-    const escAttrDecl = utilsSrc.match(/^function escAttr\([^)]*\)\s*\{[^}]*\}/m)?.[0];
-    if (!escHtmlDecl || !escAttrDecl) {
-        throw new Error('failed to extract escHtml/escAttr from src/renderer/utils.js');
+// Load the real escHtml/escAttr pair from utils.js once (via full script
+// execution in an isolated context rather than regex slicing) so VM harnesses
+// expose production escaping without altering existing escHtml stubs.
+const { realEscHtml, realEscAttr } = (() => {
+    const scope = {
+        console,
+        require: () => ({}),
+        window: { addEventListener() {} },
+    };
+    vm.createContext(scope);
+    vm.runInContext(src('utils.js'), scope, { filename: 'utils.js' });
+    if (typeof scope.escHtml !== 'function' || typeof scope.escAttr !== 'function') {
+        throw new Error('failed to load escHtml/escAttr from src/renderer/utils.js');
     }
-    const scope = vm.createContext({});
-    vm.runInContext(`${escHtmlDecl}\n${escAttrDecl}`, scope, { filename: 'utils.js' });
-    return scope.escAttr;
+    return { realEscHtml: scope.escHtml, realEscAttr: scope.escAttr };
 })();
+
+export { realEscHtml, realEscAttr };
+
+const MAX_TIMER_MS = 2_147_483_647;
+
+// Strict monotonic polling wait: throws a clear diagnostic Error naming the
+// predicate label on timeout instead of silently continuing or timing out in
+// test-runner limbo. Enforces timeoutMs on async predicates and keeps sync
+// predicates on a zero-timer fast path.
+export async function waitUntil(predicate, label, options) {
+    if (typeof predicate !== 'function') {
+        throw new TypeError('waitUntil requires a predicate function');
+    }
+    const opts = options ?? {};
+    if (typeof opts !== 'object') {
+        throw new TypeError('waitUntil options must be an object');
+    }
+    const { timeoutMs = 5000, intervalMs = 5 } = opts;
+    if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_TIMER_MS) {
+        throw new RangeError(`waitUntil timeoutMs must be a finite number in [0, ${MAX_TIMER_MS}], got: ${timeoutMs}`);
+    }
+    if (typeof intervalMs !== 'number' || !Number.isFinite(intervalMs) || intervalMs <= 0 || intervalMs > MAX_TIMER_MS) {
+        throw new RangeError(`waitUntil intervalMs must be a finite number in (0, ${MAX_TIMER_MS}], got: ${intervalMs}`);
+    }
+    const name = label || predicate.name || predicate.toString();
+    const timeoutErr = () => new Error(`waitUntil timed out after ${timeoutMs}ms waiting for: ${name}`);
+    const deadlineNs = process.hrtime.bigint() + BigInt(Math.round(timeoutMs * 1e6));
+
+    for (;;) {
+        const raw = predicate();
+        let ready;
+        if (raw !== null && (typeof raw === 'object' || typeof raw === 'function') && typeof raw.then === 'function') {
+            const remainingBeforeMs = Number(deadlineNs - process.hrtime.bigint()) / 1e6;
+            const promise = Promise.resolve(raw);
+            promise.catch(() => {});
+            if (remainingBeforeMs <= 0) {
+                throw timeoutErr();
+            }
+            let timerId = null;
+            try {
+                ready = await Promise.race([
+                    promise,
+                    new Promise((_, reject) => {
+                        timerId = setTimeout(() => reject(timeoutErr()), Math.ceil(remainingBeforeMs));
+                    }),
+                ]);
+            } finally {
+                if (timerId !== null) clearTimeout(timerId);
+            }
+        } else {
+            ready = raw;
+        }
+
+        if (ready) return;
+
+        const remainingMs = Number(deadlineNs - process.hrtime.bigint()) / 1e6;
+        if (remainingMs <= 0) {
+            throw timeoutErr();
+        }
+        await new Promise(resolve => setTimeout(resolve, Math.min(intervalMs, Math.max(1, Math.ceil(remainingMs)))));
+    }
+}
+
+// Full macrotask+microtask drainer (two setImmediate hops; each lets the
+// entire pending microtask queue flush without arbitrary hop limits).
+export function drain() {
+    return new Promise(resolve => setImmediate(resolve))
+        .then(() => new Promise(resolve => setImmediate(resolve)));
+}
+
+// Backward-compatible alias backed by full macrotask+microtask draining.
+export function drainMicrotasks() {
+    return drain();
+}
 
 // ── Fake DOM ────────────────────────────────────────────────────────────────
 // The document whose activeElement tracks focus() calls (one per loadVm).

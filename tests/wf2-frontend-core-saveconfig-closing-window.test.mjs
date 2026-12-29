@@ -6,35 +6,22 @@
 // _closing panes (with their ratios; an emptied container collapses to null).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
 import { createRequire } from 'node:module';
+import { loadPersistenceVm } from './helpers/persistence-vm.mjs';
 
 const require = createRequire(import.meta.url);
 const { serializeSplitNode } = require('../src/renderer/tab-serialize.js');
 
-// Same extraction pattern as tests/save-config-payload.test.mjs: run the REAL
-// saveConfig from main.js so the test tracks the implementation.
-const mainSrc = fs.readFileSync(new URL('../src/renderer/main.js', import.meta.url), 'utf8');
-const saveSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/);
-assert.ok(saveSrc, 'saveConfig source found in main.js');
-
 async function savedTabs(tabs, closingTabs) {
-    const invokes = [];
-    const context = {
-        console,
-        // _restored: the profiles restore has completed (the normal state by
-        // the time any save fires); the pre-restore guard is tested separately.
-        TabManager: { tabs, _closingTabs: closingTabs, _restored: true },
-        _settingsConfig: {},
-        serializeSplitNode: () => ({ serialized: true }),
-        ipcRenderer: { invoke: async (cmd, payload) => { invokes.push({ cmd, payload }); } },
-    };
-    context.window = context;
-    vm.createContext(context);
-    vm.runInContext(saveSrc[0], context);
-    await context.saveConfig();
-    return invokes[0].payload;
+    const f = loadPersistenceVm({
+        tabs,
+        closingTabs,
+        restored: true,
+    });
+    await f.context.saveConfig();
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0].command, 'save-last-tabs');
+    return f.calls[0].payload;
 }
 
 test('saveConfig skips a tab inside its close window (quit-time save cannot resurrect it)', async () => {
