@@ -49,6 +49,7 @@ const readRenderer = (file) => readFileSync(new URL(`../../src/renderer/${file}`
 const PERSISTENCE_SCRIPTS = [
     'icons.js',
     'utils.js',
+    'modal-manager.js',
     'state.js',
     'split-layout.js',
     'shortcut-utils.js',
