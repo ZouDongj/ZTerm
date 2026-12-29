@@ -1,6 +1,8 @@
 // Static contract tests for the vendored NSIS template and language files:
 // - UPD-01: directory-scoped CreateFileW target lock guard, zero KillProcess /
-//   CheckIfAppIsRunning, placed before NSIS_HOOK_PREINSTALL and in Uninstall
+//   CheckIfAppIsRunning, two-stage path-verified close prompt (WM_CLOSE first,
+//   then user-confirmed handle-verified TerminateProcess), placed before
+//   NSIS_HOOK_PREINSTALL and in Uninstall
 // - UPD-02: dual-install MultiUser fallback in .onInit and un.onInit
 // - LangString key parity and required placeholder references
 import { test } from 'node:test';
@@ -52,7 +54,7 @@ function parseLangStrings(text, langId) {
   return entries;
 }
 
-test('NSIS scripts never invoke CheckIfAppIsRunning, KillProcess, or FindProcess', () => {
+test('NSIS scripts never invoke CheckIfAppIsRunning, KillProcess, FindProcess, or image-name killing', () => {
   for (const [name, raw] of [
     ['installer.nsi', INSTALLER_NSI],
     ['installer.nsh', INSTALLER_NSH],
@@ -64,6 +66,9 @@ test('NSIS scripts never invoke CheckIfAppIsRunning, KillProcess, or FindProcess
       'KillProcess',
       'FindProcessCurrentUser',
       'FindProcess',
+      'taskkill',
+      'Stop-Process',
+      'System::Get',
     ]) {
       assert.equal(
         code.includes(forbidden),
@@ -80,45 +85,173 @@ test('installer.nsi defines DRY UPD-01 target guard macro for both installer and
     '!macro DEFINE_ZTERM_TARGET_GUARD UNPREFIX',
     '!macroend',
   );
+  const macroCode = stripComments(macroBlock);
   assert.match(INSTALLER_NSI, /!insertmacro DEFINE_ZTERM_TARGET_GUARD ""/);
   assert.match(INSTALLER_NSI, /!insertmacro DEFINE_ZTERM_TARGET_GUARD "un\."/);
 
   // CreateFileW probe with GENERIC_WRITE (0x40000000), FILE_SHARE_READ (1), OPEN_EXISTING (3), ?e
-  assert.match(macroBlock, /\$\{FileExists\}\s+"\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe"/);
+  assert.match(macroCode, /\$\{FileExists\}\s+"\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe"/);
   assert.match(
-    macroBlock,
+    macroCode,
     /System::Call\s+'kernel32::CreateFileW\(w\s+"\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe",\s*i\s+0x40000000,\s*i\s+1,\s*p\s+0,\s*i\s+3,\s*i\s+0x80,\s*p\s+0\)\s*p\s*\.r0\s*\?e'/,
   );
 
   // ?e must be popped unconditionally into $1 immediately after CreateFileW
-  const callIdx = macroBlock.indexOf('kernel32::CreateFileW');
-  const afterCall = macroBlock.slice(callIdx);
+  const callIdx = macroCode.indexOf('kernel32::CreateFileW');
+  const afterCall = macroCode.slice(callIdx);
   const nextLine = afterCall.split(/\r?\n/)[1]?.trim() ?? '';
   assert.equal(nextLine, 'Pop $1', 'CreateFileW ?e error code must be popped unconditionally into $1');
 
   // Checks INVALID_HANDLE_VALUE (-1), ERROR_SHARING_VIOLATION (32), and closes valid handles
-  assert.match(macroBlock, /\$\{If\}\s+\$0\s+P=\s+-1/);
-  assert.match(macroBlock, /\$\{If\}\s+\$1\s*=\s*32/);
-  assert.match(macroBlock, /kernel32::CloseHandle\(p r0\)/);
+  assert.match(macroCode, /\$\{If\}\s+\$0\s+P=\s+-1/);
+  assert.match(macroCode, /\$\{If\}\s+\$1\s*=\s*32/);
+  assert.match(macroCode, /kernel32::CloseHandle\(p r0\)/);
 
-  // UpdateMode wait (60 x 200ms = 12s) with single DetailPrint, silent console abort, Retry/Cancel dialog
-  assert.match(macroBlock, /\$\{If\}\s+\$UpdateMode\s*=\s*1/);
-  assert.match(macroBlock, /DetailPrint\s+"\$\(waitingForAppExit\)"/);
-  assert.match(macroBlock, /Push\s+60/);
-  assert.match(macroBlock, /Sleep\s+200/);
-  assert.match(macroBlock, /\$\{If\}\s+\$\{Silent\}/);
-  assert.match(macroBlock, /kernel32::AttachConsole/);
-  assert.match(macroBlock, /FileWrite\s+\$0\s+"\$\(targetAppRunning\)/);
+  // UpdateMode wait (60 x 200ms = 12s) and silent fail-closed console abort remain untouched
+  assert.match(macroCode, /\$\{If\}\s+\$UpdateMode\s*=\s*1/);
+  assert.match(macroCode, /DetailPrint\s+"\$\(waitingForAppExit\)"/);
+  assert.match(macroCode, /Push\s+60/);
+  assert.match(macroCode, /Sleep\s+200/);
+  assert.match(macroCode, /\$\{If\}\s+\$\{Silent\}/);
+  assert.match(macroCode, /kernel32::AttachConsole/);
+  assert.match(macroCode, /FileWrite\s+\$0\s+"\$\(targetAppRunning\)/);
+
+  // Stage 1 prompt: Yes (graceful WM_CLOSE), No (retry_wait), Cancel (default via MB_DEFBUTTON3 -> Abort)
   assert.match(
-    macroBlock,
-    /MessageBox\s+MB_ICONEXCLAMATION\|MB_RETRYCANCEL\s+"\$\(targetAppRunningRetry\)"\s+IDRETRY\s+retry_wait/,
+    macroCode,
+    /MessageBox\s+MB_ICONEXCLAMATION\|MB_YESNOCANCEL\|MB_DEFBUTTON3\s+"\$\(targetAppRunningPrompt\)"\s+IDYES\s+graceful_close\s+IDNO\s+retry_wait/,
   );
-  assert.match(macroBlock, /Abort\s+"\$\(targetAppRunningAbort\)"/);
+  assert.match(macroCode, /Abort\s+"\$\(targetAppRunningAbort\)"/);
 
   // retry_wait performs an immediate check plus brief 1.6s grace poll (Push 8) and loops back
-  const retryWaitBlock = extractBlock(macroBlock, 'retry_wait:', 'Goto prompt_loop');
+  const retryWaitBlock = extractBlock(macroCode, 'retry_wait:', 'Goto prompt_loop');
   assert.match(retryWaitBlock, /Call\s+\$\{UNPREFIX\}ZTermIsTargetBinaryLocked/);
   assert.match(retryWaitBlock, /Push\s+8[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermPollTargetUnlock/);
+});
+
+test('UPD-01 targeted close resolves canonical paths, posts bounded WM_CLOSE first, and verifies handle before TerminateProcess', () => {
+  const macroBlock = extractBlock(
+    INSTALLER_NSI,
+    '!macro DEFINE_ZTERM_TARGET_GUARD UNPREFIX',
+    '!macroend',
+  );
+  const macroCode = stripComments(macroBlock);
+
+  // Canonical target path resolution: FILE_READ_ATTRIBUTES CreateFileW + GetFinalPathNameByHandleW before GetFullPathNameW fallback
+  const canonFn = extractBlock(
+    macroCode,
+    'Function ${UNPREFIX}ZTermResolveCanonicalTargetPath',
+    'FunctionEnd',
+  );
+  const createAttrAt = canonFn.indexOf('CreateFileW(w r3, i 0x80, i 7, p 0, i 3, i 0x80, p 0)');
+  const finalPathAt = canonFn.indexOf('GetFinalPathNameByHandleW');
+  const fullPathAt = canonFn.indexOf('GetFullPathNameW');
+  const normalizeAt = canonFn.indexOf('ZTermNormalizeWin32Path');
+  assert.notEqual(createAttrAt, -1);
+  assert.ok(createAttrAt < finalPathAt, 'CreateFileW(FILE_READ_ATTRIBUTES) precedes GetFinalPathNameByHandleW');
+  assert.ok(finalPathAt < fullPathAt, 'GetFinalPathNameByHandleW precedes GetFullPathNameW fallback');
+  assert.ok(fullPathAt < normalizeAt, 'resolved path passes through ZTermNormalizeWin32Path');
+
+  const normFn = extractBlock(
+    macroCode,
+    'Function ${UNPREFIX}ZTermNormalizeWin32Path',
+    'FunctionEnd',
+  );
+  const uncAt = normFn.indexOf('\\\\?\\UNC\\');
+  const dosAt = normFn.indexOf('\\\\?\\', uncAt + 1);
+  assert.notEqual(uncAt, -1);
+  assert.ok(dosAt > uncAt, '\\\\?\\UNC\\ normalization precedes \\\\?\\ stripping');
+
+  // PID enumeration via K32EnumProcesses with buffer resize
+  const enumFn = extractBlock(
+    macroCode,
+    'Function ${UNPREFIX}ZTermEnumerateProcessIds',
+    'FunctionEnd',
+  );
+  assert.match(enumFn, /kernel32::K32EnumProcesses/);
+  assert.match(enumFn, /IntOp\s+\$2\s+\$2\s*\*\s*4/);
+  assert.match(enumFn, /System::Free\s+\$1/);
+
+  // Handle-scoped QueryFullProcessImageNameW + lstrcmpiW verification
+  const matchFn = extractBlock(
+    macroCode,
+    'Function ${UNPREFIX}ZTermProcessHandleMatchesTarget',
+    'FunctionEnd',
+  );
+  const queryImgAt = matchFn.indexOf('QueryFullProcessImageNameW');
+  const cmpAt = matchFn.indexOf('kernel32::lstrcmpiW');
+  assert.notEqual(queryImgAt, -1);
+  assert.ok(queryImgAt < cmpAt, 'QueryFullProcessImageNameW runs before case-insensitive lstrcmpiW');
+
+  // Top-level window WM_CLOSE enumeration via bounded FindWindowExW + GetWindowThreadProcessId + PostMessageW
+  const postCloseFn = extractBlock(
+    macroCode,
+    'Function ${UNPREFIX}ZTermPostCloseToPidWindows',
+    'FunctionEnd',
+  );
+  assert.match(postCloseFn, /\$\{DoWhile\}\s+\$4\s*<\s*16384/);
+  const findWinAt = postCloseFn.indexOf('user32::FindWindowExW');
+  const winPidAt = postCloseFn.indexOf('user32::GetWindowThreadProcessId');
+  const postMsgAt = postCloseFn.indexOf('user32::PostMessageW(p r1, i 0x0010, p 0, p 0)');
+  assert.notEqual(findWinAt, -1);
+  assert.ok(findWinAt < winPidAt && winPidAt < postMsgAt, 'FindWindowExW -> GetWindowThreadProcessId -> PostMessageW(WM_CLOSE)');
+
+  // Graceful close uses PROCESS_QUERY_LIMITED_INFORMATION (0x1000) and skips self PID
+  const gracefulFn = extractBlock(
+    macroCode,
+    'Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses',
+    'FunctionEnd',
+  );
+  assert.match(gracefulFn, /kernel32::GetCurrentProcessId/);
+  assert.match(gracefulFn, /OpenProcess\(i 0x1000, i 0, i r6\)/);
+  assert.equal(gracefulFn.includes('TerminateProcess'), false, 'graceful close must never call TerminateProcess');
+  const gracefulCloseHandleAt = gracefulFn.indexOf('kernel32::CloseHandle(p r7)');
+  const gracefulPostAt = gracefulFn.indexOf('Call ${UNPREFIX}ZTermPostCloseToPidWindows');
+  assert.notEqual(gracefulCloseHandleAt, -1);
+  assert.ok(gracefulCloseHandleAt < gracefulPostAt, 'graceful close releases query handle before posting WM_CLOSE');
+  assert.match(gracefulFn, /System::Free\s+\$3/);
+  assert.match(gracefulFn, /System::Free\s+\$1/);
+
+  // Force terminate opens ONCE with 0x1001, verifies exact handle via QueryFullProcessImageNameW before TerminateProcess, and closes handle
+  const forceFn = extractBlock(
+    macroCode,
+    'Function ${UNPREFIX}ZTermForceTerminateTargetProcesses',
+    'FunctionEnd',
+  );
+  assert.match(forceFn, /kernel32::GetCurrentProcessId/);
+  const enumCallAt = forceFn.indexOf('Call ${UNPREFIX}ZTermEnumerateProcessIds');
+  const openKillAt = forceFn.indexOf('OpenProcess(i 0x1001, i 0, i r6)');
+  const verifyHandleAt = forceFn.indexOf('Call ${UNPREFIX}ZTermProcessHandleMatchesTarget');
+  const terminateAt = forceFn.indexOf('kernel32::TerminateProcess(p r7, i 1)');
+  const closeKillAt = forceFn.indexOf('kernel32::CloseHandle(p r7)');
+  assert.notEqual(enumCallAt, -1);
+  assert.notEqual(openKillAt, -1);
+  assert.ok(
+    enumCallAt < openKillAt && openKillAt < verifyHandleAt && verifyHandleAt < terminateAt && terminateAt < closeKillAt,
+    'zero-TOCTOU sequence: K32EnumProcesses -> OpenProcess(0x1001) -> QueryFullProcessImageNameW -> TerminateProcess -> CloseHandle',
+  );
+  assert.match(forceFn, /System::Free\s+\$3/);
+  assert.match(forceFn, /System::Free\s+\$1/);
+
+  // Exact interactive prompt flow ordering: Stage 1 (MB_YESNOCANCEL|MB_DEFBUTTON3) -> graceful_close (5s = Push 25) -> Stage 2 (MB_YESNO|MB_DEFBUTTON2) -> force_close (3s = Push 15 + failure notice)
+  const waitFn = extractBlock(
+    macroCode,
+    'Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary',
+    'FunctionEnd',
+  );
+  const gracefulBlock = extractBlock(waitFn, 'graceful_close:', 'force_close:');
+  assert.match(gracefulBlock, /Call\s+\$\{UNPREFIX\}ZTermGracefulCloseTargetProcesses/);
+  assert.match(gracefulBlock, /Push\s+25[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermPollTargetUnlock/);
+  assert.match(
+    gracefulBlock,
+    /MessageBox\s+MB_ICONEXCLAMATION\|MB_YESNO\|MB_DEFBUTTON2\s+"\$\(targetAppForceCloseConfirm\)"\s+IDYES\s+force_close[\s\S]*?Goto\s+prompt_loop/,
+  );
+
+  const forceBlock = extractBlock(waitFn, 'force_close:', 'retry_wait:');
+  assert.match(forceBlock, /Call\s+\$\{UNPREFIX\}ZTermForceTerminateTargetProcesses/);
+  assert.match(forceBlock, /Push\s+15[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermPollTargetUnlock/);
+  assert.match(forceBlock, /MessageBox\s+MB_OK\|MB_ICONEXCLAMATION\s+"\$\(targetAppTerminateFailed\)"/);
+  assert.match(forceBlock, /Goto\s+prompt_loop/);
 });
 
 test('UPD-01 guard runs before NSIS_HOOK_PREINSTALL and before NSIS_HOOK_PREUNINSTALL / Delete', () => {
@@ -209,11 +342,14 @@ test('SimpChinese.nsh and English.nsh share exact LangString key parity and targ
   const zh = parseLangStrings(ZH_NSH, 'LANG_SIMPCHINESE');
   const en = parseLangStrings(EN_NSH, 'LANG_ENGLISH');
   assert.deepEqual([...zh.keys()].sort(), [...en.keys()].sort());
+  assert.equal(zh.has('targetAppRunningRetry'), false, 'obsolete targetAppRunningRetry key removed');
 
   for (const key of [
     'waitingForAppExit',
     'targetAppRunning',
-    'targetAppRunningRetry',
+    'targetAppRunningPrompt',
+    'targetAppForceCloseConfirm',
+    'targetAppTerminateFailed',
     'targetAppRunningAbort',
   ]) {
     for (const [lang, map] of [
