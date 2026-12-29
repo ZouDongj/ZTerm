@@ -931,7 +931,7 @@ Function ${UNPREFIX}ZTermOperateTargetProcesses
               IntOp $R0 $R0 + $8
               ; Wait sequentially up to 16s (80 x 200ms) for this instance to exit
               ; before closing the next so each instance gets its full save window
-              ; without colliding on shared config.json.tmp.
+              ; without concurrent config saves overwriting each other.
               StrCpy $R3 80
               ${DoWhile} $R3 > 0
                 System::Call 'kernel32::WaitForSingleObject(p r7, i 200) i .r8'

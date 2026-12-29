@@ -1,35 +1,51 @@
 //! Crash-safe atomic configuration writes (write unique sibling temp file, fsync, rename).
 //!
-//! Cross-process guarantees:
+//! Cross-process guarantees and known limitations:
 //! - Each write creates a unique same-directory sibling temp file using
-//!   `OpenOptions::create_new(true)` with a sanitized base name, process ID,
-//!   nanosecond timestamp, and process-local monotonic counter. If a candidate
-//!   name already exists (for example, a stale leftover from an earlier crashed
-//!   run after PID reuse), allocation retries up to a small bound so stale
-//!   files never block future saves.
+//!   `OpenOptions::create_new(true)` with a sanitized base name (capped to
+//!   `MAX_TEMP_BASE_LEN`) plus compact hex PID, nanosecond timestamp, and
+//!   process-local monotonic counter. If a candidate name already exists
+//!   (for example, a stale leftover after PID reuse), allocation retries up
+//!   to `MAX_TEMP_CREATE_ATTEMPTS`.
 //! - Concurrent writers in the same or different processes never open, truncate,
 //!   or interleave bytes in the same temp file.
 //! - Bytes are flushed via `sync_all()` and the file handle is closed before
 //!   renaming the temp file over `path`, so readers observe either the complete
-//!   previous file or a complete new file. Concurrent writes resolve as
-//!   last-writer-wins.
-//! - An advisory lock file is intentionally not used: `atomic_write_config` is
-//!   a whole-file replacement rather than read-modify-write, NTFS serializes
-//!   directory-entry replacement, and avoiding a lock file avoids leaving
-//!   extra lock artifacts in user configuration directories.
+//!   previous file or a complete new file.
 //! - A `Drop` guard removes the temp file on any error or unwind before the
 //!   rename commits.
+//! - On the first save per `(directory, base)` per process, a bounded sweep
+//!   removes stale regular-file temp siblings older than `STALE_TEMP_MAX_AGE`
+//!   (24 hours) matching generated temp names or the legacy
+//!   `with_extension("json.tmp")` name, so leftovers from hard-killed writers
+//!   or AV interference do not accumulate configs/secrets on disk.
+//! - Known limitation (read-modify-write): while `atomic_write_config` itself
+//!   performs a whole-file replacement that prevents truncation and tearing,
+//!   higher-level `save_*` callers perform read-modify-write outside this
+//!   helper. Two ZTerm processes editing config concurrently resolve as
+//!   last-writer-wins and can lose one writer's update. Unlike
+//!   `known_hosts.rs` (which coordinates via its own `.lock`), no advisory lock
+//!   file is introduced here to avoid extra lock artifacts in config dirs.
+//! - Known limitation (rename contention): transient Windows sharing
+//!   violations during `rename` are not retried in this helper; they surface
+//!   as errors and `Drop` cleans up the uncommitted temp file.
 
+use std::collections::HashSet;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const MAX_TEMP_BASE_LEN: usize = 128;
+const MAX_TEMP_BASE_LEN: usize = 64;
 const MAX_TEMP_CREATE_ATTEMPTS: u64 = 16;
+const STALE_TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_STALE_SWEEP_ENTRIES: usize = 256;
 
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SWEPT_TARGETS: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
 
+#[derive(Debug)]
 struct TempFileGuard {
     path: PathBuf,
     active: bool,
@@ -91,7 +107,7 @@ fn sanitized_temp_base(path: &Path) -> io::Result<String> {
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "config path has no file name"))?
         .to_string_lossy();
-    let mut sanitized: String = raw
+    let sanitized: String = raw
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
@@ -101,9 +117,6 @@ fn sanitized_temp_base(path: &Path) -> io::Result<String> {
             }
         })
         .collect();
-    if sanitized.len() > MAX_TEMP_BASE_LEN {
-        sanitized.truncate(MAX_TEMP_BASE_LEN);
-    }
     let trimmed = sanitized.trim_matches('.');
     let mut base = if trimmed.is_empty() {
         "config".to_string()
@@ -114,11 +127,98 @@ fn sanitized_temp_base(path: &Path) -> io::Result<String> {
     if is_windows_reserved_stem(stem) {
         base.insert(0, '_');
     }
+    if base.len() > MAX_TEMP_BASE_LEN {
+        base.truncate(MAX_TEMP_BASE_LEN);
+        let trimmed_len = base.trim_end_matches('.').len();
+        base.truncate(trimmed_len);
+    }
+    if base.is_empty() {
+        base.push_str("config");
+    }
     Ok(base)
 }
 
 fn format_temp_file_name(base: &str, pid: u32, nanos: u128, seq: u64) -> String {
-    format!("{base}.{pid}-{nanos}-{seq}.tmp")
+    format!("{base}.{pid:x}-{nanos:x}-{seq:x}.tmp")
+}
+
+fn is_generated_temp_name(name: &str, base: &str) -> bool {
+    let Some(rest) = name.strip_prefix(base) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('.') else {
+        return false;
+    };
+    let Some(stamp) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    let mut parts = stamp.split('-');
+    let Some(pid) = parts.next() else {
+        return false;
+    };
+    let Some(nanos) = parts.next() else {
+        return false;
+    };
+    let Some(seq) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    [pid, nanos, seq]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn sweep_stale_temp_siblings(dir: &Path, base: &str, legacy_path: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let legacy_name = legacy_path.file_name();
+    let now = SystemTime::now();
+    for entry in entries.take(MAX_STALE_SWEEP_ENTRIES).flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let matches_legacy = legacy_name.is_some_and(|legacy| file_name == legacy);
+        let matches_generated = file_name
+            .to_str()
+            .is_some_and(|name| is_generated_temp_name(name, base));
+        if !matches_legacy && !matches_generated {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn sweep_stale_once_for_target(target: &Path, base: &str) {
+    let dir = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let key = (dir.to_path_buf(), base.to_string());
+    let swept = SWEPT_TARGETS.get_or_init(|| Mutex::new(HashSet::new()));
+    let should_sweep = swept
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(key);
+    if should_sweep {
+        sweep_stale_temp_siblings(
+            dir,
+            base,
+            &target.with_extension("json.tmp"),
+            STALE_TEMP_MAX_AGE,
+        );
+    }
 }
 
 fn create_unique_temp_sibling_with<F>(
@@ -167,9 +267,11 @@ fn create_unique_temp_sibling(
 /// rename it over the target, so a crash mid-write or a concurrent writer
 /// cannot truncate or corrupt an existing config (rename replaces an existing
 /// destination). Any leftover temp file is removed when a step fails or unwinds.
+/// Concurrent read-modify-write callers remain last-writer-wins.
 /// Split from save_config for unit testing.
 pub(crate) fn atomic_write_config(path: &Path, content: &str) -> io::Result<()> {
     let base = sanitized_temp_base(path)?;
+    sweep_stale_once_for_target(path, &base);
     let (file, mut guard) = create_unique_temp_sibling(path, &base)?;
     // Consume and close `file` inside write_and_sync_temp before either
     // rename or Drop cleanup runs on Windows.
@@ -205,10 +307,29 @@ mod tests {
     use crate::account_dirs::config_test_dir;
     use std::collections::HashSet;
     use std::sync::{Arc, Barrier, Mutex};
+    use std::time::Instant;
 
     const ENV_TARGET: &str = "ZTERM_ATOMIC_TEST_TARGET";
     const ENV_WRITER_ID: &str = "ZTERM_ATOMIC_TEST_WRITER_ID";
     const ENV_ITERATIONS: &str = "ZTERM_ATOMIC_TEST_ITERATIONS";
+    const INITIAL_SENTINEL_WRITER: usize = 999;
+
+    struct ProcessCleanup {
+        dir: PathBuf,
+        children: Vec<Option<std::process::Child>>,
+    }
+
+    impl Drop for ProcessCleanup {
+        fn drop(&mut self) {
+            for slot in &mut self.children {
+                if let Some(mut child) = slot.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 
     fn build_payload(writer_id: usize, seq: usize, large: bool) -> String {
         let pad_len = if large { 64 * 1024 } else { 16 };
@@ -219,7 +340,7 @@ mod tests {
         )
     }
 
-    fn verify_payload(raw: &str) {
+    fn verify_payload(raw: &str) -> usize {
         let value: serde_json::Value =
             serde_json::from_str(raw).unwrap_or_else(|e| panic!("corrupt JSON ({e}): {raw:.200}"));
         let writer_id = value["writer"].as_u64().expect("writer field") as usize;
@@ -234,6 +355,13 @@ mod tests {
             pad.chars().all(|c| c == expected_char),
             "mixed writer bytes detected for writer {writer_id}"
         );
+        writer_id
+    }
+
+    fn write_with_mtime(path: &Path, content: &str, mtime: SystemTime) {
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        file.set_modified(mtime).unwrap();
     }
 
     #[test]
@@ -254,8 +382,61 @@ mod tests {
         assert_eq!(sanitized_temp_base(Path::new("...")).unwrap(), "config");
         let long_name = format!("{}.json", "x".repeat(220));
         let base = sanitized_temp_base(Path::new(&long_name)).unwrap();
-        assert!(base.len() <= MAX_TEMP_BASE_LEN);
+        assert_eq!(base.len(), MAX_TEMP_BASE_LEN);
+        let long_reserved = format!("CON.{}", "y".repeat(220));
+        let reserved_base = sanitized_temp_base(Path::new(&long_reserved)).unwrap();
+        assert!(reserved_base.starts_with("_CON."));
+        assert_eq!(reserved_base.len(), MAX_TEMP_BASE_LEN);
         assert!(sanitized_temp_base(Path::new("..")).is_err());
+
+        let formatted = format_temp_file_name("config.json", 0x1a2b, 0xdead_beef, 0xf);
+        assert_eq!(formatted, "config.json.1a2b-deadbeef-f.tmp");
+        assert!(is_generated_temp_name(&formatted, "config.json"));
+        assert!(is_generated_temp_name(
+            "config.json.1234-1735456789000000000-0.tmp",
+            "config.json"
+        ));
+        assert!(!is_generated_temp_name(
+            "config.json.user-note.tmp",
+            "config.json"
+        ));
+        assert!(!is_generated_temp_name("other.tmp", "config.json"));
+    }
+
+    #[test]
+    fn sweep_stale_temp_siblings_removes_only_old_matching_files() {
+        let dir = config_test_dir("atomic-stale-sweep");
+        let target = dir.join("config.json");
+        let base = sanitized_temp_base(&target).unwrap();
+        let legacy = target.with_extension("json.tmp");
+        let stale_time = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+
+        let old_generated = dir.join(format_temp_file_name(&base, 0x123, 0x456, 0x0));
+        let old_decimal = dir.join("config.json.1234-56789-2.tmp");
+        let fresh_generated = dir.join(format_temp_file_name(&base, 0x123, 0x456, 0x1));
+        let old_unrelated = dir.join("unrelated.tmp");
+        let old_unrelated_prefixed = dir.join("config.json.backup.tmp");
+        let old_dir = dir.join(format_temp_file_name(&base, 0x123, 0x456, 0x2));
+
+        write_with_mtime(&old_generated, "stale-hex", stale_time);
+        write_with_mtime(&old_decimal, "stale-dec", stale_time);
+        write_with_mtime(&legacy, "stale-legacy", stale_time);
+        std::fs::write(&fresh_generated, "in-flight").unwrap();
+        write_with_mtime(&old_unrelated, "keep-unrelated", stale_time);
+        write_with_mtime(&old_unrelated_prefixed, "keep-backup", stale_time);
+        std::fs::create_dir(&old_dir).unwrap();
+
+        sweep_stale_temp_siblings(&dir, &base, &legacy, STALE_TEMP_MAX_AGE);
+
+        assert!(!old_generated.exists());
+        assert!(!old_decimal.exists());
+        assert!(!legacy.exists());
+        assert!(fresh_generated.exists());
+        assert!(old_unrelated.exists());
+        assert!(old_unrelated_prefixed.exists());
+        assert!(old_dir.is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -276,8 +457,7 @@ mod tests {
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                assert!(name.starts_with("config.json."));
-                assert!(name.ends_with(".tmp"));
+                assert!(is_generated_temp_name(&name, &base));
                 assert!(
                     seen.insert(guard.path().to_path_buf()),
                     "duplicate temp path"
@@ -351,6 +531,27 @@ mod tests {
     }
 
     #[test]
+    fn unique_temp_allocation_fails_after_retry_exhaustion() {
+        let dir = config_test_dir("atomic-retry-exhaustion");
+        let target = dir.join("config.json");
+        let base = sanitized_temp_base(&target).unwrap();
+        let pid = std::process::id();
+        let colliding = target.with_file_name(format_temp_file_name(&base, pid, 100, 0));
+        std::fs::write(&colliding, "occupied").unwrap();
+
+        let mut attempts = 0u64;
+        let err = create_unique_temp_sibling_with(&target, &base, pid, || {
+            attempts += 1;
+            (100, 0)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(attempts, MAX_TEMP_CREATE_ATTEMPTS);
+        assert_eq!(std::fs::read_to_string(&colliding).unwrap(), "occupied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn atomic_write_config_error_paths_preserve_target_and_leave_no_temp_files() {
         let dir = config_test_dir("atomic-error-paths");
 
@@ -416,7 +617,7 @@ mod tests {
     fn atomic_write_config_concurrent_threads_never_corrupt_target() {
         let dir = config_test_dir("atomic-concurrent-threads");
         let target = dir.join("config.json");
-        atomic_write_config(&target, &build_payload(0, 0, false)).unwrap();
+        atomic_write_config(&target, &build_payload(INITIAL_SENTINEL_WRITER, 0, false)).unwrap();
 
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let barrier = Arc::new(Barrier::new(6));
@@ -428,13 +629,25 @@ mod tests {
             readers.push(std::thread::spawn(move || {
                 barrier.wait();
                 let mut reads = 0usize;
+                let mut saw_writer = false;
+                let mut read_errors = Vec::new();
                 while !done.load(Ordering::Relaxed) || reads < 5 {
-                    if let Ok(raw) = std::fs::read_to_string(&target) {
-                        verify_payload(&raw);
-                        reads += 1;
+                    match std::fs::read_to_string(&target) {
+                        Ok(raw) => {
+                            if verify_payload(&raw) != INITIAL_SENTINEL_WRITER {
+                                saw_writer = true;
+                            }
+                            reads += 1;
+                        }
+                        Err(err) => {
+                            read_errors.push(format!("{err:?}"));
+                            if read_errors.len() >= 5 {
+                                break;
+                            }
+                        }
                     }
                 }
-                reads
+                (reads, saw_writer, read_errors)
             }));
         }
 
@@ -456,10 +669,19 @@ mod tests {
         }
         done.store(true, Ordering::Relaxed);
         for reader in readers {
-            assert!(reader.join().unwrap() > 0);
+            let (reads, saw_writer, read_errors) = reader.join().unwrap();
+            assert!(
+                read_errors.is_empty(),
+                "unexpected read errors during concurrent writes: {read_errors:?}"
+            );
+            assert!(reads > 0);
+            assert!(
+                saw_writer || verify_payload(&std::fs::read_to_string(&target).unwrap()) < 4,
+                "expected to observe a writer payload"
+            );
         }
 
-        verify_payload(&std::fs::read_to_string(&target).unwrap());
+        assert!(verify_payload(&std::fs::read_to_string(&target).unwrap()) < 4);
         assert!(temp_siblings(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -482,10 +704,13 @@ mod tests {
     fn atomic_write_config_concurrent_processes_never_corrupt_target() {
         let dir = config_test_dir("atomic-concurrent-processes");
         let target = dir.join("config.json");
-        atomic_write_config(&target, &build_payload(0, 0, false)).unwrap();
+        atomic_write_config(&target, &build_payload(INITIAL_SENTINEL_WRITER, 0, false)).unwrap();
 
         let exe = std::env::current_exe().unwrap();
-        let mut children = Vec::new();
+        let mut cleanup = ProcessCleanup {
+            dir: dir.clone(),
+            children: Vec::new(),
+        };
         for writer_id in 0..3 {
             let child = std::process::Command::new(&exe)
                 .arg("--exact")
@@ -496,17 +721,24 @@ mod tests {
                 .env(ENV_ITERATIONS, "40")
                 .spawn()
                 .unwrap();
-            children.push(child);
+            cleanup.children.push(Some(child));
         }
 
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut reads = 0usize;
+        let mut read_errors = Vec::new();
         loop {
-            if let Ok(raw) = std::fs::read_to_string(&target) {
-                verify_payload(&raw);
-                reads += 1;
+            match std::fs::read_to_string(&target) {
+                Ok(raw) => {
+                    verify_payload(&raw);
+                    reads += 1;
+                }
+                Err(err) => {
+                    read_errors.push(format!("{err:?}"));
+                }
             }
             let mut all_done = true;
-            for child in &mut children {
+            for child in cleanup.children.iter_mut().flatten() {
                 if child.try_wait().unwrap().is_none() {
                     all_done = false;
                 }
@@ -514,16 +746,28 @@ mod tests {
             if all_done {
                 break;
             }
+            assert!(
+                Instant::now() < deadline,
+                "cross-process writers exceeded 60s deadline"
+            );
         }
-        for mut child in children {
+        for slot in &mut cleanup.children {
+            let mut child = slot.take().unwrap();
             assert!(
                 child.wait().unwrap().success(),
                 "cross-process writer exited with failure"
             );
         }
+        assert!(
+            read_errors.is_empty(),
+            "unexpected read errors during cross-process writes: {read_errors:?}"
+        );
         assert!(reads > 0);
-        verify_payload(&std::fs::read_to_string(&target).unwrap());
+        let final_writer = verify_payload(&std::fs::read_to_string(&target).unwrap());
+        assert!(
+            final_writer < 3,
+            "final target still holds sentinel payload (worker test may not have run)"
+        );
         assert!(temp_siblings(&dir).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
