@@ -9502,7 +9502,8 @@ mod tests {
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
         std::fs::write(&anchor, r#"{ "dataDir": "D:/zterm-data" }"#).unwrap();
         // Mark the anchor read-only so its atomic rename fails on Windows.
-        let mut perms = std::fs::metadata(&anchor).unwrap().permissions();
+        let orig_perms = std::fs::metadata(&anchor).unwrap().permissions();
+        let mut perms = orig_perms.clone();
         perms.set_readonly(true);
         std::fs::set_permissions(&anchor, perms).unwrap();
         let err = restore_default_data_dir(
@@ -9511,9 +9512,7 @@ mod tests {
             &json!({ "appearance": { "fontSize": 20 } }),
         )
         .expect_err("an anchor write failure must error");
-        let mut writable = std::fs::metadata(&anchor).unwrap().permissions();
-        writable.set_readonly(false);
-        std::fs::set_permissions(&anchor, writable).unwrap();
+        std::fs::set_permissions(&anchor, orig_perms).unwrap();
         assert!(err.contains("write "), "unexpected error text: {err}");
         // The default-dir copy did land, and the anchor kept its old content.
         let written_default: Value =
@@ -18489,7 +18488,8 @@ mod tests {
             &json!({ "appearance": { "fontSize": 12 } }),
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&primary).unwrap().permissions();
+        let orig_perms = std::fs::metadata(&primary).unwrap().permissions();
+        let mut perms = orig_perms.clone();
         perms.set_readonly(true);
         std::fs::set_permissions(&primary, perms).unwrap();
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
@@ -18499,9 +18499,7 @@ mod tests {
             &anchor,
             &json!({ "appearance": { "fontSize": 20 } }),
         );
-        let mut writable = std::fs::metadata(&primary).unwrap().permissions();
-        writable.set_readonly(false);
-        std::fs::set_permissions(&primary, writable).unwrap();
+        std::fs::set_permissions(&primary, orig_perms).unwrap();
         assert!(save_res.is_err());
         assert_eq!(std::fs::read_to_string(&anchor).unwrap(), "{\"dataDir\":");
         assert_eq!(
@@ -18619,7 +18617,8 @@ mod tests {
         write_config_to_dir(anchor.parent().unwrap(), &json!({ "dataDir": "original" })).unwrap();
         write_config_to_dir(&target, &json!({ "keep": "target" })).unwrap();
         let target_config = target.join("config.json");
-        let mut perms = std::fs::metadata(&target_config).unwrap().permissions();
+        let orig_perms = std::fs::metadata(&target_config).unwrap().permissions();
+        let mut perms = orig_perms.clone();
         perms.set_readonly(true);
         std::fs::set_permissions(&target_config, perms).unwrap();
         let target_before = std::fs::read_to_string(&target_config).unwrap();
@@ -18631,9 +18630,7 @@ mod tests {
             &target.to_string_lossy(),
             true,
         );
-        let mut writable = std::fs::metadata(&target_config).unwrap().permissions();
-        writable.set_readonly(false);
-        std::fs::set_permissions(&target_config, writable).unwrap();
+        std::fs::set_permissions(&target_config, orig_perms).unwrap();
         assert!(failed.get("error").is_some());
         assert_eq!(std::fs::read_to_string(&anchor).unwrap(), pointer_before);
         assert_eq!(
