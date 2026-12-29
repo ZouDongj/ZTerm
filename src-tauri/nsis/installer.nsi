@@ -767,7 +767,9 @@ Function ${UNPREFIX}ZTermProcessHandleMatchesTarget
   Exch $0
 FunctionEnd
 
-; Post non-blocking WM_CLOSE (0x0010) to visible top-level windows of targetPid.
+; Post non-blocking WM_CLOSE (0x0010) to visible non-tool top-level windows of targetPid.
+; Excludes WS_EX_TOOLWINDOW (0x80) windows such as tao's "Tao Thread Event Target"
+; so cancelling quit never destroys the backend event target window.
 ; Returns on stack: count of PostMessageW calls that succeeded (non-zero).
 Function ${UNPREFIX}ZTermPostCloseToPidWindows
   Exch $0 ; targetPid
@@ -781,7 +783,7 @@ Function ${UNPREFIX}ZTermPostCloseToPidWindows
 
   StrCpy $4 0 ; collectedCount
   StrCpy $5 0 ; postedCount
-  ; Snapshot matching visible HWNDs (up to 512 = 2048 bytes on 32-bit NSIS) before
+  ; Snapshot matching HWNDs (up to 512 = 2048 bytes on 32-bit NSIS) before
   ; posting WM_CLOSE so DestroyWindow cannot invalidate FindWindowExW mid-walk.
   System::Alloc 2048
   Pop $6
@@ -802,10 +804,15 @@ Function ${UNPREFIX}ZTermPostCloseToPidWindows
       ${AndIf} $2 = $0
         System::Call 'user32::IsWindowVisible(p r1) i .r7'
         ${If} $7 <> 0
-          IntOp $2 $4 * 4
-          ${IntPtrOp} $2 $6 + $2
-          System::Call '*$2(p r1)'
-          IntOp $4 $4 + 1
+          ; GWL_EXSTYLE (-20): skip WS_EX_TOOLWINDOW (0x80) helper/event windows.
+          System::Call 'user32::GetWindowLongW(p r1, i -20) i .r7'
+          IntOp $7 $7 & 0x80
+          ${If} $7 = 0
+            IntOp $2 $4 * 4
+            ${IntPtrOp} $2 $6 + $2
+            System::Call '*$2(p r1)'
+            IntOp $4 $4 + 1
+          ${EndIf}
         ${EndIf}
       ${EndIf}
       IntOp $3 $3 + 1
@@ -839,9 +846,10 @@ Function ${UNPREFIX}ZTermPostCloseToPidWindows
   Exch $0
 FunctionEnd
 
-; Returns on stack (top -> bottom): matchedCount, postedCount.
-Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
-  Push $0
+; Arg on stack: mode (0 = graceful sequential WM_CLOSE + WaitForSingleObject, 1 = force TerminateProcess).
+; Returns on stack (top -> bottom): matchedCount, actionCount (postedCount or terminatedCount).
+Function ${UNPREFIX}ZTermOperateTargetProcesses
+  Exch $0 ; mode
   Push $1
   Push $2
   Push $3
@@ -852,16 +860,29 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
   Push $8
   Push $9
   Push $R0
+  Push $R1
+  Push $R2
+  Push $R3
 
-  StrCpy $1 0
-  StrCpy $3 0
-  StrCpy $9 0  ; matchedCount
-  StrCpy $R0 0 ; postedCount
+  StrCpy $R1 $0 ; mode
+  StrCpy $1 0   ; pidBuf
+  StrCpy $3 0   ; pathBuf
+  StrCpy $9 0   ; matchedCount
+  StrCpy $R0 0  ; actionCount
+  StrCpy $R3 80 ; 80 x 200ms = 16s shared sequential WaitForSingleObject budget
+
+  ${If} $R1 = 0
+    ; PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | SYNCHRONIZE (0x00100000)
+    StrCpy $R2 0x00101000
+  ${Else}
+    ; PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | PROCESS_TERMINATE (0x0001)
+    StrCpy $R2 0x1001
+  ${EndIf}
 
   Call ${UNPREFIX}ZTermResolveCanonicalTargetPath
   Pop $0
   ${If} $0 == ""
-    Goto graceful_cleanup
+    Goto operate_cleanup
   ${EndIf}
 
   Call ${UNPREFIX}ZTermEnumerateProcessIds
@@ -869,13 +890,13 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
   Pop $2
   ${If} $1 P= 0
   ${OrIf} $2 <= 0
-    Goto graceful_cleanup
+    Goto operate_cleanup
   ${EndIf}
 
   System::Alloc 2048
   Pop $3
   ${If} $3 P= 0
-    Goto graceful_cleanup
+    Goto operate_cleanup
   ${EndIf}
 
   System::Call 'kernel32::GetCurrentProcessId() i .r4'
@@ -886,9 +907,9 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
     System::Call '*$7(i .r6)'
     ${If} $6 <> 0
     ${AndIf} $6 <> $4
-      ; PROCESS_QUERY_LIMITED_INFORMATION (0x1000): WoW64-safe path inspection.
-      ; Keep hProc open across WM_CLOSE dispatch so the PID cannot be reused mid-post.
-      System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i r6) p .r7'
+      ; OpenProcess once per PID and verify canonical image path on the exact same
+      ; handle before posting WM_CLOSE or calling TerminateProcess (zero PID-reuse TOCTOU).
+      System::Call 'kernel32::OpenProcess(i R2, i 0, i r6) p .r7'
       ${If} $7 P<> 0
         Push $0
         Push $3
@@ -897,10 +918,28 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
         Pop $8
         ${If} $8 = 1
           IntOp $9 $9 + 1
-          Push $6
-          Call ${UNPREFIX}ZTermPostCloseToPidWindows
-          Pop $8
-          IntOp $R0 $R0 + $8
+          ${If} $R1 = 0
+            Push $6
+            Call ${UNPREFIX}ZTermPostCloseToPidWindows
+            Pop $8
+            ${If} $8 > 0
+              IntOp $R0 $R0 + $8
+              ; Wait sequentially on this process handle before closing the next
+              ; instance so concurrent exits do not collide on shared config.json.tmp.
+              ${DoWhile} $R3 > 0
+                System::Call 'kernel32::WaitForSingleObject(p r7, i 200) i .r8'
+                ${If} $8 = 0
+                  ${Break}
+                ${EndIf}
+                IntOp $R3 $R3 - 1
+              ${Loop}
+            ${EndIf}
+          ${Else}
+            System::Call 'kernel32::TerminateProcess(p r7, i 1) i .r8'
+            ${If} $8 <> 0
+              IntOp $R0 $R0 + 1
+            ${EndIf}
+          ${EndIf}
         ${EndIf}
         System::Call 'kernel32::CloseHandle(p r7)'
       ${EndIf}
@@ -908,7 +947,7 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
     IntOp $5 $5 + 1
   ${Loop}
 
-  graceful_cleanup:
+  operate_cleanup:
   ${If} $3 P<> 0
     System::Free $3
   ${EndIf}
@@ -918,6 +957,9 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
 
   StrCpy $0 $9
   StrCpy $1 $R0
+  Pop $R3
+  Pop $R2
+  Pop $R1
   Pop $R0
   Pop $9
   Pop $8
@@ -932,97 +974,12 @@ Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses
   Exch $0
 FunctionEnd
 
-; Returns on stack: terminatedCount (count of TerminateProcess calls returning non-zero).
-Function ${UNPREFIX}ZTermForceTerminateTargetProcesses
+Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
   Push $0
   Push $1
   Push $2
   Push $3
   Push $4
-  Push $5
-  Push $6
-  Push $7
-  Push $8
-  Push $9
-
-  StrCpy $1 0
-  StrCpy $3 0
-  StrCpy $9 0 ; terminatedCount
-
-  Call ${UNPREFIX}ZTermResolveCanonicalTargetPath
-  Pop $0
-  ${If} $0 == ""
-    Goto force_cleanup
-  ${EndIf}
-
-  Call ${UNPREFIX}ZTermEnumerateProcessIds
-  Pop $1
-  Pop $2
-  ${If} $1 P= 0
-  ${OrIf} $2 <= 0
-    Goto force_cleanup
-  ${EndIf}
-
-  System::Alloc 2048
-  Pop $3
-  ${If} $3 P= 0
-    Goto force_cleanup
-  ${EndIf}
-
-  System::Call 'kernel32::GetCurrentProcessId() i .r4'
-  StrCpy $5 0
-  ${DoWhile} $5 < $2
-    IntOp $7 $5 * 4
-    ${IntPtrOp} $7 $1 + $7
-    System::Call '*$7(i .r6)'
-    ${If} $6 <> 0
-    ${AndIf} $6 <> $4
-      ; Open once with PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE (0x1001)
-      ; and verify the same handle via QueryFullProcessImageNameW to eliminate PID-reuse TOCTOU.
-      System::Call 'kernel32::OpenProcess(i 0x1001, i 0, i r6) p .r7'
-      ${If} $7 P<> 0
-        Push $0
-        Push $3
-        Push $7
-        Call ${UNPREFIX}ZTermProcessHandleMatchesTarget
-        Pop $8
-        ${If} $8 = 1
-          System::Call 'kernel32::TerminateProcess(p r7, i 1) i .r8'
-          ${If} $8 <> 0
-            IntOp $9 $9 + 1
-          ${EndIf}
-        ${EndIf}
-        System::Call 'kernel32::CloseHandle(p r7)'
-      ${EndIf}
-    ${EndIf}
-    IntOp $5 $5 + 1
-  ${Loop}
-
-  force_cleanup:
-  ${If} $3 P<> 0
-    System::Free $3
-  ${EndIf}
-  ${If} $1 P<> 0
-    System::Free $1
-  ${EndIf}
-
-  StrCpy $0 $9
-  Pop $9
-  Pop $8
-  Pop $7
-  Pop $6
-  Pop $5
-  Pop $4
-  Pop $3
-  Pop $2
-  Pop $1
-  Exch $0
-FunctionEnd
-
-Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
-  Push $0
-  Push $1
-  Push $2
   Call ${UNPREFIX}ZTermIsTargetBinaryLocked
   Pop $0
   ${If} $0 = 0
@@ -1071,7 +1028,9 @@ Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
       Goto done
     ${EndIf}
     DetailPrint "$(waitingForAppExit)"
-    Call ${UNPREFIX}ZTermGracefulCloseTargetProcesses
+    System::Call 'kernel32::GetTickCount64() l .r3'
+    Push 0
+    Call ${UNPREFIX}ZTermOperateTargetProcesses
     Pop $1 ; matchedCount
     Pop $2 ; postedCount
 
@@ -1092,16 +1051,36 @@ Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
         Goto done
       ${EndIf}
     ${Else}
-      ; Poll up to 5s (25 x 200ms) for graceful WM_CLOSE exit.
-      Push 25
-      Call ${UNPREFIX}ZTermPollTargetUnlock
+      Call ${UNPREFIX}ZTermIsTargetBinaryLocked
       Pop $0
       ${If} $0 = 0
         Goto done
       ${EndIf}
+      ; Finish any remaining share of the 16s (80 x 200ms) graceful exit budget
+      ; when processes exited cleanly and a transient file lock lingers briefly.
+      System::Call 'kernel32::GetTickCount64() l .r4'
+      System::Int64Op $4 - $3
+      Pop $4
+      ${If} $4 L< 16000
+        System::Int64Op 16000 - $4
+        Pop $4
+        IntOp $4 $4 + 199
+        IntOp $4 $4 / 200
+        ${If} $4 > 80
+          StrCpy $4 80
+        ${EndIf}
+        ${If} $4 > 0
+          Push $4
+          Call ${UNPREFIX}ZTermPollTargetUnlock
+          Pop $0
+          ${If} $0 = 0
+            Goto done
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
     ${EndIf}
 
-    ; Stage 2 (if still locked after 5s or no closeable window received WM_CLOSE):
+    ; Stage 2 (if still locked after 16s or no closeable main window received WM_CLOSE):
     ; safe default focus on No (MB_DEFBUTTON2).
     MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "$(targetAppForceCloseConfirm)" IDYES force_close
     Goto prompt_loop
@@ -1112,9 +1091,11 @@ Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
     ${If} $0 = 0
       Goto done
     ${EndIf}
-    Call ${UNPREFIX}ZTermForceTerminateTargetProcesses
-    Pop $1 ; terminatedCount
-    ${If} $1 = 0
+    Push 1
+    Call ${UNPREFIX}ZTermOperateTargetProcesses
+    Pop $1 ; matchedCount
+    Pop $2 ; terminatedCount
+    ${If} $2 = 0
       Call ${UNPREFIX}ZTermIsTargetBinaryLocked
       Pop $0
       ${If} $0 = 0
@@ -1149,6 +1130,8 @@ Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary
     Goto prompt_loop
 
   done:
+    Pop $4
+    Pop $3
     Pop $2
     Pop $1
     Pop $0

@@ -189,7 +189,7 @@ test('UPD-01 targeted close resolves canonical paths, posts bounded WM_CLOSE fir
   assert.match(matchFn, /\$\{AndIf\}\s+\$3\s*<\s*1020/);
   assert.match(matchFn, /\$\{If\}\s+\$3\s*=\s*2/);
 
-  // Top-level window WM_CLOSE enumeration via bounded FindWindowExW + GetWindowThreadProcessId + IsWindowVisible snapshot before PostMessageW returning postedCount
+  // Top-level window WM_CLOSE enumeration via bounded FindWindowExW + GetWindowThreadProcessId + IsWindowVisible + WS_EX_TOOLWINDOW exclusion before PostMessageW returning postedCount
   const postCloseFn = extractBlock(
     macroCode,
     'Function ${UNPREFIX}ZTermPostCloseToPidWindows',
@@ -199,60 +199,75 @@ test('UPD-01 targeted close resolves canonical paths, posts bounded WM_CLOSE fir
   const findWinAt = postCloseFn.indexOf('user32::FindWindowExW');
   const winPidAt = postCloseFn.indexOf('user32::GetWindowThreadProcessId');
   const visAt = postCloseFn.indexOf('user32::IsWindowVisible');
+  const exStyleAt = postCloseFn.indexOf('user32::GetWindowLongW(p r1, i -20)');
+  const toolMaskAt = postCloseFn.indexOf('IntOp $7 $7 & 0x80');
+  const toolZeroAt = postCloseFn.indexOf('${If} $7 = 0', toolMaskAt);
   const postMsgAt = postCloseFn.indexOf('user32::PostMessageW(p r3, i 0x0010, p 0, p 0) i .r7');
   assert.notEqual(findWinAt, -1);
   assert.notEqual(visAt, -1);
+  assert.notEqual(exStyleAt, -1);
+  assert.notEqual(toolMaskAt, -1);
+  assert.notEqual(toolZeroAt, -1);
   assert.notEqual(postMsgAt, -1);
-  assert.ok(findWinAt < winPidAt && winPidAt < visAt && visAt < postMsgAt, 'FindWindowExW -> GetWindowThreadProcessId -> IsWindowVisible snapshot -> PostMessageW(WM_CLOSE)');
-  assert.match(postCloseFn, /\$\{If\}\s+\$7\s*<>\s*0[\s\S]*?IntOp\s+\$5\s+\$5\s*\+\s*1/);
+  assert.ok(
+    findWinAt < winPidAt && winPidAt < visAt && visAt < exStyleAt && exStyleAt < toolMaskAt && toolMaskAt < toolZeroAt && toolZeroAt < postMsgAt,
+    'FindWindowExW -> GetWindowThreadProcessId -> IsWindowVisible -> GetWindowLongW(-20) & 0x80 exclusion -> PostMessageW(WM_CLOSE)',
+  );
+  const postMsgReturnSlice = postCloseFn.slice(postMsgAt);
+  assert.match(postMsgReturnSlice, /\$\{If\}\s+\$7\s*<>\s*0[\s\S]*?IntOp\s+\$5\s+\$5\s*\+\s*1/);
   assert.match(postCloseFn, /System::Free\s+\$6/);
 
-  // Graceful close uses PROCESS_QUERY_LIMITED_INFORMATION (0x1000), skips self PID, and holds hProc open past WM_CLOSE dispatch
-  const gracefulFn = extractBlock(
-    macroCode,
-    'Function ${UNPREFIX}ZTermGracefulCloseTargetProcesses',
-    'FunctionEnd',
+  // Unified DRY process operator: single K32EnumProcesses loop, mode 0 = 0x00101000 + sequential WaitForSingleObject (80 x 200ms = 16s), mode 1 = 0x1001 + handle-verified TerminateProcess
+  assert.equal(macroCode.includes('ZTermGracefulCloseTargetProcesses'), false, 'duplicate graceful loop removed');
+  assert.equal(macroCode.includes('ZTermForceTerminateTargetProcesses'), false, 'duplicate force loop removed');
+  assert.equal(
+    (macroCode.match(/Call\s+\$\{UNPREFIX\}ZTermEnumerateProcessIds/g) ?? []).length,
+    1,
+    'K32EnumProcesses enumeration loop lives in one shared ZTermOperateTargetProcesses helper',
   );
-  assert.match(gracefulFn, /kernel32::GetCurrentProcessId/);
-  assert.match(gracefulFn, /OpenProcess\(i 0x1000, i 0, i r6\)/);
-  assert.equal(gracefulFn.includes('TerminateProcess'), false, 'graceful close must never call TerminateProcess');
-  const gracefulPostAt = gracefulFn.indexOf('Call ${UNPREFIX}ZTermPostCloseToPidWindows');
-  const gracefulCloseHandleAt = gracefulFn.indexOf('kernel32::CloseHandle(p r7)');
-  assert.notEqual(gracefulPostAt, -1);
-  assert.notEqual(gracefulCloseHandleAt, -1);
-  assert.ok(gracefulPostAt < gracefulCloseHandleAt, 'graceful close holds OpenProcess(0x1000) handle past WM_CLOSE dispatch');
-  assert.match(gracefulFn, /System::Free\s+\$3/);
-  assert.match(gracefulFn, /System::Free\s+\$1/);
 
-  // Force terminate opens ONCE with 0x1001, verifies exact handle via QueryFullProcessImageNameW, gates TerminateProcess on $8 = 1, and closes handle
-  const forceFn = extractBlock(
+  const opFn = extractBlock(
     macroCode,
-    'Function ${UNPREFIX}ZTermForceTerminateTargetProcesses',
+    'Function ${UNPREFIX}ZTermOperateTargetProcesses',
     'FunctionEnd',
   );
-  assert.match(forceFn, /kernel32::GetCurrentProcessId/);
-  assert.equal((forceFn.match(/OpenProcess/g) ?? []).length, 1, 'force terminate opens process handle once');
-  const enumCallAt = forceFn.indexOf('Call ${UNPREFIX}ZTermEnumerateProcessIds');
-  const openKillAt = forceFn.indexOf('OpenProcess(i 0x1001, i 0, i r6)');
-  const verifyHandleAt = forceFn.indexOf('Call ${UNPREFIX}ZTermProcessHandleMatchesTarget');
-  const matchGateAt = forceFn.indexOf('${If} $8 = 1', verifyHandleAt);
-  const terminateAt = forceFn.indexOf('kernel32::TerminateProcess(p r7, i 1) i .r8');
-  const closeKillAt = forceFn.indexOf('kernel32::CloseHandle(p r7)');
+  assert.match(opFn, /kernel32::GetCurrentProcessId/);
+  assert.match(opFn, /StrCpy\s+\$R2\s+0x00101000/);
+  assert.match(opFn, /StrCpy\s+\$R2\s+0x1001/);
+  const budgetMatch = opFn.match(/StrCpy\s+\$R3\s+(\d+)/);
+  assert.ok(budgetMatch && Number(budgetMatch[1]) >= 80, 'graceful sequential wait budget is at least 16s (80 x 200ms)');
+  assert.equal((opFn.match(/OpenProcess/g) ?? []).length, 1, 'ZTermOperateTargetProcesses opens each PID handle once');
+
+  const enumCallAt = opFn.indexOf('Call ${UNPREFIX}ZTermEnumerateProcessIds');
+  const openProcAt = opFn.indexOf('OpenProcess(i R2, i 0, i r6)');
+  const verifyHandleAt = opFn.indexOf('Call ${UNPREFIX}ZTermProcessHandleMatchesTarget');
+  const matchGateAt = opFn.indexOf('${If} $8 = 1', verifyHandleAt);
+  const postCloseCallAt = opFn.indexOf('Call ${UNPREFIX}ZTermPostCloseToPidWindows', matchGateAt);
+  const waitObjAt = opFn.indexOf('kernel32::WaitForSingleObject(p r7, i 200)', postCloseCallAt);
+  const terminateAt = opFn.indexOf('kernel32::TerminateProcess(p r7, i 1) i .r8', matchGateAt);
+  const closeProcAt = opFn.indexOf('kernel32::CloseHandle(p r7)');
   assert.notEqual(enumCallAt, -1);
-  assert.notEqual(openKillAt, -1);
+  assert.notEqual(openProcAt, -1);
   assert.notEqual(matchGateAt, -1);
+  assert.notEqual(postCloseCallAt, -1);
+  assert.notEqual(waitObjAt, -1);
+  assert.notEqual(terminateAt, -1);
+  assert.notEqual(closeProcAt, -1);
   assert.ok(
-    enumCallAt < openKillAt &&
-      openKillAt < verifyHandleAt &&
+    enumCallAt < openProcAt &&
+      openProcAt < verifyHandleAt &&
       verifyHandleAt < matchGateAt &&
+      matchGateAt < postCloseCallAt &&
+      postCloseCallAt < waitObjAt &&
+      waitObjAt < closeProcAt &&
       matchGateAt < terminateAt &&
-      terminateAt < closeKillAt,
-    'zero-TOCTOU sequence: K32EnumProcesses -> OpenProcess(0x1001) -> QueryFullProcessImageNameW -> ${If} $8 = 1 -> TerminateProcess -> CloseHandle',
+      terminateAt < closeProcAt,
+    'zero-TOCTOU sequence: K32EnumProcesses -> OpenProcess -> QueryFullProcessImageNameW -> ${If} $8 = 1 -> WM_CLOSE+WaitForSingleObject / TerminateProcess -> CloseHandle',
   );
-  assert.match(forceFn, /System::Free\s+\$3/);
-  assert.match(forceFn, /System::Free\s+\$1/);
+  assert.match(opFn, /System::Free\s+\$3/);
+  assert.match(opFn, /System::Free\s+\$1/);
 
-  // Exact interactive prompt flow ordering, silent pre-checks, stale-lock rechecks, and zero-match / zero-post fast paths
+  // Exact interactive prompt flow ordering, silent pre-checks, stale-lock rechecks, 16s graceful cap, and fast paths
   const waitFn = extractBlock(
     macroCode,
     'Function ${UNPREFIX}ZTermWaitOrPromptTargetBinary',
@@ -261,26 +276,25 @@ test('UPD-01 targeted close resolves canonical paths, posts bounded WM_CLOSE fir
   const silentIfAt = waitFn.indexOf('${If} ${Silent}');
   const silentAbortAt = waitFn.indexOf('Abort', silentIfAt);
   const firstMsgBoxAt = waitFn.indexOf('MessageBox');
-  const gracefulCallAt = waitFn.indexOf('Call ${UNPREFIX}ZTermGracefulCloseTargetProcesses');
-  const forceCallAt = waitFn.indexOf('Call ${UNPREFIX}ZTermForceTerminateTargetProcesses');
+  const firstOpCallAt = waitFn.indexOf('Call ${UNPREFIX}ZTermOperateTargetProcesses');
   assert.notEqual(silentIfAt, -1);
   assert.ok(
-    silentAbortAt < firstMsgBoxAt && silentAbortAt < gracefulCallAt && silentAbortAt < forceCallAt,
-    '${If} ${Silent} + Abort precedes MessageBox, ZTermGracefulCloseTargetProcesses, and ZTermForceTerminateTargetProcesses',
+    silentAbortAt < firstMsgBoxAt && silentAbortAt < firstOpCallAt,
+    '${If} ${Silent} + Abort precedes MessageBox and ZTermOperateTargetProcesses',
   );
 
   const promptPreBlock = extractBlock(waitFn, 'prompt_loop:', 'MessageBox MB_ICONEXCLAMATION|MB_YESNOCANCEL|MB_DEFBUTTON3');
   assert.match(promptPreBlock, /Call\s+\$\{UNPREFIX\}ZTermIsTargetBinaryLocked[\s\S]*?\$\{If\}\s+\$0\s*=\s*0[\s\S]*?Goto\s+done/);
 
   const gracefulBlock = extractBlock(waitFn, 'graceful_close:', 'force_close:');
-  assert.match(gracefulBlock, /Call\s+\$\{UNPREFIX\}ZTermGracefulCloseTargetProcesses[\s\S]*?Pop\s+\$1[\s\S]*?Pop\s+\$2/);
+  assert.match(gracefulBlock, /Push\s+0[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermOperateTargetProcesses[\s\S]*?Pop\s+\$1[\s\S]*?Pop\s+\$2/);
   assert.match(
     gracefulBlock,
     /\$\{If\}\s+\$1\s*=\s*0[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermIsTargetBinaryLocked[\s\S]*?MessageBox\s+MB_OK\|MB_ICONEXCLAMATION\s+"\$\(targetAppTerminateFailed\)"[\s\S]*?Goto\s+prompt_loop/,
   );
   assert.match(
     gracefulBlock,
-    /\$\{If\}\s+\$2\s*=\s*0[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermIsTargetBinaryLocked[\s\S]*?\$\{Else\}[\s\S]*?Push\s+25[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermPollTargetUnlock/,
+    /\$\{If\}\s+\$2\s*=\s*0[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermIsTargetBinaryLocked[\s\S]*?\$\{Else\}[\s\S]*?16000[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermPollTargetUnlock/,
   );
   assert.match(
     gracefulBlock,
@@ -289,12 +303,12 @@ test('UPD-01 targeted close resolves canonical paths, posts bounded WM_CLOSE fir
 
   const forceBlock = extractBlock(waitFn, 'force_close:', 'retry_wait:');
   const forcePreLockAt = forceBlock.indexOf('Call ${UNPREFIX}ZTermIsTargetBinaryLocked');
-  const forceProcCallAt = forceBlock.indexOf('Call ${UNPREFIX}ZTermForceTerminateTargetProcesses');
+  const forceProcCallAt = forceBlock.indexOf('Call ${UNPREFIX}ZTermOperateTargetProcesses');
   assert.notEqual(forcePreLockAt, -1);
   assert.ok(forcePreLockAt < forceProcCallAt, 'force_close rechecks lock at top before terminating');
   assert.match(
     forceBlock,
-    /Call\s+\$\{UNPREFIX\}ZTermForceTerminateTargetProcesses[\s\S]*?Pop\s+\$1[\s\S]*?\$\{If\}\s+\$1\s*=\s*0[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermIsTargetBinaryLocked[\s\S]*?MessageBox\s+MB_OK\|MB_ICONEXCLAMATION\s+"\$\(targetAppTerminateFailed\)"[\s\S]*?Goto\s+prompt_loop/,
+    /Push\s+1[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermOperateTargetProcesses[\s\S]*?Pop\s+\$1[\s\S]*?Pop\s+\$2[\s\S]*?\$\{If\}\s+\$2\s*=\s*0[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermIsTargetBinaryLocked[\s\S]*?MessageBox\s+MB_OK\|MB_ICONEXCLAMATION\s+"\$\(targetAppTerminateFailed\)"[\s\S]*?Goto\s+prompt_loop/,
   );
   assert.match(forceBlock, /Push\s+15[\s\S]*?Call\s+\$\{UNPREFIX\}ZTermPollTargetUnlock/);
   assert.match(forceBlock, /MessageBox\s+MB_OK\|MB_ICONEXCLAMATION\s+"\$\(targetAppTerminateFailed\)"/);
