@@ -2934,6 +2934,8 @@ fn ssh_start_dir_applied(
         && !wrapper_rejected
 }
 
+type CwdWrapperFiles = (Vec<(String, Vec<u8>)>, String);
+
 /// Generate the followCwd RC wrapper files (pure function, unit-testable).
 /// Returns (file list [(remote path, content)], exec command); None for non-bash/zsh shells.
 /// The _zt_cwd printf escapes each literal % in $PWD to %25 so the reader's
@@ -2947,8 +2949,6 @@ fn ssh_start_dir_applied(
 /// before the inner `ZDOTDIR` / rc directory is created, eliminating the 1-RTT
 /// `umask 002/000` window where another local user could plant `.zshenv.zwc`
 /// or sibling startup files inside `ZDOTDIR`.
-type CwdWrapperFiles = (Vec<(String, Vec<u8>)>, String);
-
 fn cwd_wrapper_files(shell: &str, stamp: &str, start_dir: Option<&str>) -> Option<CwdWrapperFiles> {
     if stamp.is_empty()
         || !stamp
@@ -3920,6 +3920,7 @@ async fn disconnect_ssh_handle_bounded<H: russh::client::Handler + 'static>(
     .await;
 }
 
+// Keep individual parameters to avoid churn across the 7 ssh_connect failure sites.
 #[allow(clippy::too_many_arguments)]
 async fn finish_post_handshake_failure<H: russh::client::Handler + 'static>(
     app: &AppHandle,
@@ -10446,6 +10447,8 @@ mod tests {
     // Mimics OpenSSH sftp-server semantics: a rename onto an existing
     // destination fails (bare SSH_FXP_RENAME has no overwrite).
 
+    type SftpOpenCall = (String, russh_sftp::protocol::OpenFlags, Option<u32>);
+
     // Failure injection shared with the handler task: arms specific rename
     // sources / remove targets to fail, so finalize's recovery paths can be
     // exercised deterministically. `opens` fails AFTER the file is created
@@ -10454,8 +10457,6 @@ mod tests {
     // the handler received, the byte-exact protocol evidence mkdir binding
     // tests assert on (Windows FS normalization strips trailing spaces from
     // on-disk names, so the disk alone is not a faithful witness).
-    type SftpOpenCall = (String, russh_sftp::protocol::OpenFlags, Option<u32>);
-
     #[derive(Clone, Default)]
     struct SftpFailures {
         renames: Arc<Mutex<Vec<String>>>,

@@ -953,7 +953,8 @@ mod tests {
             }))
             .unwrap();
             std::fs::write(&ro_path, &original).unwrap();
-            let mut perms = std::fs::metadata(&ro_path).unwrap().permissions();
+            let orig_perms = std::fs::metadata(&ro_path).unwrap().permissions();
+            let mut perms = orig_perms.clone();
             perms.set_readonly(true);
             std::fs::set_permissions(&ro_path, perms).unwrap();
 
@@ -966,12 +967,8 @@ mod tests {
             )
             .await;
 
-            // Clear read-only before assertions so cleanup always succeeds.
-            let mut writable = std::fs::metadata(&ro_path).unwrap().permissions();
-            // Windows-only: clears the read-only attribute; no Unix mode bits exist.
-            #[allow(clippy::permissions_set_readonly_false)]
-            writable.set_readonly(false);
-            std::fs::set_permissions(&ro_path, writable).unwrap();
+            // Restore original permissions before assertions so cleanup always succeeds.
+            std::fs::set_permissions(&ro_path, orig_perms).unwrap();
 
             let ro_err = ro_res.unwrap_err();
             assert!(

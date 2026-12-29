@@ -1589,7 +1589,7 @@ mod tests {
             drops: Arc<AtomicUsize>,
         }
 
-        // Cannot use Waker::noop(): Drop triggers sibling.cancel() under lock.
+        // Cannot use Waker::noop(): Drop triggers sibling.cancel(), proving Waker is dropped outside the driver lock.
         #[allow(clippy::manual_noop_waker)]
         impl Wake for ReentrantCancelWaker {
             fn wake(self: Arc<Self>) {}

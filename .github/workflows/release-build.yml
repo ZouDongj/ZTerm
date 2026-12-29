@@ -3,7 +3,8 @@
 # 2. Download this workflow's artifact and run local Windows WebView2 E2E using its zterm.exe
 #    (GitHub Actions Windows runners lack an interactive desktop session for WebView2).
 # 3. Publish the GitHub Release with that exact CI ZTerm_<version>_x64-setup.exe and SHA256SUMS.txt.
-#    Tag-triggered runs still check manifests against the tag ref, build, and upload candidate artifacts, but do not run local E2E or publish a GitHub Release.
+#    Pushing the v* tag reruns the manifest check, build, and artifact upload as a cross-check only:
+#    that rebuild is not E2E-verified and must not replace the installer from step 1.
 
 name: Release Build
 

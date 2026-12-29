@@ -286,7 +286,7 @@ mod tests {
         );
         // Match amid noise
         assert_eq!(
-            parse_1337_currentdir("prompt ❯ some output\n\u{1b}]1337;CurrentDir=/srv\u{7}\nmore",),
+            parse_1337_currentdir("prompt ❯ some output\n\u{1b}]1337;CurrentDir=/srv\u{7}\nmore"),
             Some("/srv".to_string())
         );
     }

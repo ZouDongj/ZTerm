@@ -18,10 +18,12 @@
 //!
 //! Contract (serve):
 //!   - One JSON "ready" line on stdout (also first JSONL record):
+//!     ```text
 //!     {"type":"ready","version":1,"pid":..,"bind":"127.0.0.1","port":N,
-//!     "hostKeyAlg":"ssh-ed25519","hostKeyFp":"SHA256:...",
-//!     "clientKey":"<dir>/client_key","clientKeyPub":"<dir>/client_key.pub",
-//!     "users":["fa","fb"],"logFile":"<dir>/fixture.jsonl"}
+//!      "hostKeyAlg":"ssh-ed25519","hostKeyFp":"SHA256:...",
+//!      "clientKey":"<dir>/client_key","clientKeyPub":"<dir>/client_key.pub",
+//!      "users":["fa","fb"],"logFile":"<dir>/fixture.jsonl"}
+//!     ```
 //!     `clientKey` is the synthetic OpenSSH private key ZTerm profiles use
 //!     with authType "key" + privateKeyPath; the fixture accepts only it.
 //!   - Every event is appended to fixture.jsonl AND mirrored to stdout, one
@@ -29,13 +31,15 @@
 //!     window-change cols/rows, lifecycle. Data payloads are recorded as byte
 //!     counts only - never key material or terminal content.
 //!   - stdin control, one JSON object per line (UTF-8, LF):
+//!     ```text
 //!     {"op":"disconnect","conn":N}  deterministically disconnects conn N
 //!     {"op":"holdauth","ms":N}      one-shot delay of the NEXT accepted
-//!     publickey auth (batch-02 native
-//!     close-while-connecting probes; emits
-//!     an auth_hold event when consumed)
+//!                                   publickey auth (batch-02 native
+//!                                   close-while-connecting probes; emits
+//!                                   an auth_hold event when consumed)
 //!     {"op":"status"}               active connection summary on stdout
 //!     {"op":"shutdown"}             graceful stop (also on stdin EOF)
+//!     ```
 //!     Results come back as {"type":"control-result",...} lines on stdout.
 //!
 //! Contract (selftest): spawns a child `serve` instance from the same exe and
