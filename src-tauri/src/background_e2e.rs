@@ -661,14 +661,13 @@ fn tick(app: &tauri::AppHandle) -> bool {
                 fail(app, "could not refresh background placement proof");
                 return false;
             }
-        } else if phase == Phase::Shown {
-            if native::health_snapshot(rt)
+        } else if phase == Phase::Shown
+            && native::health_snapshot(rt)
                 .and_then(|status| write_status(rt, status))
                 .is_err()
-            {
-                fail(app, "could not refresh background native guard proof");
-                return false;
-            }
+        {
+            fail(app, "could not refresh background native guard proof");
+            return false;
         }
     }
     true
@@ -749,7 +748,7 @@ mod native {
                     ));
                 }
             }
-            if needed == 0 || needed > 4096 || needed % 2 != 0 {
+            if needed == 0 || needed > 4096 || !needed.is_multiple_of(2) {
                 return Err(format!("invalid desktop name buffer size: {needed}"));
             }
             let mut buf: Vec<u16> = vec![0; (needed as usize) / 2];
@@ -762,7 +761,7 @@ mod native {
                 Some(&mut actual_bytes),
             )
             .map_err(|e| format!("GetUserObjectInformationW(UOI_NAME) failed: {e}"))?;
-            if actual_bytes == 0 || actual_bytes > needed || actual_bytes % 2 != 0 {
+            if actual_bytes == 0 || actual_bytes > needed || !actual_bytes.is_multiple_of(2) {
                 return Err(format!(
                     "invalid desktop name byte length: {actual_bytes} (buffer {needed})"
                 ));
@@ -783,7 +782,7 @@ mod native {
         expected_desktop: &str,
     ) -> Result<(), String> {
         let raw = window.hwnd().map_err(|e| e.to_string())?;
-        let hwnd = HWND(raw.0 as *mut std::ffi::c_void);
+        let hwnd = HWND(raw.0);
         let mut pid = 0;
         unsafe {
             let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -863,7 +862,7 @@ mod native {
 
     pub(super) fn install(window: &tauri::WebviewWindow, rt: &Runtime) -> Result<(), String> {
         let raw = window.hwnd().map_err(|e| e.to_string())?;
-        let hwnd = HWND(raw.0 as *mut std::ffi::c_void);
+        let hwnd = HWND(raw.0);
         let mut pid = 0;
         unsafe {
             let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -1224,7 +1223,7 @@ mod tests {
             "ZTermE2E_11112222\"3333",
             "ZTermE2E_../111122223333",
             "ZTermE2E_11112222\n3333",
-            "ZTermE2E_11112222\03333",
+            "ZTermE2E_11112222\x003333",
             "ZTermE2E_0123456789012345678901234567890123456789012345678",
         ] {
             assert!(

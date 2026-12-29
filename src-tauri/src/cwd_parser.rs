@@ -164,26 +164,26 @@ mod tests {
     fn parse_osc7_bash_rc_wrapper_format() {
         // bash rc wrapper: _zt_cwd() { printf '\033]7;file://%s%s\033\\' "$HOSTNAME" "${PWD//\%/%25}"; }
         // output = ESC]7;file://myserver/home/userESC\
-        let out = format!("\x1b]7;file://myserver/home/user\x1b\\");
+        let out = "\x1b]7;file://myserver/home/user\x1b\\".to_string();
         assert_eq!(parse_osc7_cwd(&out).as_deref(), Some("/home/user"));
         // root directory
-        let out = format!("\x1b]7;file://myserver/\x1b\\");
+        let out = "\x1b]7;file://myserver/\x1b\\".to_string();
         assert_eq!(parse_osc7_cwd(&out).as_deref(), Some("/"));
         // path with spaces/special characters
-        let out = format!("\x1b]7;file://srv/opt/my app/logs\x1b\\");
+        let out = "\x1b]7;file://srv/opt/my app/logs\x1b\\".to_string();
         assert_eq!(parse_osc7_cwd(&out).as_deref(), Some("/opt/my app/logs"));
         // wrapper escapes each literal % to %25; parsing decodes it back
-        let out = format!("\x1b]7;file://srv/data/v2%2520final\x1b\\");
+        let out = "\x1b]7;file://srv/data/v2%2520final\x1b\\".to_string();
         assert_eq!(parse_osc7_cwd(&out).as_deref(), Some("/data/v2%20final"));
         // standard-encoded emitter: %XX escapes (space) are decoded
-        let out = format!("\x1b]7;file://host/home/my%20dir\x1b\\");
+        let out = "\x1b]7;file://host/home/my%20dir\x1b\\".to_string();
         assert_eq!(parse_osc7_cwd(&out).as_deref(), Some("/home/my dir"));
     }
 
     #[test]
     fn parse_osc7_with_bel_terminator() {
         // Some terminal/OSC implementations terminate with BEL
-        let out = format!("\x1b]7;file://host/var/log\x07");
+        let out = "\x1b]7;file://host/var/log\x07".to_string();
         assert_eq!(parse_osc7_cwd(&out).as_deref(), Some("/var/log"));
     }
 
@@ -286,9 +286,7 @@ mod tests {
         );
         // Match amid noise
         assert_eq!(
-            parse_1337_currentdir(&format!(
-                "prompt ❯ some output\n\u{1b}]1337;CurrentDir=/srv\u{7}\nmore"
-            )),
+            parse_1337_currentdir("prompt ❯ some output\n\u{1b}]1337;CurrentDir=/srv\u{7}\nmore",),
             Some("/srv".to_string())
         );
     }

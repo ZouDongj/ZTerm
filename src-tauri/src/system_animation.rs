@@ -214,7 +214,7 @@ pub fn install(window: &tauri::WebviewWindow, app: &tauri::AppHandle) {
             return;
         }
     };
-    let hwnd = HWND(raw.0 as *mut std::ffi::c_void);
+    let hwnd = HWND(raw.0);
     let mut pid = 0;
     unsafe {
         let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));

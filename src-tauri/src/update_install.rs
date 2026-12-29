@@ -131,7 +131,7 @@ pub(crate) fn read_uninstall_install_location(
             RegCloseKey(key);
             return None;
         }
-        let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
         let status = RegQueryValueExW(
             key,
             value.as_ptr(),

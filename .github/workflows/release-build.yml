@@ -2,8 +2,8 @@
 # 1. Merge the version-bump PR into tauri-release and run workflow_dispatch on tauri-release.
 # 2. Download this workflow's artifact and run local Windows WebView2 E2E using its zterm.exe
 #    (GitHub Actions Windows runners lack an interactive desktop session for WebView2).
-# 3. Publish the GitHub Release with that exact CI ZTerm_<version>_x64-setup.exe and SHA256SUMS.txt
-#    (or push tag v<version> on the same commit).
+# 3. Publish the GitHub Release with that exact CI ZTerm_<version>_x64-setup.exe and SHA256SUMS.txt.
+#    Tag-triggered runs only verify against existing tag/commit metadata and do not replace steps 1-2.
 
 name: Release Build
 

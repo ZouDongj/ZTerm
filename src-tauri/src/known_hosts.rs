@@ -968,6 +968,8 @@ mod tests {
 
             // Clear read-only before assertions so cleanup always succeeds.
             let mut writable = std::fs::metadata(&ro_path).unwrap().permissions();
+            // Windows-only: clears the read-only attribute; no Unix mode bits exist.
+            #[allow(clippy::permissions_set_readonly_false)]
             writable.set_readonly(false);
             std::fs::set_permissions(&ro_path, writable).unwrap();
 

@@ -203,16 +203,18 @@ fn crack_url(url: &str) -> Result<UrlParts, HttpFail> {
     let mut host = vec![0u16; 256];
     let mut path = vec![0u16; 4096];
     let mut extra = vec![0u16; 1024];
-    let mut uc = URL_COMPONENTS::default();
-    uc.dwStructSize = std::mem::size_of::<URL_COMPONENTS>() as u32;
-    uc.dwSchemeLength = scheme.len() as u32;
-    uc.lpszScheme = PWSTR(scheme.as_mut_ptr());
-    uc.dwHostNameLength = host.len() as u32;
-    uc.lpszHostName = PWSTR(host.as_mut_ptr());
-    uc.dwUrlPathLength = path.len() as u32;
-    uc.lpszUrlPath = PWSTR(path.as_mut_ptr());
-    uc.dwExtraInfoLength = extra.len() as u32;
-    uc.lpszExtraInfo = PWSTR(extra.as_mut_ptr());
+    let mut uc = URL_COMPONENTS {
+        dwStructSize: std::mem::size_of::<URL_COMPONENTS>() as u32,
+        dwSchemeLength: scheme.len() as u32,
+        lpszScheme: PWSTR(scheme.as_mut_ptr()),
+        dwHostNameLength: host.len() as u32,
+        lpszHostName: PWSTR(host.as_mut_ptr()),
+        dwUrlPathLength: path.len() as u32,
+        lpszUrlPath: PWSTR(path.as_mut_ptr()),
+        dwExtraInfoLength: extra.len() as u32,
+        lpszExtraInfo: PWSTR(extra.as_mut_ptr()),
+        ..Default::default()
+    };
     unsafe {
         WinHttpCrackUrl(&wide, 0, &mut uc)
             .map_err(|e| HttpFail::from_win32("WinHttpCrackUrl", &e))?;
@@ -582,6 +584,8 @@ impl HttpStream {
     }
 }
 
+type OpenedGet = (Handle, Handle, Handle, u16, Option<u64>, ResponseHeaders);
+
 /// Open a GET exchange and carry it through proxy authentication and header
 /// completion. Returns the handles, status, content length, and the headers
 /// the update resolver needs.
@@ -591,7 +595,7 @@ fn send_get(
     proxy: &ProxyChoice,
     preset: Preset,
     follow_redirects: bool,
-) -> Result<(Handle, Handle, Handle, u16, Option<u64>, ResponseHeaders), HttpFail> {
+) -> Result<OpenedGet, HttpFail> {
     let parts = crack_url(url)?;
 
     // Validate/crack the explicit override before opening any handle, so a

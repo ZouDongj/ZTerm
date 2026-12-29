@@ -7,7 +7,7 @@ on:
 
 jobs:
   rust:
-    name: Rust (fmt + check + test)
+    name: Rust (fmt + clippy + check + test)
     runs-on: windows-latest
     env:
       RUSTFLAGS: -D warnings
@@ -20,7 +20,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.97.1
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -28,6 +28,9 @@ jobs:
 
       - name: Format check
         run: cargo fmt -- --check
+
+      - name: Clippy (all targets)
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Compile check (all targets)
         run: cargo check --all-targets
