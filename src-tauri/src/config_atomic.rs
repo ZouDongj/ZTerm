@@ -29,7 +29,10 @@
 //!   file is introduced here to avoid extra lock artifacts in config dirs.
 //! - Known limitation (rename contention): transient Windows sharing
 //!   violations during `rename` are not retried in this helper; they surface
-//!   as errors and `Drop` cleans up the uncommitted temp file.
+//!   as errors and `Drop` cleans up the uncommitted temp file. Concurrent
+//!   readers opening `path` on Windows during an in-flight `rename` can also
+//!   briefly observe `ERROR_ACCESS_DENIED` (5, from NTFS delete-pending) or
+//!   `ERROR_SHARING_VIOLATION` (32) rather than torn bytes.
 
 use std::collections::HashSet;
 use std::io::{self, Write as _};
@@ -362,6 +365,13 @@ mod tests {
             "mixed writer bytes detected for writer {writer_id}"
         );
         writer_id
+    }
+
+    fn is_transient_windows_read_error(err: &io::Error) -> bool {
+        // Observed on Windows CI during concurrent rename replacement: opening
+        // a path undergoing NTFS replace/delete-pending briefly returns
+        // ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32).
+        cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32))
     }
 
     fn write_with_mtime(path: &Path, content: &str, mtime: SystemTime) {
@@ -700,7 +710,8 @@ mod tests {
                 barrier.wait();
                 let mut reads = 0usize;
                 let mut saw_writer = false;
-                let mut read_errors = Vec::new();
+                let mut unexpected_errors = Vec::new();
+                let mut transient_errors = 0usize;
                 while !done.load(Ordering::Acquire) || reads < 5 {
                     match std::fs::read_to_string(&target) {
                         Ok(raw) => {
@@ -709,15 +720,24 @@ mod tests {
                             }
                             reads += 1;
                         }
+                        Err(err) if is_transient_windows_read_error(&err) => {
+                            transient_errors += 1;
+                            if transient_errors >= 64 {
+                                unexpected_errors.push(format!(
+                                    "excessive transient read errors ({transient_errors}): {err:?}"
+                                ));
+                                break;
+                            }
+                        }
                         Err(err) => {
-                            read_errors.push(format!("{err:?}"));
-                            if read_errors.len() >= 5 {
+                            unexpected_errors.push(format!("{err:?}"));
+                            if unexpected_errors.len() >= 5 {
                                 break;
                             }
                         }
                     }
                 }
-                (reads, saw_writer, read_errors)
+                (reads, saw_writer, unexpected_errors)
             }));
         }
 
@@ -739,10 +759,10 @@ mod tests {
         }
         done.store(true, Ordering::Release);
         for reader in readers {
-            let (reads, saw_writer, read_errors) = reader.join().unwrap();
+            let (reads, saw_writer, unexpected_errors) = reader.join().unwrap();
             assert!(
-                read_errors.is_empty(),
-                "unexpected read errors during concurrent writes: {read_errors:?}"
+                unexpected_errors.is_empty(),
+                "unexpected read errors during concurrent writes: {unexpected_errors:?}"
             );
             assert!(reads > 0);
             assert!(saw_writer, "expected reader to observe a writer payload");
@@ -793,15 +813,23 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut reads = 0usize;
-        let mut read_errors = Vec::new();
+        let mut unexpected_errors = Vec::new();
+        let mut transient_errors = 0usize;
         loop {
             match std::fs::read_to_string(&target) {
                 Ok(raw) => {
                     verify_payload(&raw);
                     reads += 1;
                 }
+                Err(err) if is_transient_windows_read_error(&err) => {
+                    transient_errors += 1;
+                    assert!(
+                        transient_errors < 64,
+                        "excessive transient read errors ({transient_errors}): {err:?}"
+                    );
+                }
                 Err(err) => {
-                    read_errors.push(format!("{err:?}"));
+                    unexpected_errors.push(format!("{err:?}"));
                 }
             }
             let mut all_done = true;
@@ -826,8 +854,8 @@ mod tests {
             );
         }
         assert!(
-            read_errors.is_empty(),
-            "unexpected read errors during cross-process writes: {read_errors:?}"
+            unexpected_errors.is_empty(),
+            "unexpected read errors during cross-process writes: {unexpected_errors:?}"
         );
         assert!(reads > 0);
         let final_writer = verify_payload(&std::fs::read_to_string(&target).unwrap());
