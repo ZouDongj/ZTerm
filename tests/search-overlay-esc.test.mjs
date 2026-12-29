@@ -6,7 +6,7 @@
 //        query's selection and skipped every match above it.
 // P2-15  The color picker (not an .overlay — it stacks ABOVE the highlight
 //        edit overlay) had no Esc handling and global shortcuts fired behind
-//        it. It now registers in the shared modal layer stack (utils.js).
+//        it. It now registers in the shared modal layer stack (modal-manager.js).
 // P3-03  The search next/previous buttons took focus on click (no mousedown
 //        preventDefault), so Esc stopped reaching the input and typed keys
 //        fell out of the search bar.
@@ -16,10 +16,10 @@
 //        pane even when the event target was the search input, swallowing the
 //        search bar's own Esc (its inline keydown never ran).
 //
-// Fixture K drives the REAL shortcuts.js dispatcher + REAL utils.js stack +
+// Fixture K drives the REAL shortcuts.js dispatcher + REAL modal-manager.js stack +
 // REAL color-picker.js overlay (page load order) over a fake DOM. Fixture R
 // drives the shared renderer VM (REAL terminal.js + terminal-search.js + tabs.js + vendored
-// addon-search.js) with the REAL utils.js/shortcut-utils.js/shortcuts.js
+// addon-search.js) with the REAL utils.js/modal-manager.js/shortcut-utils.js/shortcuts.js
 // injected in page order. Faked in both: only DOM, timers, ipc.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -64,10 +64,10 @@ function keyboardFixture(over = {}) {
     ctx.window = ctx;
     ctx.globalThis = ctx;
     vm.createContext(ctx);
-    // Page load order (renderer.html): utils < shortcut-utils < color-utils <
+    // Page load order (renderer.html): utils < modal-manager < shortcut-utils < color-utils <
     // settings-dropdown < settings < color-picker < shortcuts. The capture listener
     // in settings-dropdown.js therefore runs before the dispatcher, as in the page.
-    for (const f of ['utils.js', 'shortcut-utils.js', 'color-utils.js', 'settings-dropdown.js', 'settings.js', 'color-picker.js', 'shortcuts.js']) {
+    for (const f of ['utils.js', 'modal-manager.js', 'shortcut-utils.js', 'color-utils.js', 'settings-dropdown.js', 'settings.js', 'color-picker.js', 'shortcuts.js']) {
         vm.runInContext(src(f), ctx, { filename: f });
     }
     const keydown = (init = {}) => {
@@ -172,8 +172,8 @@ test('(control) nothing open, terminal focused: Esc still passes through to xter
 });
 
 // ── Fixture R: real terminal.js/terminal-search.js/tabs.js/addon-search + injected stack ─
-// loadVm() already ran the terminal stack; the REAL utils.js (modal layer
-// stack) and shortcut-utils.js + shortcuts.js (Esc dispatcher) are injected
+// loadVm() already ran the terminal stack; the REAL utils.js + modal-manager.js
+// (modal layer stack) and shortcut-utils.js + shortcuts.js (Esc dispatcher) are injected
 // afterwards in page order. The require bag hands utils.js the SAME ipc/xterm
 // objects the context already holds: its top-level `const { Terminal } = …`
 // declarations are lexical globals that would otherwise shadow (and break)
@@ -193,6 +193,7 @@ function injectEscStack(ctx) {
     const prevRequire = ctx.require;
     ctx.require = name => (name === 'electron' ? { ipcRenderer: ctx.ipcRenderer, webUtils: {} } : bag);
     vm.runInContext(src('utils.js'), ctx, { filename: 'utils.js' });
+    vm.runInContext(src('modal-manager.js'), ctx, { filename: 'modal-manager.js' });
     ctx.require = prevRequire;
     // Keep the harness toast stub: utils.js's real one needs a #toast element.
     vm.runInContext('showToast = function () {};', ctx);

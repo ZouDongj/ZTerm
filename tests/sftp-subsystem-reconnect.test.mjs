@@ -14,6 +14,7 @@ import { loadSftpVm } from './helpers/sftp-vm.mjs';
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
+const modalManagerSrc = readFileSync(new URL('../src/renderer/modal-manager.js', import.meta.url), 'utf8');
 
 const SUBSYSTEM_REJECTED = 'SFTP subsystem not enabled on the server: the server rejected the "sftp" subsystem request';
 const SUBSYSTEM_TIMEOUT = 'SFTP subsystem not enabled on the server: no reply to the subsystem request within 10s';
@@ -57,8 +58,8 @@ function captureConfirms(vm) {
     return confirms;
 }
 
-// Bridge the REAL utils.js showConfirm into the SFTP VM so tests verify the
-// actual #overlay-confirm DOM, danger tone, Cancel/backdrop dismissal, and OK.
+// Bridge the REAL modal-manager.js showConfirm into the SFTP VM so tests verify
+// the actual #overlay-confirm DOM, danger tone, Cancel/backdrop dismissal, and OK.
 function loadConfirmHost() {
     const host = loadVm();
     host.window.addEventListener = () => {};
@@ -73,6 +74,7 @@ function loadConfirmHost() {
         return {};
     };
     nodeVm.runInContext(utilsSrc, host, { filename: 'utils.js' });
+    nodeVm.runInContext(modalManagerSrc, host, { filename: 'modal-manager.js' });
 
     const mk = (id, cls) => {
         const el = host.document.createElement('div');
@@ -512,7 +514,7 @@ test('clicking "重连 SSH" opens showConfirm (okText "重连", default danger t
     assert.deepEqual(calls.tab, ['tabA'], 'double-click after teardown does not re-dispatch');
 });
 
-test('real utils.js showConfirm renders danger tone "重连" button; Cancel/backdrop abort and OK reconnects', async () => {
+test('real modal-manager.js showConfirm renders danger tone "重连" button; Cancel/backdrop abort and OK reconnects', async () => {
     const vm = await loadSftpVm();
     const { host, overlay, backdrop, msgEl, cancelBtn, okBtn } = loadConfirmHost();
     vm.ctx.showConfirm = host.showConfirm;

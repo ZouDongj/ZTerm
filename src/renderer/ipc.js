@@ -1251,15 +1251,6 @@ ipcRenderer.on('config-write-error', (event, payload) => {
 });
 
 // SSH host key mismatch alert (possible MITM): let the user decide whether to keep connecting.
-// Cleanup for the currently active hostkey dialog. EVERY dismissal path must
-// resolve the backend's suspended decision: check_server_key awaits it on a
-// oneshot (zterm.rs), so a dialog that vanishes without one hangs the attempt
-// at "Connecting to ..." forever and leaks the russh task. The cleanup below
-// therefore sends an idempotent reject itself; only the buttons record an
-// explicit decision first. closeAllOverlays (Escape) runs this cleanup, and a
-// second mismatch / showConfirm supersedes the dialog through it.
-let _activeHostkeyCleanup = null;
-
 ipcRenderer.on('ssh-hostkey-mismatch', (event, { tabId, attemptId, host, oldAlgorithm, oldFingerprint, newAlgorithm, newFingerprint }) => {
     // Correlate with the attempt BEFORE touching the shared dialog: the
     // mismatch fires after the NATIVE connecting emit but possibly before
@@ -1273,59 +1264,13 @@ ipcRenderer.on('ssh-hostkey-mismatch', (event, { tabId, attemptId, host, oldAlgo
         ipcRenderer.send('ssh-hostkey-decision', { tabId, accept: false, trust: false });
         return;
     }
-    if (_activeHostkeyCleanup) _activeHostkeyCleanup();
-    // showConfirm (delete/update confirmations) shares this DOM but keeps its
-    // own cleanup registry; unbind it too or this dialog's buttons would also
-    // fire its stale callbacks.
-    if (typeof _activeConfirmCleanup === 'function' && _activeConfirmCleanup) _activeConfirmCleanup();
+    if (typeof ModalManager === 'undefined' || !ModalManager || typeof ModalManager.showHostkeyChallenge !== 'function') {
+        console.error('[ZTerm] ModalManager unavailable; rejecting hostkey challenge fail-closed');
+        ipcRenderer.send('ssh-hostkey-decision', { tabId, accept: false, trust: false });
+        return;
+    }
     const msg = `⚠ 主机密钥变更警告\n\n主机 ${host} 的密钥指纹与已知记录不符，可能存在中间人攻击。\n\n旧指纹 (${oldAlgorithm}):\n${oldFingerprint}\n\n新指纹 (${newAlgorithm}):\n${newFingerprint}\n\n是否信任新密钥并继续连接？`;
-    document.getElementById('confirm-msg').textContent = msg;
-    const overlay = document.getElementById('overlay-confirm');
-    const cancelBtn = document.getElementById('confirm-cancel');
-    const okBtn = document.getElementById('confirm-ok');
-    cancelBtn.textContent = '拒绝';
-    okBtn.textContent = '信任并连接';
-
-    // Exactly one decision per dialog, whatever the dismissal path: the
-    // non-button paths (Escape via closeAllOverlays, superseded by a second
-    // mismatch or by showConfirm) only run cleanup, so the refusal defaults
-    // here — reject, never auto-accept. onAccept pre-records its decision.
-    let decided = false;
-    const decide = (accept, trust) => {
-        if (decided) return;
-        decided = true;
+    ModalManager.showHostkeyChallenge(msg, (accept, trust) => {
         ipcRenderer.send('ssh-hostkey-decision', { tabId, accept, trust });
-    };
-    const cleanup = () => {
-        _activeHostkeyCleanup = null;
-        overlay.classList.remove('open');
-        cancelBtn.removeEventListener('click', onReject);
-        okBtn.removeEventListener('click', onAccept);
-        overlay.querySelector('.overlay-backdrop').removeEventListener('click', onReject);
-        // Restore the default button labels
-        cancelBtn.textContent = '取消';
-        okBtn.textContent = '删除';
-        decide(false, false);
-        // The modal releases the keyboard back to the terminal (utils.js owns
-        // the shared focus helpers; guarded like _activeConfirmCleanup above
-        // for partial harnesses).
-        if (typeof _restoreFocusAfterModal === 'function') _restoreFocusAfterModal();
-    };
-    const onReject = () => {
-        cleanup();
-    };
-    const onAccept = () => {
-        decide(true, true);
-        cleanup();
-    };
-
-    cancelBtn.addEventListener('click', onReject);
-    okBtn.addEventListener('click', onAccept);
-    overlay.querySelector('.overlay-backdrop').addEventListener('click', onReject);
-    overlay.classList.add('open');
-    // The modal owns the keyboard while open (T04): focus the SAFE default
-    // (拒绝) so a stray Enter refuses — never accepts — and keys cannot reach
-    // the terminal behind the backdrop.
-    if (typeof _focusConfirmSafeDefault === 'function') _focusConfirmSafeDefault(cancelBtn);
-    _activeHostkeyCleanup = cleanup;
+    });
 });

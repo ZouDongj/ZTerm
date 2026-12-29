@@ -2,7 +2,7 @@
 // reconnecting an SSH session — when in-flight SFTP transfers would be
 // cancelled. Exercises the real sftp-transfer-guard.js, sftp-path.js,
 // transfer-manager.js, sftp.js, tabs.js,
-// main.js (_handleBeforeQuit / saveConfig), and utils.js (showConfirm /
+// main.js (_handleBeforeQuit / saveConfig), and modal-manager.js (showConfirm /
 // closeAllOverlays).
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -17,6 +17,7 @@ const SftpTransferGuard = require('../src/renderer/sftp-transfer-guard.js');
 const { getAllPanes } = require('../src/renderer/split-layout.js');
 
 const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
+const modalManagerSrc = readFileSync(new URL('../src/renderer/modal-manager.js', import.meta.url), 'utf8');
 const mainSrc = readFileSync(new URL('../src/renderer/main.js', import.meta.url), 'utf8');
 const rendererHtml = readFileSync(new URL('../src/renderer.html', import.meta.url), 'utf8');
 
@@ -28,9 +29,9 @@ assert.ok(saveConfigSrc && revealWindowSrc && handleBeforeQuitSrc,
 
 const SUBSYSTEM_REJECTED = 'SFTP subsystem not enabled on the server: the server rejected the "sftp" subsystem request';
 
-// Install the real utils.js showConfirm / closeAllOverlays into a VM context
-// with the real #overlay-confirm DOM structure so tests verify actual DOM
-// state, danger tone, Cancel safe-default focus, backdrop click, and Esc.
+// Install the real modal-manager.js showConfirm / closeAllOverlays (after utils.js)
+// into a VM context with the real #overlay-confirm DOM structure so tests verify
+// actual DOM state, danger tone, Cancel safe-default focus, backdrop click, and Esc.
 function installRealShowConfirm(ctx) {
     const origAdd = ctx.window.addEventListener;
     ctx.window.addEventListener = () => {};
@@ -47,6 +48,7 @@ function installRealShowConfirm(ctx) {
     };
     const origShowToast = ctx.showToast;
     nodeVm.runInContext(utilsSrc, ctx, { filename: 'utils.js' });
+    nodeVm.runInContext(modalManagerSrc, ctx, { filename: 'modal-manager.js' });
     ctx.window.addEventListener = origAdd;
     if (origShowToast) ctx.showToast = origShowToast;
 

@@ -14,6 +14,7 @@ import { loadVm } from './helpers/renderer-vm.mjs';
 
 const F = (name) => ({ name, isDir: false, size: 1, mtime: 0 });
 const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
+const modalManagerSrc = readFileSync(new URL('../src/renderer/modal-manager.js', import.meta.url), 'utf8');
 
 async function openOn(vm, tabId, path, files) {
     const p = vm.SFTP.open(tabId);
@@ -41,9 +42,9 @@ function captureConfirms(vm) {
     return confirms;
 }
 
-// A second VM with the REAL utils.js showConfirm/closeAllOverlays, bridged
-// into the SFTP VM. The SFTP panel does not load utils.js itself, so this is
-// the only way to drive a real Escape/closeAllOverlays through the shared
+// A second VM with the REAL modal-manager.js showConfirm/closeAllOverlays, bridged
+// into the SFTP VM. The SFTP panel does not load modal-manager.js itself, so this
+// is the only way to drive a real Escape/closeAllOverlays through the shared
 // confirm dialog while the product's _confirmUploadOverwrite is running.
 function loadConfirmHost() {
     const host = loadVm();
@@ -59,6 +60,7 @@ function loadConfirmHost() {
         return {};
     };
     nodeVm.runInContext(utilsSrc, host, { filename: 'utils.js' });
+    nodeVm.runInContext(modalManagerSrc, host, { filename: 'modal-manager.js' });
 
     const mk = (id, cls) => {
         const el = host.document.createElement('div');
