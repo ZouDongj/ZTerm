@@ -52,6 +52,24 @@ jobs:
 
       # The tests import Node builtins only, so this job skips npm ci. The
       # run also includes tests/syntax-check.test.mjs, which auto-discovers
-      # renderer scripts and scripts/*.mjs instead of a hard-coded list.
+      # renderer scripts, scripts/**/*.mjs, and tests/**/*.mjs instead of a
+      # hard-coded list.
+      - name: Unit tests
+        run: npm run test:frontend
+
+  frontend-ubuntu:
+    name: Frontend tests (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Cross-platform unit tests and syntax gate on Linux; Windows-only E2E
+      # helper tests skip via process.platform guards while remaining covered by
+      # the windows-latest Frontend tests job above.
       - name: Unit tests
         run: npm run test:frontend

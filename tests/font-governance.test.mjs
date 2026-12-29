@@ -143,19 +143,21 @@ test('the backend default chain is governed: clean machines keep the NF Mono app
     assert.equal(governed, '"JetBrains Mono", "Cascadia Code", Consolas, "' + BUNDLED_NF_MONO_FAMILY + '", monospace');
 });
 
-// The default chains are restated outside font-governance.js (terminal.js's
-// create-path and kick fallbacks, the settings.js load-failure default, and
-// src-tauri default_config). A drift between a restated literal and the
-// exported constant would silently take that chain out of governance scope.
+// The renderer default chain is restated outside font-governance.js (in
+// terminal.js's create-path and kick fallbacks, and the settings.js
+// load-failure default), while src-tauri's default_config fontFamily is pinned
+// by Rust's default_config_shape unit test and anchored here via its raw Rust
+// literal. Keep both JS/backend default chains locked in sync here so neither
+// drifts out of governance scope.
 test('the restated default-chain literals stay in sync with the exported constants', () => {
+    assert.equal(BACKEND_DEFAULT_FONT_FAMILY, '"JetBrains Mono","Cascadia Code",Consolas,monospace');
+    assert.ok(readCombinedRustSources(root).includes(JSON.stringify(BACKEND_DEFAULT_FONT_FAMILY)),
+        'src-tauri default_config names the backend default chain');
     const terminalSrc = readFileSync(path.join(root, 'src/renderer/terminal.js'), 'utf8');
     assert.equal(terminalSrc.split(`c.fontFamily || '${DEFAULT_TERMINAL_FONT_FAMILY}'`).length - 1, 2,
         'terminal.js names the renderer default chain in both the create path and the kick');
     assert.ok(settingsSrc.includes(`fontFamily: '${DEFAULT_TERMINAL_FONT_FAMILY}'`),
         'settings.js loadSettings fallback names the renderer default chain');
-    const rustSrc = readCombinedRustSources(root);
-    assert.ok(rustSrc.includes(`"fontFamily": "${BACKEND_DEFAULT_FONT_FAMILY.replace(/"/g, '\\"')}"`),
-        'src-tauri default_config names the backend default chain');
 });
 
 // ── suggestNfMonoCounterpart (settings hint predicate) ──

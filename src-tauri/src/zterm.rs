@@ -8891,6 +8891,10 @@ mod tests {
         assert!(names.contains(&"Command Prompt"));
         assert!(cfg["sshProfiles"].as_array().unwrap().is_empty());
         assert!(cfg["lastTabs"].as_array().unwrap().is_empty());
+        assert_eq!(
+            cfg["appearance"]["fontFamily"],
+            "\"JetBrains Mono\",\"Cascadia Code\",Consolas,monospace"
+        );
         assert_eq!(cfg["appearance"]["theme"], "dark");
         assert_eq!(cfg["appearance"]["adaptiveTabWidth"], false);
     }
@@ -11979,10 +11983,15 @@ mod tests {
         let handle = ssh_test_handle(false, true, dir.clone()).await;
         let err = open_sftp_channel_classified(&handle).await.err().unwrap();
         assert_eq!(err.0, SftpOpenStage::Subsystem);
+        assert_eq!(err.1, "the server rejected the \"sftp\" subsystem request");
+        assert_eq!(
+            sftp_open_message(SftpOpenStage::Subsystem, "x"),
+            "SFTP subsystem not enabled on the server: x"
+        );
         let msg = sftp_open_message(err.0, &err.1);
-        assert!(
-            msg.contains("subsystem not enabled"),
-            "the toast names the cause: {msg}"
+        assert_eq!(
+            msg,
+            "SFTP subsystem not enabled on the server: the server rejected the \"sftp\" subsystem request"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
