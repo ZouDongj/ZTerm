@@ -15,6 +15,7 @@
 //! - A `Drop` guard removes the temp file on any error or unwind before the
 //!   rename commits.
 //! - On the first save per `(directory, base)` per process, a bounded sweep
+//!   checks up to `MAX_STALE_SWEEP_ENTRIES` (256) matching temp entries and
 //!   removes stale regular-file temp siblings older than `STALE_TEMP_MAX_AGE`
 //!   (24 hours) matching generated temp names or the legacy
 //!   `with_extension("json.tmp")` name, so leftovers from hard-killed writers
@@ -176,7 +177,8 @@ fn sweep_stale_temp_siblings(dir: &Path, base: &str, legacy_path: &Path, max_age
     };
     let legacy_name = legacy_path.file_name();
     let now = SystemTime::now();
-    for entry in entries.take(MAX_STALE_SWEEP_ENTRIES).flatten() {
+    let mut matched_seen = 0usize;
+    for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -190,6 +192,10 @@ fn sweep_stale_temp_siblings(dir: &Path, base: &str, legacy_path: &Path, max_age
             .is_some_and(|name| is_generated_temp_name(name, base));
         if !matches_legacy && !matches_generated {
             continue;
+        }
+        matched_seen += 1;
+        if matched_seen > MAX_STALE_SWEEP_ENTRIES {
+            break;
         }
         let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
             continue;
@@ -364,6 +370,27 @@ mod tests {
         file.set_modified(mtime).unwrap();
     }
 
+    #[cfg(windows)]
+    fn set_dir_mtime(path: &Path, mtime: SystemTime) {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+        let dir = std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        dir.set_modified(mtime).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    fn set_dir_mtime(path: &Path, mtime: SystemTime) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
     #[test]
     fn sanitized_temp_base_handles_normal_reserved_long_and_invalid_paths() {
         assert_eq!(
@@ -425,6 +452,12 @@ mod tests {
         write_with_mtime(&old_unrelated, "keep-unrelated", stale_time);
         write_with_mtime(&old_unrelated_prefixed, "keep-backup", stale_time);
         std::fs::create_dir(&old_dir).unwrap();
+        set_dir_mtime(&old_dir, stale_time);
+        // Add more unrelated files than MAX_STALE_SWEEP_ENTRIES to prove they
+        // cannot crowd matching temp files out of the bounded sweep.
+        for i in 0..(MAX_STALE_SWEEP_ENTRIES + 4) {
+            std::fs::write(dir.join(format!("unrelated-{i:03}.txt")), "").unwrap();
+        }
 
         sweep_stale_temp_siblings(&dir, &base, &legacy, STALE_TEMP_MAX_AGE);
 
@@ -435,6 +468,43 @@ mod tests {
         assert!(old_unrelated.exists());
         assert!(old_unrelated_prefixed.exists());
         assert!(old_dir.is_dir());
+        assert!(
+            old_dir.metadata().unwrap().modified().unwrap() <= stale_time + Duration::from_secs(2)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_config_sweeps_stale_siblings_on_first_save() {
+        let dir = config_test_dir("atomic-write-triggers-sweep");
+        let target = dir.join("config.json");
+        let base = sanitized_temp_base(&target).unwrap();
+        let legacy = target.with_extension("json.tmp");
+        let stale_time = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+
+        let stale_generated = dir.join(format_temp_file_name(&base, 0xaaa, 0xbbb, 0x0));
+        let fresh_generated = dir.join(format_temp_file_name(&base, 0xaaa, 0xbbb, 0x1));
+        write_with_mtime(&stale_generated, "stale-gen", stale_time);
+        write_with_mtime(&legacy, "stale-legacy", stale_time);
+        std::fs::write(&fresh_generated, "in-flight").unwrap();
+
+        atomic_write_config(&target, r#"{ "ok": true }"#).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            r#"{ "ok": true }"#
+        );
+        assert!(!stale_generated.exists());
+        assert!(!legacy.exists());
+        assert!(fresh_generated.exists());
+
+        // Subsequent saves for the same (dir, base) do not re-sweep in-process.
+        let later_stale = dir.join(format_temp_file_name(&base, 0xaaa, 0xbbb, 0x2));
+        write_with_mtime(&later_stale, "stale-after-first", stale_time);
+        atomic_write_config(&target, r#"{ "ok": 2 }"#).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), r#"{ "ok": 2 }"#);
+        assert!(later_stale.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -631,7 +701,7 @@ mod tests {
                 let mut reads = 0usize;
                 let mut saw_writer = false;
                 let mut read_errors = Vec::new();
-                while !done.load(Ordering::Relaxed) || reads < 5 {
+                while !done.load(Ordering::Acquire) || reads < 5 {
                     match std::fs::read_to_string(&target) {
                         Ok(raw) => {
                             if verify_payload(&raw) != INITIAL_SENTINEL_WRITER {
@@ -667,7 +737,7 @@ mod tests {
         for writer in writers {
             writer.join().unwrap();
         }
-        done.store(true, Ordering::Relaxed);
+        done.store(true, Ordering::Release);
         for reader in readers {
             let (reads, saw_writer, read_errors) = reader.join().unwrap();
             assert!(
@@ -675,10 +745,7 @@ mod tests {
                 "unexpected read errors during concurrent writes: {read_errors:?}"
             );
             assert!(reads > 0);
-            assert!(
-                saw_writer || verify_payload(&std::fs::read_to_string(&target).unwrap()) < 4,
-                "expected to observe a writer payload"
-            );
+            assert!(saw_writer, "expected reader to observe a writer payload");
         }
 
         assert!(verify_payload(&std::fs::read_to_string(&target).unwrap()) < 4);
