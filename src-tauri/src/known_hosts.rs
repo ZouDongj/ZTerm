@@ -935,7 +935,7 @@ mod tests {
             "expected atomic write error on directory target, got {rename_err}"
         );
         assert!(
-            !dir_target.with_extension("json.tmp").exists(),
+            crate::config_atomic::temp_siblings(&dir).is_empty(),
             "failed atomic write must not leave a .tmp file behind"
         );
 
@@ -977,7 +977,7 @@ mod tests {
                 "expected write error on read-only target, got {ro_err}"
             );
             assert_eq!(std::fs::read_to_string(&ro_path).unwrap(), original);
-            assert!(!ro_path.with_extension("json.tmp").exists());
+            assert!(crate::config_atomic::temp_siblings(&dir).is_empty());
         }
 
         let _ = std::fs::remove_dir_all(&dir);

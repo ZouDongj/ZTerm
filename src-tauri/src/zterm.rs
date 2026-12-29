@@ -9279,8 +9279,8 @@ mod tests {
             data_content
         );
         assert_eq!(std::fs::read_to_string(&anchor).unwrap(), anchor_content);
-        assert!(!data_dir_config.with_extension("json.tmp").exists());
-        assert!(!anchor.with_extension("json.tmp").exists());
+        assert!(crate::config_atomic::temp_siblings(data_dir_config.parent().unwrap()).is_empty());
+        assert!(crate::config_atomic::temp_siblings(anchor.parent().unwrap()).is_empty());
         // Recovery: with the locks gone, a successful read clears the
         // suppression and saving resumes — persisting the real config, not
         // the defaults that the failed load produced.
@@ -9496,6 +9496,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn restore_default_data_dir_reports_anchor_write_failure() {
         // The anchor mirror write is verified too: with the default-dir copy
         // in place but the anchor unwritable, reporting success would leave a
@@ -9505,8 +9506,10 @@ mod tests {
         let anchor = dir.join("anchor").join("config.json");
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
         std::fs::write(&anchor, r#"{ "dataDir": "D:/zterm-data" }"#).unwrap();
-        // Block the anchor's temp slot with a directory so its atomic write fails.
-        std::fs::create_dir_all(anchor.with_extension("json.tmp")).unwrap();
+        // Mark the anchor read-only so its atomic rename fails on Windows.
+        let mut perms = std::fs::metadata(&anchor).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&anchor, perms).unwrap();
         let err = restore_default_data_dir(
             &default_config,
             &anchor,
@@ -9514,6 +9517,9 @@ mod tests {
         )
         .err()
         .expect("an anchor write failure must error");
+        let mut writable = std::fs::metadata(&anchor).unwrap().permissions();
+        writable.set_readonly(false);
+        std::fs::set_permissions(&anchor, writable).unwrap();
         assert!(err.contains("write "), "unexpected error text: {err}");
         // The default-dir copy did land, and the anchor kept its old content.
         let written_default: Value =
@@ -9523,6 +9529,7 @@ mod tests {
             std::fs::read_to_string(&anchor).unwrap(),
             r#"{ "dataDir": "D:/zterm-data" }"#
         );
+        assert!(crate::config_atomic::temp_siblings(anchor.parent().unwrap()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9584,7 +9591,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(target.join("config.json")).unwrap())
                 .unwrap();
         assert_eq!(written["appearance"]["fontSize"], 99);
-        assert!(!target.join("config.json.tmp").exists());
+        assert!(crate::config_atomic::temp_siblings(&target).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9610,8 +9617,8 @@ mod tests {
         let written_default: Value =
             serde_json::from_str(&std::fs::read_to_string(&default_config).unwrap()).unwrap();
         assert_eq!(written_default["appearance"]["fontSize"], 21);
-        assert!(!default_config.with_extension("json.tmp").exists());
-        assert!(!anchor.with_extension("json.tmp").exists());
+        assert!(crate::config_atomic::temp_siblings(default_config.parent().unwrap()).is_empty());
+        assert!(crate::config_atomic::temp_siblings(anchor.parent().unwrap()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9648,7 +9655,7 @@ mod tests {
         let rebuilt: Value =
             serde_json::from_str(&std::fs::read_to_string(&anchor).unwrap()).unwrap();
         assert!(rebuilt.is_object(), "anchor must be rebuilt as valid JSON");
-        assert!(!anchor.with_extension("json.tmp").exists());
+        assert!(crate::config_atomic::temp_siblings(anchor_parent).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -18300,10 +18307,9 @@ mod tests {
         let dir = config_test_dir("missing-primary-anchor-success");
         let primary = dir.join("data/config.json");
         let anchor = dir.join("anchor/config.json");
-        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
-        // A directory at the temp path makes the primary atomic write fail
+        // Make the parent path a regular file so the primary atomic write fails
         // without creating a primary config, matching an unwritable data dir.
-        std::fs::create_dir(primary.with_extension("json.tmp")).unwrap();
+        std::fs::write(primary.parent().unwrap(), "blocker").unwrap();
         let mut config = load_config_from(&primary, &anchor);
         assert_eq!(config, default_config());
         config["appearance"]["fontSize"] = json!(20);
@@ -18476,6 +18482,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn failed_save_leaves_invalid_recovery_anchor_unchanged() {
         let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
         CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -18487,20 +18494,26 @@ mod tests {
             &json!({ "appearance": { "fontSize": 12 } }),
         )
         .unwrap();
-        std::fs::create_dir(primary.with_extension("json.tmp")).unwrap();
+        let mut perms = std::fs::metadata(&primary).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&primary, perms).unwrap();
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
         std::fs::write(&anchor, "{\"dataDir\":").unwrap();
-        assert!(save_config_to(
+        let save_res = save_config_to(
             &primary,
             &anchor,
-            &json!({ "appearance": { "fontSize": 20 } })
-        )
-        .is_err());
+            &json!({ "appearance": { "fontSize": 20 } }),
+        );
+        let mut writable = std::fs::metadata(&primary).unwrap().permissions();
+        writable.set_readonly(false);
+        std::fs::set_permissions(&primary, writable).unwrap();
+        assert!(save_res.is_err());
         assert_eq!(std::fs::read_to_string(&anchor).unwrap(), "{\"dataDir\":");
         assert_eq!(
             load_config_from(&primary, &anchor)["appearance"]["fontSize"],
             12
         );
+        assert!(crate::config_atomic::temp_siblings(primary.parent().unwrap()).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -18597,6 +18610,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn data_dir_switch_target_write_failure_preserves_pointer_and_existing_data() {
         let dir = config_test_dir("migration-target-write-failure");
         let primary = dir.join("current/config.json");
@@ -18609,8 +18623,11 @@ mod tests {
         .unwrap();
         write_config_to_dir(anchor.parent().unwrap(), &json!({ "dataDir": "original" })).unwrap();
         write_config_to_dir(&target, &json!({ "keep": "target" })).unwrap();
-        std::fs::create_dir(target.join("config.json.tmp")).unwrap();
-        let target_before = std::fs::read_to_string(target.join("config.json")).unwrap();
+        let target_config = target.join("config.json");
+        let mut perms = std::fs::metadata(&target_config).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&target_config, perms).unwrap();
+        let target_before = std::fs::read_to_string(&target_config).unwrap();
         let pointer_before = std::fs::read_to_string(&anchor).unwrap();
         let failed = set_data_dir_from(
             &primary,
@@ -18619,12 +18636,16 @@ mod tests {
             &target.to_string_lossy(),
             true,
         );
+        let mut writable = std::fs::metadata(&target_config).unwrap().permissions();
+        writable.set_readonly(false);
+        std::fs::set_permissions(&target_config, writable).unwrap();
         assert!(failed.get("error").is_some());
         assert_eq!(std::fs::read_to_string(&anchor).unwrap(), pointer_before);
         assert_eq!(
-            std::fs::read_to_string(target.join("config.json")).unwrap(),
+            std::fs::read_to_string(&target_config).unwrap(),
             target_before
         );
+        assert!(crate::config_atomic::temp_siblings(&target).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
