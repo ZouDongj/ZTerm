@@ -288,65 +288,376 @@ fn installer_hardens_legacy_data_by_install_mode_not_by_path() {
 // from installer.nsh and mirrors its handle-based Win32 traversal; the
 // real NSIS hook itself is verified via makensis compilation & probes) ──
 
-fn run_icacls(target: &std::path::Path, args: &[&str]) -> std::process::Output {
-    let output = std::process::Command::new("icacls.exe")
-        .arg(target)
-        .args(args)
-        .output()
-        .expect("icacls.exe is a Windows system component");
+#[cfg(windows)]
+const SE_FILE_OBJECT: u32 = 1;
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: winapi::shared::minwindef::DWORD,
+        security_descriptor: *mut winapi::um::winnt::PSECURITY_DESCRIPTOR,
+        security_descriptor_size: *mut winapi::shared::minwindef::DWORD,
+    ) -> winapi::shared::minwindef::BOOL;
+
+    fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+        security_descriptor: winapi::um::winnt::PSECURITY_DESCRIPTOR,
+        requested_string_sd_revision: winapi::shared::minwindef::DWORD,
+        security_information: winapi::shared::minwindef::DWORD,
+        string_security_descriptor: *mut *mut u16,
+        string_security_descriptor_len: *mut winapi::shared::minwindef::DWORD,
+    ) -> winapi::shared::minwindef::BOOL;
+
+    fn GetSecurityInfo(
+        handle: winapi::um::winnt::HANDLE,
+        object_type: u32,
+        security_info: winapi::shared::minwindef::DWORD,
+        ppsid_owner: *mut *mut winapi::ctypes::c_void,
+        ppsid_group: *mut *mut winapi::ctypes::c_void,
+        pp_dacl: *mut winapi::um::winnt::PACL,
+        pp_sacl: *mut winapi::um::winnt::PACL,
+        pp_security_descriptor: *mut winapi::um::winnt::PSECURITY_DESCRIPTOR,
+    ) -> winapi::shared::minwindef::DWORD;
+
+    fn SetNamedSecurityInfoW(
+        p_object_name: *mut u16,
+        object_type: u32,
+        security_info: winapi::shared::minwindef::DWORD,
+        psid_owner: *mut winapi::ctypes::c_void,
+        psid_group: *mut winapi::ctypes::c_void,
+        p_dacl: winapi::um::winnt::PACL,
+        p_sacl: winapi::um::winnt::PACL,
+    ) -> winapi::shared::minwindef::DWORD;
+
+    fn SetSecurityInfo(
+        handle: winapi::um::winnt::HANDLE,
+        object_type: u32,
+        security_info: winapi::shared::minwindef::DWORD,
+        psid_owner: *mut winapi::ctypes::c_void,
+        psid_group: *mut winapi::ctypes::c_void,
+        p_dacl: winapi::um::winnt::PACL,
+        p_sacl: winapi::um::winnt::PACL,
+    ) -> winapi::shared::minwindef::DWORD;
+}
+
+#[cfg(windows)]
+struct LocalMemGuard(winapi::shared::minwindef::HLOCAL);
+
+#[cfg(windows)]
+impl Drop for LocalMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                winapi::um::winbase::LocalFree(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct HandleGuard(winapi::um::winnt::HANDLE);
+
+#[cfg(windows)]
+impl HandleGuard {
+    fn as_raw(&self) -> winapi::um::winnt::HANDLE {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != winapi::um::handleapi::INVALID_HANDLE_VALUE {
+            unsafe {
+                winapi::um::handleapi::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+struct OwnedSdWithDacl {
+    _guard: LocalMemGuard,
+    sd: winapi::um::winnt::PSECURITY_DESCRIPTOR,
+    dacl: winapi::um::winnt::PACL,
+}
+
+#[cfg(windows)]
+fn parse_dacl_sddl(sddl: &str) -> Result<OwnedSdWithDacl, u32> {
+    use winapi::shared::minwindef::BOOL;
+    use winapi::um::securitybaseapi::GetSecurityDescriptorDacl;
+    use winapi::um::winnt::{PACL, PSECURITY_DESCRIPTOR};
+
+    let wide = to_wide_os(std::ffi::OsStr::new(sddl));
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32);
+    }
+    let guard = LocalMemGuard(sd.cast());
+    let mut present: BOOL = 0;
+    let mut dacl: PACL = std::ptr::null_mut();
+    let mut defaulted: BOOL = 0;
+    let dacl_ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+    if dacl_ok == 0 || present == 0 || dacl.is_null() {
+        Err(1)
+    } else {
+        Ok(OwnedSdWithDacl {
+            _guard: guard,
+            sd,
+            dacl,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn node_sddl_with(node: &std::path::Path, link_only: bool) -> String {
+    use winapi::shared::minwindef::DWORD;
+    use winapi::um::fileapi::{CreateFileW, OPEN_EXISTING};
+    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+    use winapi::um::winbase::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    use winapi::um::winnt::{
+        DACL_SECURITY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        PSECURITY_DESCRIPTOR, READ_CONTROL,
+    };
+
+    let extended = extended_win32_path(node);
+    let wide = to_wide_os(extended.as_os_str());
+    let flags = FILE_FLAG_BACKUP_SEMANTICS
+        | if link_only {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        } else {
+            0
+        };
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
     assert!(
-        output.status.success(),
-        "icacls {} {:?} failed: {}",
-        target.display(),
-        args,
-        String::from_utf8_lossy(&output.stdout)
+        handle != INVALID_HANDLE_VALUE && !handle.is_null(),
+        "CreateFileW failed for {}: {}",
+        node.display(),
+        std::io::Error::last_os_error()
     );
-    output
-}
+    let handle = HandleGuard(handle);
 
-/// icacls /save writes UTF-16LE (with or without a BOM depending on how
-/// it was invoked): decode by shape rather than trusting the BOM.
-fn decode_icacls_dump(bytes: &[u8]) -> String {
-    let body = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
-    let looks_utf16 = !body.is_empty()
-        && body.len().is_multiple_of(2)
-        && body.chunks_exact(2).all(|pair| pair[1] == 0);
-    if looks_utf16 {
-        let units: Vec<u16> = body
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        String::from_utf16(&units).unwrap()
-    } else {
-        String::from_utf8(body.to_vec()).unwrap()
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status: DWORD = unsafe {
+        GetSecurityInfo(
+            handle.as_raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    assert_eq!(
+        status,
+        0,
+        "GetSecurityInfo failed for {}: error {status}",
+        node.display()
+    );
+    assert!(
+        !sd.is_null(),
+        "GetSecurityInfo returned null security descriptor for {}",
+        node.display()
+    );
+    let _sd_guard = LocalMemGuard(sd.cast());
+
+    let mut str_ptr: *mut u16 = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            1,
+            DACL_SECURITY_INFORMATION,
+            &mut str_ptr,
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(
+        ok != 0 && !str_ptr.is_null(),
+        "ConvertSecurityDescriptorToStringSecurityDescriptorW failed for {}: {}",
+        node.display(),
+        std::io::Error::last_os_error()
+    );
+    let _str_guard = LocalMemGuard(str_ptr.cast());
+
+    let mut len = 0usize;
+    unsafe {
+        while *str_ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16(std::slice::from_raw_parts(str_ptr, len))
+            .expect("SDDL string is valid UTF-16")
     }
 }
 
-fn node_sddl_with(node: &std::path::Path, dump: &std::path::Path, link_only: bool) -> String {
-    let _ = std::fs::remove_file(dump);
-    let dump_str = dump.to_string_lossy().into_owned();
-    if link_only {
-        run_icacls(node, &["/save", &dump_str, "/L"]);
+/// Returns the object's DACL in SDDL form via Win32 advapi32.
+#[cfg(windows)]
+fn node_sddl(node: &std::path::Path) -> String {
+    node_sddl_with(node, false)
+}
+
+#[cfg(windows)]
+fn node_sddl_link(node: &std::path::Path) -> String {
+    node_sddl_with(node, true)
+}
+
+#[cfg(windows)]
+fn set_named_dacl(
+    path: &std::path::Path,
+    dacl: winapi::um::winnt::PACL,
+    protected: bool,
+) -> Result<(), u32> {
+    use winapi::um::winnt::{
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+
+    let extended = extended_win32_path(path);
+    let mut wide = to_wide_os(extended.as_os_str());
+    let info = DACL_SECURITY_INFORMATION
+        | if protected {
+            PROTECTED_DACL_SECURITY_INFORMATION
+        } else {
+            UNPROTECTED_DACL_SECURITY_INFORMATION
+        };
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            info,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    if status == 0 {
+        Ok(())
     } else {
-        run_icacls(node, &["/save", &dump_str]);
+        Err(status)
     }
-    let bytes = std::fs::read(dump).unwrap();
-    let _ = std::fs::remove_file(dump);
-    decode_icacls_dump(&bytes)
-        .lines()
-        .nth(1)
-        .unwrap_or_default()
-        .trim_end()
-        .to_string()
 }
 
-/// icacls /save line 2 carries the SDDL DACL.
-fn node_sddl(node: &std::path::Path, dump: &std::path::Path) -> String {
-    node_sddl_with(node, dump, false)
+#[cfg(windows)]
+fn reset_link_dacl(path: &std::path::Path, empty_dacl: winapi::um::winnt::PACL) {
+    use winapi::um::fileapi::{CreateFileW, OPEN_EXISTING};
+    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+    use winapi::um::winbase::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    use winapi::um::winnt::{
+        DACL_SECURITY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        READ_CONTROL, UNPROTECTED_DACL_SECURITY_INFORMATION, WRITE_DAC,
+    };
+
+    let extended = extended_win32_path(path);
+    let wide = to_wide_os(extended.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(
+        handle != INVALID_HANDLE_VALUE && !handle.is_null(),
+        "CreateFileW failed for {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    let handle = HandleGuard(handle);
+    let status = unsafe {
+        SetSecurityInfo(
+            handle.as_raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            empty_dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(
+        status,
+        0,
+        "SetSecurityInfo failed for {}: error {status}",
+        path.display()
+    );
 }
 
-fn node_sddl_link(node: &std::path::Path, dump: &std::path::Path) -> String {
-    node_sddl_with(node, dump, true)
+#[cfg(windows)]
+fn reset_tree_dacl(
+    path: &std::path::Path,
+    empty_dacl: winapi::um::winnt::PACL,
+) -> Result<(), String> {
+    fn walk(
+        node: &std::path::Path,
+        empty_dacl: winapi::um::winnt::PACL,
+        depth: usize,
+    ) -> Result<(), String> {
+        use winapi::um::fileapi::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+        use winapi::um::winnt::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+
+        if depth > 64 {
+            return Err(format!("depth limit exceeded at {}", node.display()));
+        }
+        let wide = to_wide_os(node.as_os_str());
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
+            return Err(format!(
+                "GetFileAttributesW failed at {}: {err}",
+                node.display()
+            ));
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(());
+        }
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+        set_named_dacl(node, empty_dacl, false)
+            .map_err(|err| format!("SetNamedSecurityInfoW failed at {}: {err}", node.display()))?;
+        if is_dir {
+            let entries = std::fs::read_dir(node)
+                .map_err(|e| format!("read_dir failed at {}: {e}", node.display()))?;
+            for entry in entries {
+                let entry =
+                    entry.map_err(|e| format!("dir entry failed at {}: {e}", node.display()))?;
+                walk(&entry.path(), empty_dacl, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    walk(&extended_win32_path(path), empty_dacl, 0)
 }
 
 /// True when the test process token is elevated; an elevated token cannot
@@ -389,48 +700,7 @@ fn installer_legacy_data_sddl(text: &str) -> String {
 
 #[cfg(windows)]
 fn parse_win32_acl_sddl(sddl: &str) -> Result<(), u32> {
-    use std::os::windows::ffi::OsStrExt;
-    use winapi::shared::minwindef::{BOOL, DWORD};
-    use winapi::um::securitybaseapi::GetSecurityDescriptorDacl;
-    use winapi::um::winbase::LocalFree;
-    use winapi::um::winnt::{PACL, PSECURITY_DESCRIPTOR};
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            string_security_descriptor: *const u16,
-            string_sd_revision: DWORD,
-            security_descriptor: *mut PSECURITY_DESCRIPTOR,
-            security_descriptor_size: *mut DWORD,
-        ) -> BOOL;
-    }
-
-    let wide: Vec<u16> = std::ffi::OsStr::new(sddl)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide.as_ptr(),
-            1,
-            &mut sd,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 || sd.is_null() {
-        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32);
-    }
-    let mut present: BOOL = 0;
-    let mut dacl: PACL = std::ptr::null_mut();
-    let mut defaulted: BOOL = 0;
-    let dacl_ok = unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
-    unsafe { LocalFree(sd.cast()) };
-    if dacl_ok == 0 || present == 0 || dacl.is_null() {
-        Err(1)
-    } else {
-        Ok(())
-    }
+    parse_dacl_sddl(sddl).map(|_| ())
 }
 
 #[cfg(windows)]
@@ -447,35 +717,18 @@ fn extended_win32_path(path: &std::path::Path) -> PathBuf {
 
 #[cfg(windows)]
 fn restrict_legacy_data_tree_win32(root: &std::path::Path, sddl: &str) -> Result<(), u32> {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use winapi::shared::minwindef::{BOOL, DWORD};
+    use std::os::windows::ffi::OsStringExt;
     use winapi::um::fileapi::{
         CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
         BY_HANDLE_FILE_INFORMATION, OPEN_EXISTING,
     };
-    use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
-    use winapi::um::securitybaseapi::{GetSecurityDescriptorDacl, SetKernelObjectSecurity};
-    use winapi::um::winbase::{
-        LocalFree, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    };
+    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+    use winapi::um::securitybaseapi::SetKernelObjectSecurity;
+    use winapi::um::winbase::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
     use winapi::um::winnt::{
-        DACL_SECURITY_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, PACL,
+        DACL_SECURITY_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         PSECURITY_DESCRIPTOR, READ_CONTROL, WRITE_DAC,
     };
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            string_security_descriptor: *const u16,
-            string_sd_revision: DWORD,
-            security_descriptor: *mut PSECURITY_DESCRIPTOR,
-            security_descriptor_size: *mut DWORD,
-        ) -> BOOL;
-    }
-
-    fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
-    }
 
     fn handle_final_path(handle: winapi::um::winnt::HANDLE) -> Result<String, u32> {
         let needed = unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, 0) };
@@ -502,7 +755,7 @@ fn restrict_legacy_data_tree_win32(root: &std::path::Path, sddl: &str) -> Result
         if depth > 64 {
             return Ok(());
         }
-        let wide = to_wide(path.as_os_str());
+        let wide = to_wide_os(path.as_os_str());
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -523,36 +776,24 @@ fn restrict_legacy_data_tree_win32(root: &std::path::Path, sddl: &str) -> Result
             }
             return Err(err);
         }
+        let handle = HandleGuard(handle);
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
-        if ok == 0 {
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32;
-            unsafe { CloseHandle(handle) };
-            return Err(err);
+        if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32);
         }
         let is_reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         if depth == 0 {
             if is_reparse {
-                let sec_ok =
-                    unsafe { SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, sd) };
-                let sec_err = if sec_ok == 0 {
-                    Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32)
-                } else {
-                    None
+                let sec_ok = unsafe {
+                    SetKernelObjectSecurity(handle.as_raw(), DACL_SECURITY_INFORMATION, sd)
                 };
-                unsafe { CloseHandle(handle) };
-                return match sec_err {
-                    Some(err) => Err(err),
-                    None => Ok(()),
+                return if sec_ok == 0 {
+                    Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32)
+                } else {
+                    Ok(())
                 };
             }
-            let final_path = match handle_final_path(handle) {
-                Ok(p) => p,
-                Err(err) => {
-                    unsafe { CloseHandle(handle) };
-                    return Err(err);
-                }
-            };
+            let final_path = handle_final_path(handle.as_raw())?;
             let prefix = if final_path.ends_with('\\') {
                 final_path
             } else {
@@ -560,52 +801,36 @@ fn restrict_legacy_data_tree_win32(root: &std::path::Path, sddl: &str) -> Result
             };
             *root_prefix = Some(prefix);
         } else {
-            let final_path = match handle_final_path(handle) {
-                Ok(p) => p,
-                Err(err) => {
-                    unsafe { CloseHandle(handle) };
-                    return Err(err);
-                }
-            };
+            let final_path = handle_final_path(handle.as_raw())?;
             if let Some(prefix) = root_prefix.as_deref() {
                 if !final_path
                     .to_ascii_lowercase()
                     .starts_with(&prefix.to_ascii_lowercase())
                 {
-                    unsafe { CloseHandle(handle) };
                     return Ok(());
                 }
             }
             if is_reparse {
-                let sec_ok =
-                    unsafe { SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, sd) };
-                let sec_err = if sec_ok == 0 {
-                    Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32)
-                } else {
-                    None
+                let sec_ok = unsafe {
+                    SetKernelObjectSecurity(handle.as_raw(), DACL_SECURITY_INFORMATION, sd)
                 };
-                unsafe { CloseHandle(handle) };
-                return match sec_err {
-                    Some(err) => Err(err),
-                    None => Ok(()),
+                return if sec_ok == 0 {
+                    Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32)
+                } else {
+                    Ok(())
                 };
             }
         }
         let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if !is_dir && info.nNumberOfLinks > 1 {
-            unsafe { CloseHandle(handle) };
             return Ok(());
         }
-        let sec_ok = unsafe { SetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, sd) };
-        let sec_err = if sec_ok == 0 {
-            Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32)
-        } else {
-            None
-        };
-        unsafe { CloseHandle(handle) };
-        if let Some(err) = sec_err {
-            return Err(err);
+        let sec_ok =
+            unsafe { SetKernelObjectSecurity(handle.as_raw(), DACL_SECURITY_INFORMATION, sd) };
+        if sec_ok == 0 {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(5) as u32);
         }
+        drop(handle);
         if is_dir {
             let entries =
                 std::fs::read_dir(path).map_err(|e| e.raw_os_error().unwrap_or(5) as u32)?;
@@ -617,32 +842,9 @@ fn restrict_legacy_data_tree_win32(root: &std::path::Path, sddl: &str) -> Result
         Ok(())
     }
 
-    let wide_sddl = to_wide(std::ffi::OsStr::new(sddl));
-    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide_sddl.as_ptr(),
-            1,
-            &mut sd,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 || sd.is_null() {
-        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(1) as u32);
-    }
-    let mut dacl_present: BOOL = 0;
-    let mut dacl: PACL = std::ptr::null_mut();
-    let mut dacl_defaulted: BOOL = 0;
-    let dacl_ok =
-        unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
+    let parsed = parse_dacl_sddl(sddl)?;
     let mut root_prefix = None;
-    let res = if dacl_ok == 0 || dacl_present == 0 || dacl.is_null() {
-        Err(1)
-    } else {
-        restrict_node(&extended_win32_path(root), sd, &mut root_prefix, 0)
-    };
-    unsafe { LocalFree(sd.cast()) };
-    res
+    restrict_node(&extended_win32_path(root), parsed.sd, &mut root_prefix, 0)
 }
 
 #[test]
@@ -693,32 +895,24 @@ fn installer_acl_policy_restricts_legacy_data_tree() {
     assert!(mk_status.status.success(), "mklink failed: {mk_status:?}");
 
     // Reproduce legacy state: inherited BUILTIN\Users Modify on parent plus explicit junk grants.
-    run_icacls(
-        &parent,
-        &[
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-32-545:(OI)(CI)(M)",
-            "/grant:r",
-            "*S-1-5-18:(OI)(CI)(F)",
-            "/grant:r",
-            "*S-1-5-32-544:(OI)(CI)(F)",
-        ],
-    );
-    run_icacls(
-        &data,
-        &["/grant", "*S-1-5-11:(OI)(CI)(M)", "/T", "/C", "/Q"],
-    );
-    run_icacls(&data.join("config.json"), &["/grant", "*S-1-5-32-545:(M)"]);
-    let dump = root.join("acl-dump.sddl");
-    let before = node_sddl(&data, &dump);
+    let parent_sd = parse_dacl_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)")
+        .expect("parent fixture SDDL parses");
+    set_named_dacl(&parent, parent_sd.dacl, true).expect("parent fixture ACL applies");
+    let data_sd =
+        parse_dacl_sddl("D:(A;OICI;0x1301bf;;;S-1-5-11)").expect("data fixture SDDL parses");
+    set_named_dacl(&data, data_sd.dacl, false).expect("data fixture ACL applies");
+    let config_sd =
+        parse_dacl_sddl("D:(A;;0x1301bf;;;S-1-5-32-545)").expect("config fixture SDDL parses");
+    set_named_dacl(&data.join("config.json"), config_sd.dacl, false)
+        .expect("config fixture ACL applies");
+    let before = node_sddl(&data);
     assert!(
         before.contains("0x1301bf") && before.contains("ID"),
         "fixture must reproduce the inherited Modify state: {before}"
     );
-    let outside_dir_before = node_sddl(&outside, &dump);
-    let outside_file_before = node_sddl(&outside.join("outside.txt"), &dump);
-    let ext_hardlink_before = node_sddl(&ext_hardlink, &dump);
+    let outside_dir_before = node_sddl(&outside);
+    let outside_file_before = node_sddl(&outside.join("outside.txt"));
+    let ext_hardlink_before = node_sddl(&ext_hardlink);
 
     restrict_legacy_data_tree_win32(&data, &active_sddl).expect("ACL restriction succeeds");
 
@@ -730,7 +924,7 @@ fn installer_acl_policy_restricts_legacy_data_tree() {
         extended_win32_path(&long_dir),
         extended_win32_path(&long_file),
     ] {
-        let sddl = node_sddl(&node, &dump);
+        let sddl = node_sddl(&node);
         assert!(
             sddl.starts_with("D:P"),
             "node {} must have protected DACL: {sddl}",
@@ -762,17 +956,14 @@ fn installer_acl_policy_restricts_legacy_data_tree() {
     }
 
     // Reparse point object itself is locked while target tree and hardlink external inode are untouched.
-    let sub_junc_sddl = node_sddl_link(&sub_junc, &dump);
+    let sub_junc_sddl = node_sddl_link(&sub_junc);
     assert!(
         sub_junc_sddl.starts_with("D:P") && sub_junc_sddl.contains("(A;;0x1200a9;;;BU)"),
         "junction object itself must be locked: {sub_junc_sddl}"
     );
-    assert_eq!(node_sddl(&outside, &dump), outside_dir_before);
-    assert_eq!(
-        node_sddl(&outside.join("outside.txt"), &dump),
-        outside_file_before
-    );
-    assert_eq!(node_sddl(&ext_hardlink, &dump), ext_hardlink_before);
+    assert_eq!(node_sddl(&outside), outside_dir_before);
+    assert_eq!(node_sddl(&outside.join("outside.txt")), outside_file_before);
+    assert_eq!(node_sddl(&ext_hardlink), ext_hardlink_before);
 
     // Scenario 2: root itself is a junction — locks junction object itself without touching target.
     let outside_root = root.join("outside_root");
@@ -786,13 +977,13 @@ fn installer_acl_policy_restricts_legacy_data_tree() {
         .output()
         .expect("mklink /J executes");
     assert!(mk_root.status.success(), "mklink failed: {mk_root:?}");
-    let outside_root_before = node_sddl(&outside_root, &dump);
-    let root_file_before = node_sddl(&outside_root.join("root_file.txt"), &dump);
+    let outside_root_before = node_sddl(&outside_root);
+    let root_file_before = node_sddl(&outside_root.join("root_file.txt"));
     restrict_legacy_data_tree_win32(&junc_data, &active_sddl)
         .expect("root junction restriction succeeds without descending");
-    assert_eq!(node_sddl(&outside_root, &dump), outside_root_before);
+    assert_eq!(node_sddl(&outside_root), outside_root_before);
     assert_eq!(
-        node_sddl(&outside_root.join("root_file.txt"), &dump),
+        node_sddl(&outside_root.join("root_file.txt")),
         root_file_before
     );
 
@@ -821,9 +1012,10 @@ fn installer_acl_policy_restricts_legacy_data_tree() {
         eprintln!("[test] elevated token: write/delete denial probes skipped (ACL state asserted)");
     }
 
-    run_icacls(&sub_junc, &["/reset", "/L", "/Q"]);
-    run_icacls(&junc_data, &["/reset", "/L", "/Q"]);
-    run_icacls(&extended_win32_path(&root), &["/reset", "/T", "/C", "/Q"]);
+    let empty_sd = parse_dacl_sddl("D:").expect("empty unprotected DACL SDDL parses");
+    reset_tree_dacl(&root, empty_sd.dacl).expect("teardown ACL reset succeeds");
+    reset_link_dacl(&sub_junc, empty_sd.dacl);
+    reset_link_dacl(&junc_data, empty_sd.dacl);
     std::fs::remove_dir(&sub_junc).unwrap();
     std::fs::remove_dir(&junc_data).unwrap();
     std::fs::remove_dir_all(extended_win32_path(&root)).unwrap();
