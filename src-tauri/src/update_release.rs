@@ -250,10 +250,7 @@ pub fn is_stable_tag(tag: &str) -> bool {
 /// `https://github.com/ZouDongj/ZTerm/releases/tag/v1.2.4`.
 /// Absolute and relative URLs are accepted; the tag must be a valid SemVer.
 pub fn tag_from_location(location: &str) -> Option<String> {
-    let path = location
-        .split(|c| c == '?' || c == '#')
-        .next()
-        .unwrap_or(location);
+    let path = location.split(['?', '#']).next().unwrap_or(location);
     let prefix = format!("/{REPO}/releases/tag/");
     let tag = if let Some(rest) = path.strip_prefix("https://github.com") {
         rest.strip_prefix(prefix.as_str())?
@@ -1489,9 +1486,7 @@ pub fn parse_expanded_assets(html: &str, tag: &str) -> Result<SetupAsset, String
             let prefix = format!("/{REPO}/releases/download/{tag}/");
             let start = chunk.find(&prefix)? + prefix.len();
             let rest = &chunk[start..];
-            let end = rest
-                .find(|c: char| c == '"' || c == '\'' || c == '<' || c == '&' || c == '?')
-                .unwrap_or(rest.len());
+            let end = rest.find(['"', '\'', '<', '&', '?']).unwrap_or(rest.len());
             let name = &rest[..end];
             valid_setup_name(name).then_some((tag, name))
         }) else {

@@ -447,7 +447,7 @@ impl PendingGuard {
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        complete_pending(&mut *self.pm.lock(), &self.attempt, &self.backend);
+        complete_pending(&mut self.pm.lock(), &self.attempt, &self.backend);
     }
 }
 
@@ -2122,9 +2122,8 @@ pub async fn pty_create(
     .await
     .unwrap_or_else(|e| Err(format!("pty spawn task failed: {e}")));
 
-    let (pair, child, mut reader, writer) = spawn.map_err(|msg| {
-        emit_spawn_error(&app, &request_id, &msg);
-        msg
+    let (pair, child, mut reader, writer) = spawn.inspect_err(|msg| {
+        emit_spawn_error(&app, &request_id, msg);
     })?;
 
     let loose = std::env::var("ZTERM_PTY_COALESCE")
@@ -2935,6 +2934,8 @@ fn ssh_start_dir_applied(
         && !wrapper_rejected
 }
 
+type CwdWrapperFiles = (Vec<(String, Vec<u8>)>, String);
+
 /// Generate the followCwd RC wrapper files (pure function, unit-testable).
 /// Returns (file list [(remote path, content)], exec command); None for non-bash/zsh shells.
 /// The _zt_cwd printf escapes each literal % in $PWD to %25 so the reader's
@@ -2948,11 +2949,7 @@ fn ssh_start_dir_applied(
 /// before the inner `ZDOTDIR` / rc directory is created, eliminating the 1-RTT
 /// `umask 002/000` window where another local user could plant `.zshenv.zwc`
 /// or sibling startup files inside `ZDOTDIR`.
-fn cwd_wrapper_files(
-    shell: &str,
-    stamp: &str,
-    start_dir: Option<&str>,
-) -> Option<(Vec<(String, Vec<u8>)>, String)> {
+fn cwd_wrapper_files(shell: &str, stamp: &str, start_dir: Option<&str>) -> Option<CwdWrapperFiles> {
     if stamp.is_empty()
         || !stamp
             .bytes()
@@ -3923,6 +3920,8 @@ async fn disconnect_ssh_handle_bounded<H: russh::client::Handler + 'static>(
     .await;
 }
 
+// Keep individual parameters to avoid churn across the 7 ssh_connect failure sites.
+#[allow(clippy::too_many_arguments)]
 async fn finish_post_handshake_failure<H: russh::client::Handler + 'static>(
     app: &AppHandle,
     handle: &russh::client::Handle<H>,
@@ -4040,7 +4039,7 @@ pub async fn ssh_connect(
     // Parse login scripts
     let login_scripts = profile
         .get("loginScripts")
-        .map(|v| parse_login_scripts(v))
+        .map(parse_login_scripts)
         .unwrap_or_default();
     let mut login_scripts_mut = login_scripts.clone();
 
@@ -4082,7 +4081,7 @@ pub async fn ssh_connect(
     // acquires the execution gate.
     let _guard = execution.start(|| {
         Ok(PendingGuard::with_cancel_flag(
-            Arc::clone(&*pending_state.inner()),
+            Arc::clone(pending_state.inner()),
             attempt_id.clone(),
             tab_id.clone(),
             execution.cancel_flag(),
@@ -4524,7 +4523,7 @@ pub async fn ssh_connect(
     let confirmed_wrapper_rejection = wrapper_rejected.load(std::sync::atomic::Ordering::Relaxed)
         || shell_start_result
             .as_ref()
-            .map_or(false, |started| started.wrapper_rejected);
+            .is_ok_and(|started| started.wrapper_rejected);
     if confirmed_wrapper_rejection {
         // The refusal was confirmed even if the fallback later failed, timed
         // out, or was cancelled. This is the only emission site for that cause.
@@ -4808,7 +4807,7 @@ pub async fn ssh_connect(
     // Remove only THIS attempt's registration (identity-checked by token +
     // backend id): a successor attempt of the same lineage registers under
     // its own token and must keep its cancel handle.
-    complete_pending(&mut *pending_state.lock(), &attempt_id, &tab_id);
+    complete_pending(&mut pending_state.lock(), &attempt_id, &tab_id);
 
     // Spawn the post-start wrapper verifier only once the session is committed
     // to registration (no further cancellation exits remain).
@@ -4962,7 +4961,7 @@ fn cancel_pending_and_reject_hostkey(
         } else {
             PendingSelector::Attempt(attempt_id)
         };
-        if let Some(cancelled_backend) = cancel_pending(&mut *pending_state.lock(), selector) {
+        if let Some(cancelled_backend) = cancel_pending(&mut pending_state.lock(), selector) {
             reject_pending_hostkey_decision(decision_state, &cancelled_backend);
             if cancelled_backend == tab_id {
                 return;
@@ -8692,7 +8691,7 @@ mod tests {
         pm.lock().insert("att_other".to_string(), entry("ssh_9"));
         {
             let _g = PendingGuard::new(Arc::clone(&pm), "att_b".to_string(), "ssh_2".to_string());
-            assert!(complete_pending(&mut *pm.lock(), "att_b", "ssh_2"));
+            assert!(complete_pending(&mut pm.lock(), "att_b", "ssh_2"));
         }
         let pm2 = pm.lock();
         assert!(!pm2.contains_key("att_b"));
@@ -8706,7 +8705,7 @@ mod tests {
         {
             let _g = PendingGuard::new(Arc::clone(&pm), "att_c".to_string(), "ssh_3".to_string());
             assert_eq!(
-                cancel_pending(&mut *pm.lock(), PendingSelector::Attempt("att_c")),
+                cancel_pending(&mut pm.lock(), PendingSelector::Attempt("att_c")),
                 Some("ssh_3".to_string())
             );
         }
@@ -8723,10 +8722,10 @@ mod tests {
         let pm: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let sibling =
             PendingGuard::new(Arc::clone(&pm), "att_sib".to_string(), "ssh_5".to_string());
-        let result: Result<(), String> = (|| {
+        let result: Result<(), String> = {
             let _g = PendingGuard::new(Arc::clone(&pm), "att_err".to_string(), "ssh_4".to_string());
             Err("SSH auth: boom".to_string()) // early bail, like every map_err `?`
-        })();
+        };
         assert!(result.is_err());
         let guard_map = pm.lock();
         assert!(
@@ -8759,7 +8758,7 @@ mod tests {
         // task would have taken its flag: removes the entry AND sets the
         // flag on the inserted Arc.
         assert_eq!(
-            cancel_pending(&mut *pm.lock(), PendingSelector::Attempt("att_race")),
+            cancel_pending(&mut pm.lock(), PendingSelector::Attempt("att_race")),
             Some("ssh_10".to_string())
         );
         // Corrected behavior: the guard's own flag reads cancelled — this is
@@ -8809,7 +8808,7 @@ mod tests {
                 "ssh_12".to_string(),
             );
             assert_eq!(
-                cancel_pending(&mut *pm.lock(), PendingSelector::Attempt("att_victim")),
+                cancel_pending(&mut pm.lock(), PendingSelector::Attempt("att_victim")),
                 Some("ssh_12".to_string())
             );
         }
@@ -9267,8 +9266,7 @@ mod tests {
             &anchor,
             &json!({ "appearance": { "fontSize": 99 } }),
         )
-        .err()
-        .expect("a suppressed save must be refused");
+        .expect_err("a suppressed save must be refused");
         assert!(err.contains("suppressed"), "unexpected error text: {err}");
         drop(anchor_lock);
         drop(data_lock);
@@ -9389,8 +9387,7 @@ mod tests {
         assert_eq!(cfg2, default_config());
         assert!(CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
         let err2 = save_config_to(&data2, &anchor2, &cfg2)
-            .err()
-            .expect("saving unreadable-mirror defaults must be refused");
+            .expect_err("saving unreadable-mirror defaults must be refused");
         assert!(err2.contains("suppressed"), "unexpected error text: {err2}");
         drop(anchor2_lock);
         // Nothing was written: no defaults file created, mirror untouched.
@@ -9484,8 +9481,7 @@ mod tests {
             &anchor,
             &json!({ "appearance": { "fontSize": 20 } }),
         )
-        .err()
-        .expect("an unwritable default dir must error");
+        .expect_err("an unwritable default dir must error");
         assert!(err.contains("write "), "unexpected error text: {err}");
         // The anchor was not touched: its dataDir pointer keeps the app on the
         // working custom dir rather than a half-migrated default one.
@@ -9507,7 +9503,8 @@ mod tests {
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
         std::fs::write(&anchor, r#"{ "dataDir": "D:/zterm-data" }"#).unwrap();
         // Mark the anchor read-only so its atomic rename fails on Windows.
-        let mut perms = std::fs::metadata(&anchor).unwrap().permissions();
+        let orig_perms = std::fs::metadata(&anchor).unwrap().permissions();
+        let mut perms = orig_perms.clone();
         perms.set_readonly(true);
         std::fs::set_permissions(&anchor, perms).unwrap();
         let err = restore_default_data_dir(
@@ -9515,11 +9512,8 @@ mod tests {
             &anchor,
             &json!({ "appearance": { "fontSize": 20 } }),
         )
-        .err()
-        .expect("an anchor write failure must error");
-        let mut writable = std::fs::metadata(&anchor).unwrap().permissions();
-        writable.set_readonly(false);
-        std::fs::set_permissions(&anchor, writable).unwrap();
+        .expect_err("an anchor write failure must error");
+        std::fs::set_permissions(&anchor, orig_perms).unwrap();
         assert!(err.contains("write "), "unexpected error text: {err}");
         // The default-dir copy did land, and the anchor kept its old content.
         let written_default: Value =
@@ -10070,7 +10064,7 @@ mod tests {
         assert!(take_matching_session(&mut map, "t", |v| *v == 2).is_none());
         assert_eq!(map.get("t"), Some(&1), "a non-matching entry stays");
         assert_eq!(take_matching_session(&mut map, "t", |v| *v == 1), Some(1));
-        assert!(map.get("t").is_none(), "the matching entry is reaped");
+        assert!(!map.contains_key("t"), "the matching entry is reaped");
         assert!(take_matching_session(&mut map, "missing", |_| true).is_none());
     }
     #[test]
@@ -10453,6 +10447,8 @@ mod tests {
     // Mimics OpenSSH sftp-server semantics: a rename onto an existing
     // destination fails (bare SSH_FXP_RENAME has no overwrite).
 
+    type SftpOpenCall = (String, russh_sftp::protocol::OpenFlags, Option<u32>);
+
     // Failure injection shared with the handler task: arms specific rename
     // sources / remove targets to fail, so finalize's recovery paths can be
     // exercised deterministically. `opens` fails AFTER the file is created
@@ -10468,7 +10464,7 @@ mod tests {
         opens: Arc<Mutex<Vec<String>>>,
         mkdirs: Arc<Mutex<Vec<String>>>,
         setstats: Arc<Mutex<Vec<(String, SftpSetstat)>>>,
-        open_calls: Arc<Mutex<Vec<(String, russh_sftp::protocol::OpenFlags, Option<u32>)>>>,
+        open_calls: Arc<Mutex<Vec<SftpOpenCall>>>,
         fail_all_setstats: Arc<Mutex<bool>>,
         fail_all_lstats: Arc<Mutex<bool>>,
         open_suffixes: Arc<Mutex<Vec<String>>>,
@@ -16604,7 +16600,7 @@ mod tests {
         );
         // The stable tag comes from the page redirect; the API latest endpoint
         // is not touched.
-        assert_eq!(http.calls()[0].0, false);
+        assert!(!http.calls()[0].0);
         assert!(!http.calls().iter().any(|(_, url)| {
             url.contains("api.github.com") && url.ends_with("/releases/latest")
         }));
@@ -17589,8 +17585,7 @@ mod tests {
         assert!(final_path.is_file());
         drop(handle);
         let err = open_verified_installer(&path, &"0".repeat(64))
-            .err()
-            .expect("mismatching hash must be rejected");
+            .expect_err("mismatching hash must be rejected");
         assert!(err.contains("sha256 changed"), "unexpected error: {err}");
     }
 
@@ -18494,7 +18489,8 @@ mod tests {
             &json!({ "appearance": { "fontSize": 12 } }),
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&primary).unwrap().permissions();
+        let orig_perms = std::fs::metadata(&primary).unwrap().permissions();
+        let mut perms = orig_perms.clone();
         perms.set_readonly(true);
         std::fs::set_permissions(&primary, perms).unwrap();
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
@@ -18504,9 +18500,7 @@ mod tests {
             &anchor,
             &json!({ "appearance": { "fontSize": 20 } }),
         );
-        let mut writable = std::fs::metadata(&primary).unwrap().permissions();
-        writable.set_readonly(false);
-        std::fs::set_permissions(&primary, writable).unwrap();
+        std::fs::set_permissions(&primary, orig_perms).unwrap();
         assert!(save_res.is_err());
         assert_eq!(std::fs::read_to_string(&anchor).unwrap(), "{\"dataDir\":");
         assert_eq!(
@@ -18624,7 +18618,8 @@ mod tests {
         write_config_to_dir(anchor.parent().unwrap(), &json!({ "dataDir": "original" })).unwrap();
         write_config_to_dir(&target, &json!({ "keep": "target" })).unwrap();
         let target_config = target.join("config.json");
-        let mut perms = std::fs::metadata(&target_config).unwrap().permissions();
+        let orig_perms = std::fs::metadata(&target_config).unwrap().permissions();
+        let mut perms = orig_perms.clone();
         perms.set_readonly(true);
         std::fs::set_permissions(&target_config, perms).unwrap();
         let target_before = std::fs::read_to_string(&target_config).unwrap();
@@ -18636,9 +18631,7 @@ mod tests {
             &target.to_string_lossy(),
             true,
         );
-        let mut writable = std::fs::metadata(&target_config).unwrap().permissions();
-        writable.set_readonly(false);
-        std::fs::set_permissions(&target_config, writable).unwrap();
+        std::fs::set_permissions(&target_config, orig_perms).unwrap();
         assert!(failed.get("error").is_some());
         assert_eq!(std::fs::read_to_string(&anchor).unwrap(), pointer_before);
         assert_eq!(
@@ -19752,7 +19745,7 @@ mod tests {
     fn decode_icacls_dump(bytes: &[u8]) -> String {
         let body = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(bytes);
         let looks_utf16 = !body.is_empty()
-            && body.len() % 2 == 0
+            && body.len().is_multiple_of(2)
             && body.chunks_exact(2).all(|pair| pair[1] == 0);
         if looks_utf16 {
             let units: Vec<u16> = body
@@ -20113,9 +20106,9 @@ mod tests {
         let outside = root.join("outside_target");
         let ext_hardlink = root.join("external_hardlink.txt");
         let long_dir = data
-            .join(&"a".repeat(70))
-            .join(&"b".repeat(70))
-            .join(&"c".repeat(70));
+            .join("a".repeat(70))
+            .join("b".repeat(70))
+            .join("c".repeat(70));
         let long_file = long_dir.join("deep_file.txt");
 
         std::fs::create_dir_all(data.join("sub")).unwrap();

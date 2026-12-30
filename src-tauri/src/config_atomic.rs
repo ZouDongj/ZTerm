@@ -667,15 +667,14 @@ mod tests {
             let ro_target = dir.join("readonly.json");
             let original = r#"{ "appearance": { "fontSize": 20 } }"#;
             std::fs::write(&ro_target, original).unwrap();
-            let mut perms = std::fs::metadata(&ro_target).unwrap().permissions();
+            let orig_perms = std::fs::metadata(&ro_target).unwrap().permissions();
+            let mut perms = orig_perms.clone();
             perms.set_readonly(true);
             std::fs::set_permissions(&ro_target, perms).unwrap();
 
             let err = atomic_write_config(&ro_target, r#"{ "appearance": { "fontSize": 1 } }"#);
 
-            let mut writable = std::fs::metadata(&ro_target).unwrap().permissions();
-            writable.set_readonly(false);
-            std::fs::set_permissions(&ro_target, writable).unwrap();
+            std::fs::set_permissions(&ro_target, orig_perms).unwrap();
 
             assert!(err.is_err());
             assert_eq!(std::fs::read_to_string(&ro_target).unwrap(), original);

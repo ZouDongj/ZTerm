@@ -690,7 +690,7 @@ mod tests {
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&target_dir).unwrap();
         std::fs::create_dir_all(&outside_dir).unwrap();
-        std::fs::write(&outside_dir.join("config.json"), b"{}").unwrap();
+        std::fs::write(outside_dir.join("config.json"), b"{}").unwrap();
 
         let junction = target_dir.join("data");
         let status = std::process::Command::new("cmd")

@@ -26,7 +26,7 @@ fn validate_open_url(raw: &str) -> Result<tauri::Url, &'static str> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("invalidUrl: userinfo not allowed");
     }
-    if url.host_str().map_or(true, |h| h.is_empty()) {
+    if url.host_str().is_none_or(|h| h.is_empty()) {
         return Err("invalidUrl: empty host");
     }
     // Percent-encoded C0/DEL anywhere would decode into raw control bytes

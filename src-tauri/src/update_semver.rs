@@ -204,13 +204,10 @@ mod tests {
             assert!(version_newer_checked("1.0.0", tag).is_err(), "{tag}");
         }
         // Single-digit zeroes remain valid core numbers.
-        assert_eq!(version_newer_checked("0.1.0", "1.0.0").unwrap(), true);
-        assert_eq!(version_newer_checked("1.0.0", "v1.0.1").unwrap(), true);
+        assert!(version_newer_checked("0.1.0", "1.0.0").unwrap());
+        assert!(version_newer_checked("1.0.0", "v1.0.1").unwrap());
         // Build metadata is ignored for precedence but must still be valid.
-        assert_eq!(
-            version_newer_checked("1.0.0", "1.0.0+build.7").unwrap(),
-            false
-        );
+        assert!(!version_newer_checked("1.0.0", "1.0.0+build.7").unwrap());
     }
 
     #[test]
