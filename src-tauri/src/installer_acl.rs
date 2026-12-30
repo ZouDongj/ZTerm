@@ -390,6 +390,17 @@ struct OwnedSdWithDacl {
 }
 
 #[cfg(windows)]
+impl OwnedSdWithDacl {
+    fn sd(&self) -> winapi::um::winnt::PSECURITY_DESCRIPTOR {
+        self.sd
+    }
+
+    fn dacl(&self) -> winapi::um::winnt::PACL {
+        self.dacl
+    }
+}
+
+#[cfg(windows)]
 fn parse_dacl_sddl(sddl: &str) -> Result<OwnedSdWithDacl, u32> {
     use winapi::shared::minwindef::BOOL;
     use winapi::um::securitybaseapi::GetSecurityDescriptorDacl;
@@ -530,7 +541,7 @@ fn node_sddl_link(node: &std::path::Path) -> String {
 #[cfg(windows)]
 fn set_named_dacl(
     path: &std::path::Path,
-    dacl: winapi::um::winnt::PACL,
+    sd: &OwnedSdWithDacl,
     protected: bool,
 ) -> Result<(), u32> {
     use winapi::um::winnt::{
@@ -553,7 +564,7 @@ fn set_named_dacl(
             info,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            dacl,
+            sd.dacl(),
             std::ptr::null_mut(),
         )
     };
@@ -565,7 +576,7 @@ fn set_named_dacl(
 }
 
 #[cfg(windows)]
-fn reset_link_dacl(path: &std::path::Path, empty_dacl: winapi::um::winnt::PACL) {
+fn reset_link_dacl(path: &std::path::Path, empty_sd: &OwnedSdWithDacl) {
     use winapi::um::fileapi::{CreateFileW, OPEN_EXISTING};
     use winapi::um::handleapi::INVALID_HANDLE_VALUE;
     use winapi::um::winbase::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
@@ -601,7 +612,7 @@ fn reset_link_dacl(path: &std::path::Path, empty_dacl: winapi::um::winnt::PACL) 
             DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            empty_dacl,
+            empty_sd.dacl(),
             std::ptr::null_mut(),
         )
     };
@@ -614,13 +625,10 @@ fn reset_link_dacl(path: &std::path::Path, empty_dacl: winapi::um::winnt::PACL) 
 }
 
 #[cfg(windows)]
-fn reset_tree_dacl(
-    path: &std::path::Path,
-    empty_dacl: winapi::um::winnt::PACL,
-) -> Result<(), String> {
+fn reset_tree_dacl(path: &std::path::Path, empty_sd: &OwnedSdWithDacl) -> Result<(), String> {
     fn walk(
         node: &std::path::Path,
-        empty_dacl: winapi::um::winnt::PACL,
+        empty_sd: &OwnedSdWithDacl,
         depth: usize,
     ) -> Result<(), String> {
         use winapi::um::fileapi::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
@@ -643,7 +651,7 @@ fn reset_tree_dacl(
         }
         let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
-        set_named_dacl(node, empty_dacl, false)
+        set_named_dacl(node, empty_sd, false)
             .map_err(|err| format!("SetNamedSecurityInfoW failed at {}: {err}", node.display()))?;
         if is_dir {
             let entries = std::fs::read_dir(node)
@@ -651,13 +659,13 @@ fn reset_tree_dacl(
             for entry in entries {
                 let entry =
                     entry.map_err(|e| format!("dir entry failed at {}: {e}", node.display()))?;
-                walk(&entry.path(), empty_dacl, depth + 1)?;
+                walk(&entry.path(), empty_sd, depth + 1)?;
             }
         }
         Ok(())
     }
 
-    walk(&extended_win32_path(path), empty_dacl, 0)
+    walk(&extended_win32_path(path), empty_sd, 0)
 }
 
 /// True when the test process token is elevated; an elevated token cannot
@@ -844,7 +852,7 @@ fn restrict_legacy_data_tree_win32(root: &std::path::Path, sddl: &str) -> Result
 
     let parsed = parse_dacl_sddl(sddl)?;
     let mut root_prefix = None;
-    restrict_node(&extended_win32_path(root), parsed.sd, &mut root_prefix, 0)
+    restrict_node(&extended_win32_path(root), parsed.sd(), &mut root_prefix, 0)
 }
 
 #[test]
@@ -897,14 +905,18 @@ fn installer_acl_policy_restricts_legacy_data_tree() {
     // Reproduce legacy state: inherited BUILTIN\Users Modify on parent plus explicit junk grants.
     let parent_sd = parse_dacl_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)")
         .expect("parent fixture SDDL parses");
-    set_named_dacl(&parent, parent_sd.dacl, true).expect("parent fixture ACL applies");
+    set_named_dacl(&parent, &parent_sd, true).expect("parent fixture ACL applies");
     let data_sd =
         parse_dacl_sddl("D:(A;OICI;0x1301bf;;;S-1-5-11)").expect("data fixture SDDL parses");
-    set_named_dacl(&data, data_sd.dacl, false).expect("data fixture ACL applies");
+    set_named_dacl(&data, &data_sd, false).expect("data fixture ACL applies");
     let config_sd =
         parse_dacl_sddl("D:(A;;0x1301bf;;;S-1-5-32-545)").expect("config fixture SDDL parses");
-    set_named_dacl(&data.join("config.json"), config_sd.dacl, false)
+    set_named_dacl(&data.join("config.json"), &config_sd, false)
         .expect("config fixture ACL applies");
+    let nested_sd =
+        parse_dacl_sddl("D:(A;;0x1301bf;;;S-1-5-11)").expect("nested fixture SDDL parses");
+    set_named_dacl(&data.join("sub").join("nested.json"), &nested_sd, false)
+        .expect("nested fixture ACL applies");
     let before = node_sddl(&data);
     assert!(
         before.contains("0x1301bf") && before.contains("ID"),
@@ -946,7 +958,7 @@ fn installer_acl_policy_restricts_legacy_data_tree() {
         }
         assert!(!sddl.contains("0x1301bf"), "no Modify mask allowed: {sddl}");
         assert!(
-            !sddl.contains("S-1-5-11"),
+            !sddl.contains("S-1-5-11") && !sddl.contains(";;;AU)"),
             "no Authenticated Users ACE allowed: {sddl}"
         );
         assert!(
@@ -1013,9 +1025,9 @@ fn installer_acl_policy_restricts_legacy_data_tree() {
     }
 
     let empty_sd = parse_dacl_sddl("D:").expect("empty unprotected DACL SDDL parses");
-    reset_tree_dacl(&root, empty_sd.dacl).expect("teardown ACL reset succeeds");
-    reset_link_dacl(&sub_junc, empty_sd.dacl);
-    reset_link_dacl(&junc_data, empty_sd.dacl);
+    reset_tree_dacl(&root, &empty_sd).expect("teardown ACL reset succeeds");
+    reset_link_dacl(&sub_junc, &empty_sd);
+    reset_link_dacl(&junc_data, &empty_sd);
     std::fs::remove_dir(&sub_junc).unwrap();
     std::fs::remove_dir(&junc_data).unwrap();
     std::fs::remove_dir_all(extended_win32_path(&root)).unwrap();
