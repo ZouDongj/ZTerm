@@ -21,6 +21,7 @@
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
+import { installHostBridge } from './host-bridge-vm.mjs';
 
 const src = f => readFileSync(new URL(`../../src/renderer/${f}`, import.meta.url), 'utf8');
 const vendor = f => readFileSync(new URL(`../../src/vendor/${f}`, import.meta.url), 'utf8');
@@ -409,7 +410,6 @@ export function loadVm({ wireSmoothCursorStub = true } = {}) {
     const tq = new TimerQueue();
     const sends = [];
     const ipcHandlers = new Map();
-    const clip = { text: '', readText: () => clip.text, readTextAsync: () => Promise.resolve(clip.text) };
     // Document-level listeners are RECORDED (never auto-dispatched) so tests
     // can fire the real registered handlers by hand (the click-outside closer
     // in transfer-manager.js etc.); same convention as the recorded ResizeObservers.
@@ -484,7 +484,6 @@ export function loadVm({ wireSmoothCursorStub = true } = {}) {
             },
             invoke: () => new Promise(() => {}),
         },
-        require: () => ({ clipboard: clip }),
         Terminal: RealTerm,
         FitAddon: class { constructor() {} activate() {} fit() {} },
         ClipboardAddon: class { activate() {} },
@@ -522,25 +521,15 @@ export function loadVm({ wireSmoothCursorStub = true } = {}) {
         },
     };
     ctx.globalThis = ctx;
-    ctx.window.HostBridge = {
-        clipboard: clip,
-        platform: {
-            isTauri: () => !!(ctx.window.__TAURI__ && ctx.window.__TAURI__.event),
-            getCurrentWindow: () => {
-                const tw = ctx.window.__TAURI__ && ctx.window.__TAURI__.window;
-                if (!tw || typeof tw.getCurrentWindow !== 'function') return null;
-                try { return tw.getCurrentWindow() || null; } catch (e) { return null; }
-            },
-        },
-        events: {
-            listenNative: (ch, handler) => {
-                const ev = ctx.window.__TAURI__ && ctx.window.__TAURI__.event;
-                if (ev && typeof ev.listen === 'function') return ev.listen(ch, handler);
-                return Promise.resolve(() => {});
-            },
-        },
-    };
     vm.createContext(ctx);
+    const bridge = installHostBridge(ctx);
+    // Reuse HostBridge's mutable clipboard reference across both HostBridge and
+    // ctx.require('electron').clipboard so test mutations stay unified.
+    const clip = bridge.clipboard;
+    clip.text = '';
+    clip.readText = () => clip.text;
+    clip.readTextAsync = () => Promise.resolve(clip.text);
+    ctx.require = () => ({ clipboard: clip });
     // _sftpAnimating is an sftp.js global in the page; sftp.js is not loaded
     // in this VM, so predeclare it (same convention as _windowResizing) —
     // the observer guards in terminal.js/tabs.js read it on every resize.

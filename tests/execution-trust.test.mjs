@@ -227,7 +227,7 @@ test('same pending local request follows a pane migration', async () => {
     assert.deepEqual(results.disposed, []);
 });
 
-test('actual shared-default restore crosses the polyfill ticket boundary directly', async () => {
+test('actual shared-default restore crosses the HostBridge ticket boundary directly', async () => {
     let resolvePrepare;
     const native = [];
     const f = fixture();

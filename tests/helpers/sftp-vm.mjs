@@ -89,8 +89,25 @@ export function clickMenuItem(vmx, label) {
     item.dispatch('click', { preventDefault() {}, stopPropagation() {} });
 }
 
-export async function loadSftpVm() {
+export async function loadSftpVm({ tauri = false } = {}) {
     const ctx = loadVm();
+    const tauriListeners = new Map();
+    if (tauri) {
+        ctx.window.devicePixelRatio = 1;
+        ctx.window.__TAURI__ = {
+            event: {
+                listen: (ch, handler) => {
+                    tauriListeners.set(ch, handler);
+                    return Promise.resolve(() => { tauriListeners.delete(ch); });
+                },
+            },
+        };
+    }
+    const emitNative = (ch, payload) => {
+        const handler = tauriListeners.get(ch);
+        if (!handler) throw new Error(`no native Tauri listener registered for ${ch}`);
+        handler({ payload });
+    };
 
     // Recorded stubs sftp.js needs beyond the shared seam.
     const toasts = [];
@@ -213,5 +230,6 @@ export async function loadSftpVm() {
         ctx, SFTP, TransferManager, toasts,
         els: { body, breadcrumb, overlay, sftpWin },
         calls, pending, settle, fail, of, emit, drain, statAnswers,
+        tauriListeners, emitNative,
     };
 }

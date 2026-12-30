@@ -2190,7 +2190,7 @@ ipcRenderer.on('ssh-disconnect-reason', (event, { tabId, kind, reason } = {}) =>
     const win = document.querySelector('#overlay-sftp .sftp-window');
     if (!win) return;
     // Tauri (WebView2) has no webUtils.getPathForFile; file paths come from window-level tauri://drag-* events instead
-    const isTauri = !!(window.HostBridge && window.HostBridge.platform && window.HostBridge.platform.isTauri());
+    const isTauri = window.HostBridge.platform.isTauri();
     let dragDepth = 0;
 
     // Handle a batch of local paths uniformly: reject folders + upload files one by one
@@ -2253,7 +2253,7 @@ ipcRenderer.on('ssh-disconnect-reason', (event, { tabId, kind, reason } = {}) =>
         });
     });
 
-    if (isTauri && window.HostBridge && window.HostBridge.events) {
+    if (isTauri) {
         const events = window.HostBridge.events;
         // highlight while hovering over the panel (drag-over payload only carries position)
         events.listenNative('tauri://drag-over', (event) => {

@@ -71,10 +71,7 @@ ipcRenderer.on('window-state-changed', (event, { maximized }) => {
 let _maxSyncSeq = 0;
 function _syncMaximizeStateFromWindow() {
     const runQuery = () => {
-        const win = window.HostBridge && window.HostBridge.platform &&
-            typeof window.HostBridge.platform.getCurrentWindow === 'function'
-            ? window.HostBridge.platform.getCurrentWindow()
-            : null;
+        const win = window.HostBridge.platform.getCurrentWindow();
         if (!win || typeof win.isMaximized !== 'function') return;
         const seq = ++_maxSyncSeq; // only the latest query may apply its answer
         Promise.resolve(win.isMaximized())

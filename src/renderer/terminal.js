@@ -1199,7 +1199,7 @@ function _syncOsc52Permission() {
 // navigator.clipboard throws NotAllowedError outside a gesture)
 // Electron: goes through the native clipboard (synchronous, wrapped in a Promise to match the addon interface)
 function _createClipboardAddon() {
-    const isTauri = !!(window.HostBridge && window.HostBridge.platform && window.HostBridge.platform.isTauri());
+    const isTauri = window.HostBridge.platform.isTauri();
     let term, activeRequest = null, disposed = false;
     _syncOsc52Permission();
     const allowed = () => {
@@ -1212,21 +1212,17 @@ function _createClipboardAddon() {
         readText: (clipboard) => {
             if (clipboard !== 'c' || !allowed()) return Promise.resolve('');
             if (isTauri) return ipcRenderer.invoke('clipboard-read-text').catch(() => '');
-            const bridgeClipboard = window.HostBridge && window.HostBridge.clipboard;
-            return Promise.resolve(bridgeClipboard ? bridgeClipboard.readText() : '');
+            return Promise.resolve(window.HostBridge.clipboard.readText());
         },
         writeText: (clipboard, text) => {
             if (clipboard !== 'c' || !allowed()) return Promise.resolve();
-            const bridgeClipboard = window.HostBridge && window.HostBridge.clipboard;
             if (isTauri) {
                 // OSC 52 output is newer than any in-flight selection write, so
                 // advance the bridge generation before writing directly.
-                if (bridgeClipboard && typeof bridgeClipboard.noteDirectWrite === 'function') {
-                    bridgeClipboard.noteDirectWrite();
-                }
+                window.HostBridge.clipboard.noteDirectWrite();
                 return ipcRenderer.invoke('clipboard-write-text', { text }).catch(() => {});
             }
-            if (bridgeClipboard) bridgeClipboard.writeText(text);
+            window.HostBridge.clipboard.writeText(text);
             return Promise.resolve();
         },
     };
@@ -1343,8 +1339,7 @@ function _perceivedCaretProvider(term) {
 async function _pasteFromClipboardInto(term) {
     const startBackend = _resolveTermOwner(term)?.owner?.tabId ?? null;
     try {
-        const clipboard = window.HostBridge && window.HostBridge.clipboard;
-        if (!clipboard) return;
+        const clipboard = window.HostBridge.clipboard;
         const text = clipboard.readTextAsync ? await clipboard.readTextAsync() : clipboard.readText();
         if (!text) return;
         const resolved = _resolveTermOwner(term);
@@ -2010,8 +2005,7 @@ function wireTerminal(tab, tabId) {
                 text = _stripSoftWrap(text, term);
             }
             try {
-                const clipboard = window.HostBridge && window.HostBridge.clipboard;
-                if (clipboard) clipboard.writeText(text);
+                window.HostBridge.clipboard.writeText(text);
             } catch(e) {}
         }
     });
@@ -2301,8 +2295,7 @@ function wireTerminalToPane(tab, pane) {
                 text = _stripSoftWrap(text, term);
             }
             try {
-                const clipboard = window.HostBridge && window.HostBridge.clipboard;
-                if (clipboard) clipboard.writeText(text);
+                window.HostBridge.clipboard.writeText(text);
             } catch(e) {}
         }
     });

@@ -46,7 +46,6 @@ const htmlExternalScripts = pageEntries.filter((e) => e.kind === 'external').map
 const rendererScriptsOnDisk = listRepoFiles(repoRoot, 'src/renderer', '.js');
 
 const files = [...new Set([
-  'src/renderer/host-bridge.js',
   ...htmlExternalScripts,
   ...rendererScriptsOnDisk,
   ...listRepoFiles(repoRoot, 'scripts', '.mjs'),

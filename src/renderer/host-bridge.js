@@ -81,6 +81,15 @@
     m.set(callback, unlisten);
   }
 
+  function untrackListener(channel, callback) {
+    var m = liveListeners.get(channel);
+    if (!m) return null;
+    var u = m.get(callback);
+    if (u === undefined) return null;
+    m.delete(callback);
+    return u;
+  }
+
   function bridgeInvoke(command) {
     var extraArgs = Array.prototype.slice.call(arguments, 1);
     return doInvoke(command, { args: extraArgs });
@@ -120,12 +129,39 @@
 
     once: function(channel, callback) {
       if (getTauri()) {
+        var fired = false;
+        var removed = false;
         var unlisten = null;
+        var detach = function() {
+          if (unlisten) {
+            var u = unlisten;
+            unlisten = null;
+            try { u(); } catch (e) { console.error('[host-bridge] once unlisten', channel, e); }
+          }
+        };
         listenNative(channel, function(event) {
+          if (fired || removed) return;
+          fired = true;
+          untrackListener(channel, callback);
           try { callback({}, event.payload); } catch (e) { console.error(e); }
-          if (unlisten) unlisten();
-        }).then(function(u) { unlisten = u; });
-        return Promise.resolve(function() { if (unlisten) unlisten(); });
+          detach();
+        }).then(function(u) {
+          if (typeof u !== 'function') return;
+          unlisten = u;
+          if (fired || removed) {
+            detach();
+          } else {
+            trackListener(channel, callback, function() {
+              removed = true;
+              detach();
+            });
+          }
+        });
+        return Promise.resolve(function() {
+          removed = true;
+          untrackListener(channel, callback);
+          detach();
+        });
       }
       if (!eventQueue.has(channel)) eventQueue.set(channel, []);
       eventQueue.get(channel).push({ callback: callback, once: true });
@@ -133,17 +169,13 @@
     },
 
     // Remove a callback registered via on()/once() in both pre-Tauri queued
-    // and live Tauri-listener phases.
+    // and live Tauri-listener phases (once settled).
     removeListener: function(channel, callback) {
       var q = eventQueue.get(channel);
       if (q) eventQueue.set(channel, q.filter(function(x) { return x.callback !== callback; }));
-      var m = liveListeners.get(channel);
-      if (m) {
-        var u = m.get(callback);
-        if (u) {
-          m.delete(callback);
-          try { u(); } catch (e) { console.error('[host-bridge] removeListener', channel, e); }
-        }
+      var u = untrackListener(channel, callback);
+      if (u) {
+        try { u(); } catch (e) { console.error('[host-bridge] removeListener', channel, e); }
       }
     },
 
@@ -181,13 +213,9 @@
     env: env,
     path: pathShim,
     fs: fsShim,
-    detectPlatform: detectPlatform,
     isTauri: function() {
       var t = getTauri();
       return !!(t && t.event);
-    },
-    isWindows: function() {
-      return detectedOs === 'win32';
     },
     getCurrentWindow: function() {
       var t = getTauri();
@@ -223,9 +251,9 @@
     // loads. Selection auto-copy runs from selectionchange outside a user
     // gesture, where navigator.clipboard rejects but arboard works.
     writeText: function(text) {
-      if (platform.isTauri() && window.electron && window.electron.ipcRenderer) {
+      if (platform.isTauri()) {
         var seq = ++clipboard._writeSeq;
-        window.electron.ipcRenderer.invoke('clipboard-write-text', { text: text }).catch(function(err) {
+        legacyIpcRenderer.invoke('clipboard-write-text', { text: text }).catch(function(err) {
           console.warn('[ZTerm] clipboard bridge write failed:', err);
           // A newer write owns the clipboard now; leave its contents alone.
           if (clipboard._writeSeq !== seq) return;
@@ -280,8 +308,6 @@
   window.HostBridge = hostBridge;
   window.electron = {
     ipcRenderer: legacyIpcRenderer,
-    clipboard: clipboard,
-    shell: electronShell,
   };
   window.path = pathShim;
   window.fs = fsShim;
@@ -291,7 +317,7 @@
   window.require = function(name) {
     if (name === 'electron') {
       return {
-        ipcRenderer: window.electron.ipcRenderer,
+        ipcRenderer: legacyIpcRenderer,
         clipboard: clipboard,
         shell: electronShell,
       };

@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { loadSftpVm } from './helpers/sftp-vm.mjs';
+import { installHostBridge } from './helpers/host-bridge-vm.mjs';
 
 const src = (f) => readFileSync(new URL(`../src/renderer/${f}`, import.meta.url), 'utf8');
 const vendor = (f) => readFileSync(new URL(`../src/vendor/${f}`, import.meta.url), 'utf8');
@@ -1130,6 +1131,7 @@ function createRealXtermSftpEnv({ mainW = 1076, mainH = 600, cellW = 8, cellH = 
     ctx.window.__imeCaretAnchor = { patchTerminal: () => true };
 
     vm.createContext(ctx);
+    installHostBridge(ctx);
     vm.runInContext(XTERM_BUNDLE, ctx, { filename: 'xterm.js' });
     vm.runInContext(FIT_BUNDLE, ctx, { filename: 'addon-fit.js' });
     ctx.Terminal = ctx.TabbyXterm.Terminal;

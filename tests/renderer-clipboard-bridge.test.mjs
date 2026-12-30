@@ -290,9 +290,19 @@ test('HostBridge.events.once fires once and live HostBridge.events.removeListene
     assert.equal(handlers.has('live-ch'), false, 'removeListener detaches the live Tauri listener');
     assert.deepEqual(onSeen, ['a']);
     assert.equal(unlistenCounts.get('live-ch'), 1, 'removeListener invokes tracked unlisten handle');
+
+    // removeListener also detaches a settled live once() listener before it fires.
+    const removedOnceSeen = [];
+    const removedOnceCb = (_ev, payload) => removedOnceSeen.push(payload);
+    await bridge.events.once('once-removed', removedOnceCb);
+    await drain();
+    bridge.events.removeListener('once-removed', removedOnceCb);
+    assert.equal(handlers.has('once-removed'), false, 'removeListener detaches settled live once() listener');
+    assert.deepEqual(removedOnceSeen, []);
+    assert.equal(unlistenCounts.get('once-removed'), 1, 'removeListener invokes once() unlisten handle');
 });
 
-test('HostBridge.platform resolves os/isWindows/isTauri/getCurrentWindow dynamically and safely', () => {
+test('HostBridge.platform resolves os/isTauri/getCurrentWindow dynamically and safely', () => {
     const winObj = { isMaximized: () => Promise.resolve(true) };
     const run = loadBridge({
         tauri: true,
@@ -300,7 +310,8 @@ test('HostBridge.platform resolves os/isWindows/isTauri/getCurrentWindow dynamic
         tauriWindow: { getCurrentWindow: () => winObj },
     });
     assert.equal(run.bridge.platform.os, 'win32');
-    assert.equal(run.bridge.platform.isWindows(), true);
+    assert.equal('isWindows' in run.bridge.platform, false, 'redundant isWindows helper removed');
+    assert.equal('detectPlatform' in run.bridge.platform, false, 'detectPlatform stays internal');
     assert.equal(run.bridge.platform.isTauri(), true);
     assert.equal(run.bridge.platform.getCurrentWindow(), winObj);
 
@@ -313,7 +324,6 @@ test('HostBridge.platform resolves os/isWindows/isTauri/getCurrentWindow dynamic
 
     const linuxRun = loadBridge({ navigator: { platform: 'Linux x86_64', userAgent: '' } });
     assert.equal(linuxRun.bridge.platform.os, 'linux');
-    assert.equal(linuxRun.bridge.platform.isWindows(), false);
 });
 
 test('HostBridge preserves exact shared object references, mutable clipboard/ipcRenderer, frozen facade, and require compat', async () => {
@@ -325,10 +335,14 @@ test('HostBridge preserves exact shared object references, mutable clipboard/ipc
     assert.equal(Object.isFrozen(bridge.platform), true, 'HostBridge.platform is frozen');
     assert.equal(Object.isFrozen(bridge.clipboard), false, 'HostBridge.clipboard stays mutable');
 
-    assert.equal(window.electron.clipboard, bridge.clipboard, 'window.electron.clipboard === HostBridge.clipboard');
+    // window.electron keeps its exact baseline shape ({ ipcRenderer });
+    // clipboard and shell stay exposed through require('electron') and HostBridge.
+    assert.deepEqual(Object.keys(window.electron), ['ipcRenderer']);
+    assert.equal('clipboard' in window.electron, false);
+    assert.equal('shell' in window.electron, false);
     assert.equal(electronMod.clipboard, bridge.clipboard, 'require("electron").clipboard === HostBridge.clipboard');
+    assert.equal(typeof electronMod.shell.openExternal, 'function');
     assert.equal(window.electron.ipcRenderer, electronMod.ipcRenderer);
-    assert.equal(window.electron.shell, electronMod.shell);
     assert.equal(window.path, bridge.platform.path);
     assert.equal(window.require('path'), bridge.platform.path);
     assert.equal(window.fs, bridge.platform.fs);
@@ -338,7 +352,6 @@ test('HostBridge preserves exact shared object references, mutable clipboard/ipc
 
     // _writeSeq mutates on the shared reference across all access paths.
     bridge.clipboard.noteDirectWrite();
-    assert.equal(window.electron.clipboard._writeSeq, 1);
     assert.equal(window.require('electron').clipboard._writeSeq, 1);
 
     // legacy ipcRenderer.send and invoke stay writable for E2E interception.

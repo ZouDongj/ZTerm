@@ -1082,7 +1082,5 @@ test('Fix 7: HostBridge process.platform resolves win32/darwin/linux and falls b
         const win = runShim(nav);
         assert.equal(win.process.platform, expected, msg);
         assert.equal(win.HostBridge.platform.os, expected, msg);
-        assert.equal(win.HostBridge.platform.isWindows(), expected === 'win32', msg);
-        assert.equal(win.HostBridge.platform.detectPlatform(nav), expected, msg);
     }
 });

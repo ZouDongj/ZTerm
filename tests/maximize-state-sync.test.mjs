@@ -156,14 +156,6 @@ test('missing or broken Tauri API: sync is a silent no-op, presentation untouche
     assert.doesNotThrow(() => plain.fireResize());
     await flush();
     assert.equal(plain.btn.innerHTML, 'untouched');
-    // HostBridge entirely absent (even with __TAURI__ present): fresh fixture
-    // runs runQuery() immediately on the leading edge and remains a no-op.
-    const noBridge = fixture(() => { throw new Error('must not be called'); });
-    noBridge.ctx.window.HostBridge = undefined;
-    noBridge.btn.innerHTML = 'untouched';
-    assert.doesNotThrow(() => noBridge.fireResize());
-    await flush();
-    assert.equal(noBridge.btn.innerHTML, 'untouched');
 });
 
 test('rejected isMaximized keeps the last applied state (no crash)', async () => {
