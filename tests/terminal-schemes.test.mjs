@@ -1,6 +1,6 @@
 // Terminal scheme palette contract. The renderer keeps every scheme as a
-// browser-global object in state.js, so the test extracts the real literal and
-// evaluates it in a VM (no DOM needed).
+// browser-global object in state.js, so the test reads it from the full
+// persistence VM (no source slicing).
 //
 // Guards:
 //   - every scheme carries a complete 16-color ANSI palette + bg/fg;
@@ -12,16 +12,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import vm from 'node:vm';
+import { loadPersistenceVm } from './helpers/persistence-vm.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
 const read = (f) => readFileSync(path.join(root, f), 'utf8');
 
-const stateSrc = read('src/renderer/state.js');
-const schemesMatch = stateSrc.match(/const TERMINAL_SCHEMES = (\{[\s\S]*?\n\});/);
-assert.ok(schemesMatch, 'TERMINAL_SCHEMES literal found in state.js');
-const SCHEMES = vm.runInNewContext(`(${schemesMatch[1]})`);
+const SCHEMES = loadPersistenceVm().context.TERMINAL_SCHEMES;
+assert.ok(SCHEMES && typeof SCHEMES === 'object', 'TERMINAL_SCHEMES loaded from state.js');
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const ANSI = [

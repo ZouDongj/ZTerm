@@ -4,31 +4,17 @@
 // (Ctrl+F) or rename (F2) within the window had focus yanked back to the
 // terminal and the next keystrokes went into the shell. Fix: the delay goes
 // through _scheduleTerminalFocus (terminal.js) in passive mode with a
-// fire-time owner resolver, so live form focus survives. The REAL main.js
-// pieces (maximize handler, _refocusActiveTerminal, _activeTerminalTerm when
-// present) are extracted and run in the shared renderer VM against the REAL
-// terminal.js focus scheduler — pre-fix code fails test 2 behaviorally (the
-// old handler steals the staged form focus).
+// fire-time owner resolver, so live form focus survives. The full main.js runs
+// inside loadRendererPersistenceVm against the REAL terminal.js focus
+// scheduler — pre-fix code fails test 2 behaviorally (the old handler steals
+// the staged form focus).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
-import { loadVm, wiredTab, wiredSplitTab, armFocusWindow } from './helpers/renderer-vm.mjs';
+import { loadRendererPersistenceVm, wiredTab, wiredSplitTab, armFocusWindow } from './helpers/persistence-vm.mjs';
 
-const mainSrc = fs.readFileSync(new URL('../src/renderer/main.js', import.meta.url), 'utf8');
-
-const refocusSrc = mainSrc.match(/function _refocusActiveTerminal\(\) \{[\s\S]*?\n\}/);
-assert.ok(refocusSrc, '_refocusActiveTerminal source found in main.js');
-const resolverSrc = mainSrc.match(/function _activeTerminalTerm\(\) \{[\s\S]*?\n\}/);
-const maximizeSrc = mainSrc.match(/maximize: (\(\) => \{[\s\S]*?\n    \}),/);
-assert.ok(maximizeSrc, 'maximize handler source found in main.js');
-
-// A ctx with the REAL terminal.js scheduler plus the extracted main.js pieces.
 function fixture() {
-    const ctx = loadVm();
-    vm.runInContext(refocusSrc[0], ctx);
-    if (resolverSrc) vm.runInContext(resolverSrc[0], ctx);
-    const maximize = vm.runInContext('(' + maximizeSrc[1] + ')', ctx);
+    const ctx = loadRendererPersistenceVm();
+    const maximize = () => ctx.window.electronAPI.maximize();
     return { ctx, maximize };
 }
 

@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
+import { loadMainMinimalVm } from './helpers/main-minimal-vm.mjs';
 
 const require = createRequire(import.meta.url);
 const { createReducedMotionController } = require('../src/renderer/reduced-motion.js');
@@ -629,8 +630,6 @@ test('main.js bindReducedMotionBodyClass mirrors ZTermReducedMotion.query onto b
     const mainSrc = fs.readFileSync(new URL('../src/renderer/main.js', import.meta.url), 'utf8');
     const appCss = fs.readFileSync(new URL('../src/renderer/app.css', import.meta.url), 'utf8');
 
-    const fnMatch = mainSrc.match(/function bindReducedMotionBodyClass\([\s\S]*?\n\}/);
-    assert.ok(fnMatch, 'main.js defines bindReducedMotionBodyClass helper');
     const bindIdx = mainSrc.indexOf('const syncReducedMotionBody = bindReducedMotionBodyClass(');
     const readyIdx = mainSrc.indexOf('const reducedMotionReady =');
     assert.ok(bindIdx > 0 && readyIdx > bindIdx,
@@ -638,7 +637,9 @@ test('main.js bindReducedMotionBodyClass mirrors ZTermReducedMotion.query onto b
     assert.match(mainSrc, /await Promise\.all\(\[fontPreload,\s*reducedMotionReady\]\);\s*\r?\n\s*syncReducedMotionBody\(\);/,
         'bootstrap re-syncs body.reduced-motion once native reduced-motion probe settles');
 
-    const bindReducedMotionBodyClass = vm.runInNewContext(`(${fnMatch[0]})`);
+    const { ctx } = loadMainMinimalVm();
+    const bindReducedMotionBodyClass = ctx.bindReducedMotionBodyClass;
+    assert.equal(typeof bindReducedMotionBodyClass, 'function', 'main.js defines bindReducedMotionBodyClass helper');
 
     // Reuse shared controller harness with an initially reduced page query, then push live native transitions.
     const h = makeControllerHarness({

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { loadVm } from './helpers/renderer-vm.mjs';
 
 const read = name => fs.readFileSync(new URL('../src/' + name, import.meta.url), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -9,35 +10,29 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function fixture(handler = () => Promise.resolve({ ticket: 'approved' })) {
     const calls = [], toasts = [], confirms = [];
     let nonce = 0;
-    const context = vm.createContext({
-        window: {}, console: { log() {}, warn() {}, error() {} },
-        crypto: { randomUUID: () => `nonce-${++nonce}` },
-        document: { getElementById: () => null },
-        TabManager: { tabs: [{ id: 'local-owner', type: 'local' }], _closingTabs: new Set() },
-        getAllPanes: tab => tab.splitRoot?.children || [],
-        showToast: (...args) => toasts.push(args),
-        showConfirm: (...args) => confirms.push(args),
-        ipcRenderer: { invoke: (name, payload) => { calls.push({ name, payload }); return handler(name, payload); } },
-        sshAttempts: { ownerWants: () => true, ownerAttempt: () => null },
-    });
-    vm.runInContext(read('renderer/execution-trust.js'), context);
+    const context = loadVm();
+    context.console = { log() {}, warn() {}, error() {} };
+    context.crypto = { randomUUID: () => `nonce-${++nonce}` };
+    context.TabManager.tabs = [{ id: 'local-owner', type: 'local' }];
+    context.TabManager._closingTabs = new Set();
+    context.showToast = (...args) => toasts.push(args);
+    context.showConfirm = (...args) => confirms.push(args);
+    context.ipcRenderer.invoke = (name, payload) => { calls.push({ name, payload }); return handler(name, payload); };
+    context.sshAttempts = { ownerWants: () => true, ownerAttempt: () => null };
+    vm.runInContext(read('renderer/execution-trust.js'), context, { filename: 'execution-trust.js' });
     return { context, broker: context.window.ZTermExecutionTrust, calls, toasts, confirms };
 }
 
 function localResults(f) {
-    let listener;
     const disposed = [];
-    f.context.ipcRenderer.on = (name, callback) => {
-        assert.equal(name, 'pty-created');
-        listener = callback;
-    };
+    const origSend = f.context.ipcRenderer.send;
     f.context.ipcRenderer.send = (name, payload) => {
-        assert.equal(name, 'pty-destroy');
-        disposed.push(payload.tabId);
+        if (name === 'pty-destroy') {
+            disposed.push(payload.tabId);
+            return;
+        }
+        origSend(name, payload);
     };
-    f.context._resetCaretState = () => {};
-    f.context._syncFitAndReportSize = () => {};
-    f.context._aggregateSplitConnected = () => {};
     f.context.TabManager.render = () => {};
     const wire = (wrapper, tabId) => {
         wrapper.tabId = tabId;
@@ -45,10 +40,7 @@ function localResults(f) {
     };
     f.context.wireTerminal = wire;
     f.context.wireTerminalToPane = (_tab, pane) => wire(pane, pane.tabId);
-    const source = read('renderer/ipc.js').match(/ipcRenderer.on\('pty-created',[\s\S]*?\n\}\);/);
-    assert.ok(source, 'the real PTY creation handler is loaded');
-    vm.runInContext(source[0], f.context);
-    return { emit: payload => listener({}, payload), disposed };
+    return { emit: payload => f.context.__emit('pty-created', payload), disposed };
 }
 
 test('local startup obtains a direct one-use ticket and clones payload without showing a confirm dialog', async () => {
@@ -225,7 +217,7 @@ test('same pending local request follows a pane migration', async () => {
     const results = localResults(f);
     const launches = [];
     const running = f.broker.startLocal({ requestId: 'local-owner', shell: 'fixture.exe' }, payload => { launches.push(payload); });
-    f.context.TabManager.tabs = [{ id: 'destination', splitRoot: { children: [{ id: 'pane', requestId: 'local-owner' }] } }];
+    f.context.TabManager.tabs = [{ id: 'destination', splitRoot: { orientation: 'h', children: [{ id: 'pane', requestId: 'local-owner' }] } }];
     reply({ ticket: 'same-owner-ticket' });
     await running;
     assert.equal(launches.length, 1);
@@ -246,18 +238,13 @@ test('actual shared-default restore crosses the polyfill ticket boundary directl
             return Promise.resolve();
         } }, event: { listen: () => Promise.resolve(() => {}) },
     };
-    vm.runInContext(read('ipc-polyfill.js'), f.context);
+    vm.runInContext(read('ipc-polyfill.js'), f.context, { filename: 'ipc-polyfill.js' });
+    vm.runInContext(read('renderer/session-selector.js'), f.context, { filename: 'session-selector.js' });
     f.context.ipcRenderer = f.context.window.electron.ipcRenderer;
-    const tabs = read('renderer/tabs.js'), sessionSel = read('renderer/session-selector.js');
-    const getDefault = sessionSel.match(/function getDefaultLocalProfile\(\) \{[\s\S]*?\n\}/)[0];
-    const payload = tabs.match(/function _ptyCreatePayload\([^)]*\) \{[\s\S]*?\n\}/)[0];
-    const create = tabs.match(/    createTabSilent\([^)]*\) \{[\s\S]*?\n    \},/)[0].trim();
     f.context._settingsConfig = { defaultShell: 'shared-custom', startupDir: 'D:/fixture' };
     Object.assign(f.context.TabManager, { _counter: 0, profiles: [{ id: 'shared-custom', name: 'Fixture', type: 'local', command: 'fixture.exe', args: ['--inert'] }] });
     f.context.colorFgbgForBackground = () => '0;15';
     f.context.getTerminalTheme = () => ({ background: '#000' });
-    vm.runInContext(getDefault + '\n' + payload + '\nfunction ' + create.slice(0, -1), f.context);
-    f.context.TabManager.createTabSilent = f.context.createTabSilent;
     vm.runInContext('const selected=getDefaultLocalProfile();TabManager.createTabSilent(selected.name,selected.command,selected.type,null,selected.args);', f.context);
     await tick();
     assert.deepEqual(native.map(call => call.command), ['prepare_execution']);
@@ -282,8 +269,6 @@ test('SSH ticket preparation precedes handshake-slot acquisition and cancellatio
         ownerWants: token => attempts.has(token), armSlot: () => invoked.push('slot'),
         markInvoked: () => invoked.push('invoked'), releaseSlot() {}, onRpcTerminal: () => invoked.push('settled'),
     };
-    const enqueue = read('renderer/tabs.js').match(/function _enqueueSshConnect\([^)]*\) \{[\s\S]*?\n\}/)[0];
-    vm.runInContext('let _sshConnectChain=Promise.resolve();const SSH_CONNECT_SLOT_FALLBACK_MS=75000;\n' + enqueue, f.context);
     f.context._enqueueSshConnect({ host: '192.0.2.10', username: 'fixture', loginScripts: [] }, 'attempt');
     await tick();
     assert.deepEqual(invoked, []);
