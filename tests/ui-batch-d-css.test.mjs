@@ -8,8 +8,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import vm from 'node:vm';
 import { createRequire } from 'node:module';
+import { loadPersistenceVm } from './helpers/persistence-vm.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -70,9 +70,8 @@ test('U-08: the light-scheme plain dock carries a 1px left hairline against the 
 test('U-08: scheme-light marker derives from the COLORFGBG luminance test', () => {
   assert.match(stateSrc, /classList\.toggle\('scheme-light', colorFgbgForBackground\(theme\.background\) === '0;15'\)/,
     'applyTerminalScheme must derive the marker with the shared luminance test');
-  const schemesMatch = stateSrc.match(/const TERMINAL_SCHEMES = (\{[\s\S]*?\n\});/);
-  assert.ok(schemesMatch, 'TERMINAL_SCHEMES literal found in state.js');
-  const SCHEMES = vm.runInNewContext(`(${schemesMatch[1]})`);
+  const SCHEMES = loadPersistenceVm().context.TERMINAL_SCHEMES;
+  assert.ok(SCHEMES && typeof SCHEMES === 'object', 'TERMINAL_SCHEMES loaded from state.js');
   for (const key of ['oneHalfLight', 'solarizedLight', 'tangoLight', 'vscodeLightModern']) {
     assert.equal(colorFgbgForBackground(SCHEMES[key].background), '0;15', `${key} must be detected as light`);
   }

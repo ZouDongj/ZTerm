@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
+import { loadMainMinimalVm } from './helpers/main-minimal-vm.mjs';
 
 const require = createRequire(import.meta.url);
 const readRenderer = (name) => fs.readFileSync(new URL(`../src/renderer/${name}`, import.meta.url), 'utf8');
@@ -418,18 +419,18 @@ test('xterm-smooth-cursor gates softwareCaretPort unit/chunkWrites on normal buf
 
 test('ipc.js _findPaneByBackendId traverses nested split trees without calling getAllPanes and still supports stubbed splitRoot', () => {
     const ipcSrc = readRenderer('ipc.js');
-    const start = ipcSrc.indexOf('function _findPaneInNode(');
-    const end = ipcSrc.indexOf('// Drop the caret filter', start);
-    assert.ok(start >= 0 && end > start, '_findPaneInNode / _findPaneByBackendId found in ipc.js');
 
     let getAllPanesCalls = 0;
     const ctx = vm.createContext({
+        console: { log() {}, warn() {}, error() {} },
+        ipcRenderer: { on() {}, send() {}, invoke: () => Promise.resolve(null) },
         getAllPanes(tab) {
             getAllPanesCalls += 1;
             return tab._stubPanes || [];
         },
     });
-    vm.runInContext(ipcSrc.slice(start, end), ctx);
+    ctx.globalThis = ctx;
+    vm.runInContext(ipcSrc, ctx, { filename: 'ipc.js' });
 
     const p1 = { id: 'p1', tabId: 'local_1' };
     const p2 = { id: 'p2', tabId: 'ssh_2' };
@@ -591,34 +592,23 @@ test('main.js MutationObserver skips xterm render subtrees while still guarding 
 });
 
 test('main.js _syncMaximizeStateFromWindow throttles rapid resize bursts with leading + trailing edge', async () => {
-    const mainSrc = readRenderer('main.js');
-    const seqDecl = mainSrc.match(/let _maxSyncSeq = 0;/)[0];
-    const applySrc = mainSrc.match(/function _applyMaximizeState\(maximized\) \{[\s\S]*?\n\}/)[0];
-    const syncSrc = mainSrc.match(/function _syncMaximizeStateFromWindow\(\) \{[\s\S]*?\n\}/)[0];
     const { iconSvg } = require('../src/renderer/icons.js');
 
-    let now = 1000;
-    let nextTimerId = 1;
-    const timers = new Map();
     let maximized = false;
     let queryCount = 0;
     const btn = makeClassEl('button');
     const winEl = makeClassEl('div', ['window']);
 
-    const ctx = vm.createContext({
-        Icons: { iconSvg },
-        Date: { now: () => now },
-        setTimeout: (fn, ms) => {
-            const id = nextTimerId++;
-            timers.set(id, { fn, due: now + ms });
-            return id;
-        },
-        clearTimeout: (id) => timers.delete(id),
+    const harness = loadMainMinimalVm({
+        startNow: 1000,
+        useFakeDate: true,
+        globals: { Icons: { iconSvg } },
         document: {
             getElementById: (id) => (id === 'win-maximize' ? btn : null),
             querySelector: (sel) => (sel === '.window' ? winEl : null),
+            querySelectorAll: () => [],
         },
-        window: {
+        windowProps: {
             __TAURI__: {
                 window: {
                     getCurrentWindow: () => ({
@@ -631,64 +621,42 @@ test('main.js _syncMaximizeStateFromWindow throttles rapid resize bursts with le
             },
         },
     });
-    vm.runInContext(`${seqDecl}\n${applySrc}\n${syncSrc}`, ctx);
 
     // 20 rapid resize events across 60ms -> only 1 leading IPC query immediately
     for (let i = 0; i < 20; i++) {
         if (i === 19) maximized = true;
-        ctx._syncMaximizeStateFromWindow();
-        now += 3;
+        harness.ctx._syncMaximizeStateFromWindow();
+        harness.setNow(harness.getNow() + 3);
     }
     await new Promise(r => setImmediate(r));
     assert.equal(queryCount, 1, 'burst collapses to 1 leading query during throttle window');
     assert.equal(winEl.classList.contains('is-maximized'), false);
 
     // Advance past 100ms throttle window -> trailing timer fires and catches final maximized=true state
-    now = 1120;
-    for (const [id, entry] of [...timers.entries()]) {
-        if (entry.due <= now) {
-            timers.delete(id);
-            entry.fn();
-        }
-    }
+    harness.setNow(1120);
+    harness.advance(0);
     await new Promise(r => setImmediate(r));
     assert.equal(queryCount, 2, 'trailing query fires once after throttle window');
     assert.equal(winEl.classList.contains('is-maximized'), true, 'settled maximize state applied');
 });
 
 test('main.js window-state-changed cancels pending _syncMaximizeStateFromWindow._timer and retires stale probes', async () => {
-    const mainSrc = readRenderer('main.js');
-    const seqDecl = mainSrc.match(/let _maxSyncSeq = 0;/)[0];
-    const applySrc = mainSrc.match(/function _applyMaximizeState\(maximized\) \{[\s\S]*?\n\}/)[0];
-    const listenerSrc = mainSrc.match(/ipcRenderer\.on\('window-state-changed',[\s\S]*?\n\}\);/)[0];
-    const syncSrc = mainSrc.match(/function _syncMaximizeStateFromWindow\(\) \{[\s\S]*?\n\}/)[0];
     const { iconSvg } = require('../src/renderer/icons.js');
 
-    let now = 2000;
-    let nextTimerId = 1;
-    const timers = new Map();
-    const listeners = new Map();
     const pendingProbes = [];
     const btn = makeClassEl('button');
     const winEl = makeClassEl('div', ['window']);
 
-    const ctx = vm.createContext({
-        Icons: { iconSvg },
-        Date: { now: () => now },
-        setTimeout: (fn, ms) => {
-            const id = nextTimerId++;
-            timers.set(id, { fn, due: now + ms });
-            return id;
-        },
-        clearTimeout: (id) => timers.delete(id),
-        ipcRenderer: {
-            on: (ch, cb) => listeners.set(ch, cb),
-        },
+    const harness = loadMainMinimalVm({
+        startNow: 2000,
+        useFakeDate: true,
+        globals: { Icons: { iconSvg } },
         document: {
             getElementById: (id) => (id === 'win-maximize' ? btn : null),
             querySelector: (sel) => (sel === '.window' ? winEl : null),
+            querySelectorAll: () => [],
         },
-        window: {
+        windowProps: {
             __TAURI__: {
                 window: {
                     getCurrentWindow: () => ({
@@ -698,20 +666,19 @@ test('main.js window-state-changed cancels pending _syncMaximizeStateFromWindow.
             },
         },
     });
-    vm.runInContext(`${seqDecl}\n${applySrc}\n${listenerSrc}\n${syncSrc}`, ctx);
 
     // Leading call launches probe #1; second call within 100ms arms trailing _timer.
-    ctx._syncMaximizeStateFromWindow();
-    now += 20;
-    ctx._syncMaximizeStateFromWindow();
+    harness.ctx._syncMaximizeStateFromWindow();
+    harness.setNow(harness.getNow() + 20);
+    harness.ctx._syncMaximizeStateFromWindow();
     assert.equal(pendingProbes.length, 1);
-    assert.equal(timers.size, 1, 'trailing throttle timer armed');
-    assert.ok(ctx._syncMaximizeStateFromWindow._timer, '_timer reference stored');
+    assert.equal(harness.timers.size, 1, 'trailing throttle timer armed');
+    assert.ok(harness.ctx._syncMaximizeStateFromWindow._timer, '_timer reference stored');
 
     // Authoritative window-state-changed event arrives before trailing timer or probe #1 settles.
-    listeners.get('window-state-changed')({}, { maximized: true });
-    assert.equal(timers.size, 0, 'window-state-changed cancels pending trailing timer');
-    assert.equal(ctx._syncMaximizeStateFromWindow._timer, null, '_timer reference cleared');
+    harness.emit('window-state-changed', { maximized: true });
+    assert.equal(harness.timers.size, 0, 'window-state-changed cancels pending trailing timer');
+    assert.equal(harness.ctx._syncMaximizeStateFromWindow._timer, null, '_timer reference cleared');
     assert.equal(winEl.classList.contains('is-maximized'), true, 'authoritative maximized=true applied immediately');
 
     // Late resolution of probe #1 with stale false must not clobber authoritative true.
@@ -722,26 +689,22 @@ test('main.js window-state-changed cancels pending _syncMaximizeStateFromWindow.
 });
 
 test('main.js saveConfig skips unchanged snapshots, retries after failures, and honors force', async () => {
-    const mainSrc = readRenderer('main.js');
-    const saveSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)[0];
-
     const calls = [];
     let shouldFail = false;
     const tabs = [{ id: 't1', name: 'Shell', type: 'local', command: 'powershell.exe', args: [] }];
-    const ctx = vm.createContext({
-        console: { error() {} },
-        TabManager: { _restored: true, tabs },
-        _settingsConfig: {},
-        serializeSplitNode: () => ({}),
-        ipcRenderer: {
-            invoke: (cmd, payload) => {
-                calls.push({ cmd, payload });
-                if (shouldFail) return Promise.reject(new Error('disk full'));
-                return Promise.resolve();
-            },
+    const { ctx } = loadMainMinimalVm({
+        console: { log() {}, warn() {}, error() {} },
+        globals: {
+            TabManager: { _restored: true, tabs },
+            _settingsConfig: {},
+            serializeSplitNode: () => ({}),
+        },
+        invoke: (cmd, payload) => {
+            calls.push({ cmd, payload });
+            if (shouldFail) return Promise.reject(new Error('disk full'));
+            return Promise.resolve();
         },
     });
-    vm.runInContext(saveSrc, ctx);
 
     // 1. First call persists; identical 2nd call skips IPC
     await ctx.saveConfig();
@@ -765,41 +728,33 @@ test('main.js saveConfig skips unchanged snapshots, retries after failures, and 
 });
 
 test('main.js saveConfig serializes single-flight writes (A -> B in-flight -> C -> A) without out-of-order overwrite, and _doApplyUpdate forces persistence', async () => {
-    const mainSrc = readRenderer('main.js');
-    const shortcutsSrc = readRenderer('shortcuts.js');
-    const saveSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)[0];
-    const applySrc = shortcutsSrc.match(/async function _doApplyUpdate\(\) \{[\s\S]*?\n\}/)[0];
-
     const dispatched = [];
     let failNextSave = false;
     const tabs = [{ id: 't1', name: 'A', type: 'local', command: 'powershell.exe', args: [] }];
-    const ctx = vm.createContext({
-        console: { error() {} },
-        TabManager: { _restored: true, tabs },
-        _settingsConfig: {},
-        serializeSplitNode: () => ({}),
-        document: { getElementById: () => null },
-        _setUpdateDesc() {},
-        showToast() {},
-        ipcRenderer: {
-            invoke: (cmd, payload) => {
-                if (cmd === 'save-last-tabs') {
-                    let resolve, reject;
-                    const p = new Promise((res, rej) => { resolve = res; reject = rej; });
-                    const entry = { cmd, names: payload.map(t => t.name), resolve, reject, promise: p };
-                    dispatched.push(entry);
-                    if (failNextSave) {
-                        failNextSave = false;
-                        reject(new Error('disk readonly'));
-                    }
-                    return p;
+    const { ctx } = loadMainMinimalVm({
+        scripts: ['shortcut-utils.js', 'shortcuts.js'],
+        console: { log() {}, warn() {}, error() {} },
+        globals: {
+            TabManager: { _restored: true, tabs },
+            _settingsConfig: {},
+            serializeSplitNode: () => ({}),
+        },
+        invoke: (cmd, payload) => {
+            if (cmd === 'save-last-tabs') {
+                let resolve, reject;
+                const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+                const entry = { cmd, names: payload.map(t => t.name), resolve, reject, promise: p };
+                dispatched.push(entry);
+                if (failNextSave) {
+                    failNextSave = false;
+                    reject(new Error('disk readonly'));
                 }
-                dispatched.push({ cmd });
-                return Promise.resolve();
-            },
+                return p;
+            }
+            dispatched.push({ cmd });
+            return Promise.resolve();
         },
     });
-    vm.runInContext(`${saveSrc}\n${applySrc}`, ctx);
 
     // Save A and settle it.
     const pA1 = ctx.saveConfig();
@@ -867,18 +822,7 @@ test('main.js saveConfig serializes single-flight writes (A -> B in-flight -> C 
 });
 
 test('main.js saveConfig invalidates cache on config-corrupted and _applyDataDirChange/loadDataDirInfo, handles config-write-error, and recovers from sync throws', async () => {
-    const mainSrc = readRenderer('main.js');
-    const ipcSrc = readRenderer('ipc.js');
-    const shortcutsSrc = readRenderer('shortcuts.js');
-    const saveSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)[0];
-    const resetSrc = mainSrc.match(/function resetSaveConfigCache\(\) \{[\s\S]*?\n\}/)[0];
-    const corruptSrc = ipcSrc.match(/ipcRenderer\.on\('config-corrupted',[\s\S]*?\n\}\);/)[0];
-    const writeErrSrc = ipcSrc.match(/ipcRenderer\.on\('config-write-error',[\s\S]*?\n\}\);/)[0];
-    const loadDirSrc = shortcutsSrc.match(/async function loadDataDirInfo\(\) \{[\s\S]*?\n\}/)[0];
-    const applyDirSrc = shortcutsSrc.match(/async function _applyDataDirChange\([\s\S]*?\n\}/)[0];
-
     const dispatched = [];
-    const listeners = new Map();
     const toasts = [];
     const errors = [];
     const confirmCallbacks = [];
@@ -886,50 +830,49 @@ test('main.js saveConfig invalidates cache on config-corrupted and _applyDataDir
     let conflictOnFirstSetDir = false;
     let syncThrowNext = false;
     const tabs = [{ id: 't1', name: 'Shell', type: 'local', command: 'powershell.exe', args: [] }];
-    const ctx = vm.createContext({
-        CONFIG_FILE: 'C:\\data-dir-1\\config.json',
-        path: { join: (...parts) => parts.join('\\') },
-        console: { error: (...args) => errors.push(args) },
-        TabManager: { _restored: true, tabs },
-        _settingsConfig: {},
-        serializeSplitNode: () => ({}),
-        document: { getElementById: () => null },
-        showToast: (msg, isErr) => toasts.push({ msg, isErr }),
-        showConfirm: (msg, onOk) => confirmCallbacks.push({ msg, onOk }),
-        ipcRenderer: {
-            on: (ch, cb) => listeners.set(ch, cb),
-            invoke: (cmd, payload) => {
-                if (cmd === 'save-last-tabs') {
-                    if (syncThrowNext) {
-                        syncThrowNext = false;
-                        throw new Error('sync ipc boom');
-                    }
-                    let resolve, reject;
-                    const p = new Promise((res, rej) => { resolve = res; reject = rej; });
-                    dispatched.push({ cmd, payload, resolve, reject });
-                    return p;
+    const harness = loadMainMinimalVm({
+        scripts: ['ipc.js', 'shortcut-utils.js', 'shortcuts.js'],
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+        globals: {
+            CONFIG_FILE: 'C:\\data-dir-1\\config.json',
+            path: { join: (...parts) => parts.join('\\') },
+            TabManager: { _restored: true, tabs },
+            _settingsConfig: {},
+            serializeSplitNode: () => ({}),
+            showToast: (msg, isErr) => toasts.push({ msg, isErr }),
+            showConfirm: (msg, onOk) => confirmCallbacks.push({ msg, onOk }),
+        },
+        invoke: (cmd, payload) => {
+            if (cmd === 'save-last-tabs') {
+                if (syncThrowNext) {
+                    syncThrowNext = false;
+                    throw new Error('sync ipc boom');
                 }
-                if (cmd === 'set-data-dir') {
-                    if (conflictOnFirstSetDir && !payload.force) {
-                        conflictOnFirstSetDir = false;
-                        return Promise.resolve({ code: 'target-config-exists' });
-                    }
-                    currentDir = payload.dir || 'C:\\default-dir';
-                    return Promise.resolve({ ok: true });
+                let resolve, reject;
+                const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+                dispatched.push({ cmd, payload, resolve, reject });
+                return p;
+            }
+            if (cmd === 'set-data-dir') {
+                if (conflictOnFirstSetDir && !payload.force) {
+                    conflictOnFirstSetDir = false;
+                    return Promise.resolve({ code: 'target-config-exists' });
                 }
-                if (cmd === 'get-data-dir-info') {
-                    return Promise.resolve({ current: currentDir, defaultDir: 'C:\\default-dir', isCustom: !!currentDir });
-                }
-                return Promise.resolve();
-            },
+                currentDir = payload.dir || 'C:\\default-dir';
+                return Promise.resolve({ ok: true });
+            }
+            if (cmd === 'get-data-dir-info') {
+                return Promise.resolve({ current: currentDir, defaultDir: 'C:\\default-dir', isCustom: !!currentDir });
+            }
+            return Promise.resolve();
         },
     });
-    vm.runInContext(`${saveSrc}\n${resetSrc}\n${corruptSrc}\n${writeErrSrc}\n${loadDirSrc}\n${applyDirSrc}`, ctx);
+    const { ctx } = harness;
 
     // 1. config-corrupted arriving while a pre-corruption save is in-flight prevents that write from populating cache.
     const p1 = ctx.saveConfig();
     assert.equal(dispatched.length, 1);
-    listeners.get('config-corrupted')();
+    harness.emit('config-corrupted');
     dispatched[0].resolve();
     await p1;
     const p2 = ctx.saveConfig();
@@ -964,23 +907,30 @@ test('main.js saveConfig invalidates cache on config-corrupted and _applyDataDir
 
     // 3. config-write-error surfaces detached Rust config write failures via error toast + console.error (and handles null payload).
     const errCountBefore = errors.length;
-    listeners.get('config-write-error')({}, { operation: 'save-shortcuts', error: 'disk full' });
-    listeners.get('config-write-error')({}, null);
+    harness.emit('config-write-error', { operation: 'save-shortcuts', error: 'disk full' });
+    harness.emit('config-write-error', null);
     assert.equal(errors.length, errCountBefore + 2);
     assert.ok(toasts.some(t => t.isErr === true && t.msg.includes('disk full')), 'config-write-error shows error toast');
 
-    // 4. Synchronous throw inside ipcRenderer.invoke (both initial call and inside pumpNext) does not leak _inflight.
+    // 4. Synchronous throw inside ipcRenderer.invoke (both initial call and inside pumpNext)
+    // must hit main.js catch (syncErr) immediately and never leak _inflight.
     tabs[0].name = 'Shell3';
+    const syncErrBefore = errors.length;
     syncThrowNext = true;
-    await assert.rejects(ctx.saveConfig(), /sync ipc boom/);
+    const pSync = ctx.saveConfig();
     assert.equal(ctx.saveConfig._inflight, null, 'sync invoke throw leaves no leaked _inflight handle');
+    assert.equal(errors.length, syncErrBefore + 1, 'sync invoke throw logged synchronously inside catch (syncErr)');
+    await assert.rejects(pSync, /sync ipc boom/);
     const p5 = ctx.saveConfig();
     assert.equal(dispatched.length, 6, 'subsequent saveConfig proceeds normally after sync throw');
     tabs[0].name = 'Shell4';
     const p6 = ctx.saveConfig();
+    const pumpErrBefore = errors.length;
     syncThrowNext = true;
     dispatched[5].resolve();
     await p5;
+    assert.equal(ctx.saveConfig._inflight, null, 'pumpNext sync throw leaves _inflight clean before queued rejection settles');
+    assert.equal(errors.length, pumpErrBefore + 1, 'pumpNext sync throw logged inside catch (syncErr) synchronously during pumpNext');
     await assert.rejects(p6, /sync ipc boom/, 'sync invoke throw inside pumpNext rejects queued caller cleanly');
     assert.equal(ctx.saveConfig._inflight, null, 'pumpNext sync throw leaves _inflight clean');
 });

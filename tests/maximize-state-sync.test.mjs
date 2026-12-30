@@ -5,14 +5,12 @@
 // authoritative window state (window.__TAURI__.window.getCurrentWindow()
 // .isMaximized(), allowed by core:window:default) on every viewport resize
 // and once at window-shown, applying it through the same _applyMaximizeState
-// the button path uses. The REAL main.js pieces are extracted and run in a
-// minimal VM with a fake DOM/Tauri surface; pre-fix code fails the very first
-// extraction assert (no native sync exists), i.e. RED before the fix.
+// the button path uses. The full main.js runs in a minimal fake-DOM VM with
+// controlled timers and a fake Tauri surface.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import vm from 'node:vm';
 import { createRequire } from 'node:module';
+import { loadMainMinimalVm } from './helpers/main-minimal-vm.mjs';
 
 // The button presentation now comes from the real icon registry (registry SVG
 // instead of MDL2 font glyphs), so inject the REAL icons.js into the VM — the
@@ -22,23 +20,6 @@ const { iconSvg } = require('../src/renderer/icons.js');
 const RESTORE_ICON = iconSvg('copy', 12);   // maximized state: overlapping rectangles
 const MAXIMIZE_ICON = iconSvg('square', 12); // restored state: single square
 
-const mainSrc = fs.readFileSync(new URL('../src/renderer/main.js', import.meta.url), 'utf8');
-
-// Extract the REAL main.js pieces under test (order mirrors the file: the seq
-// counter must exist before any handler that bumps it is fired).
-const seqDecl = mainSrc.match(/let _maxSyncSeq = 0;/);
-assert.ok(seqDecl, '_maxSyncSeq declaration found in main.js');
-const applySrc = mainSrc.match(/function _applyMaximizeState\(maximized\) \{[\s\S]*?\n\}/);
-assert.ok(applySrc, '_applyMaximizeState source found in main.js');
-const syncSrc = mainSrc.match(/function _syncMaximizeStateFromWindow\(\) \{[\s\S]*?\n\}/);
-assert.ok(syncSrc, '_syncMaximizeStateFromWindow source found in main.js (native maximize state sync missing)');
-const stateChangedSrc = mainSrc.match(/ipcRenderer\.on\('window-state-changed', \(event, \{ maximized \}\) => \{[\s\S]*?\n\}\);/);
-assert.ok(stateChangedSrc, 'window-state-changed handler source found in main.js');
-const resizeWiring = mainSrc.match(/window\.addEventListener\('resize', _syncMaximizeStateFromWindow\);/);
-assert.ok(resizeWiring, 'resize listener registration found in main.js');
-const shownWiring = mainSrc.match(/ipcRenderer\.on\('window-shown', \(\) => _syncMaximizeStateFromWindow\(\)\);/);
-assert.ok(shownWiring, 'window-shown sync registration found in main.js');
-
 // Deferred so tests can control answer ordering of isMaximized.
 function deferred() {
     let resolve, reject;
@@ -46,11 +27,13 @@ function deferred() {
     return { promise: p, resolve, reject };
 }
 
-// Fake presentation surface: exactly what _applyMaximizeState touches.
+// Fake presentation surface: what _applyMaximizeState and window-shown touch.
 function mkEl() {
     const el = { innerHTML: '' };
     const classes = new Set();
     el.classList = {
+        add: (...cs) => cs.forEach(c => classes.add(c)),
+        remove: (...cs) => cs.forEach(c => classes.delete(c)),
         toggle(c, force) {
             const on = force === undefined ? !classes.has(c) : !!force;
             on ? classes.add(c) : classes.delete(c);
@@ -61,44 +44,33 @@ function mkEl() {
     return el;
 }
 
-// VM fixture: real extracted code, faked document/window/ipcRenderer/__TAURI__.
-// `respond` is invoked per isMaximized call and returns a value/promise.
-function fixture(respond) {
+// VM fixture: full main.js loaded against faked DOM/ipcRenderer/__TAURI__ and
+// controlled Date.now + timers. `respond` is invoked per isMaximized call and
+// returns a value/promise; `getCurrentWindow` overrides the Tauri window factory.
+function fixture(respond, { getCurrentWindow } = {}) {
     const btn = mkEl();
     const winEl = mkEl();
-    const resizeHandlers = [];
-    const ipcHandlers = new Map();
-    const ctx = {
-        Icons: { iconSvg },
+    const tauriGetWindow = getCurrentWindow || (() => ({ isMaximized: () => respond() }));
+    const vm = loadMainMinimalVm({
+        startNow: 1000,
+        useFakeDate: true,
+        globals: { Icons: { iconSvg } },
         document: {
             getElementById: (id) => (id === 'win-maximize' ? btn : null),
             querySelector: (sel) => (sel === '.window' ? winEl : null),
+            querySelectorAll: () => [],
         },
-        window: {
-            addEventListener: (type, fn) => { if (type === 'resize') resizeHandlers.push(fn); },
+        windowProps: {
             __TAURI__: {
                 window: {
-                    getCurrentWindow: () => ({ isMaximized: () => respond() }),
+                    getCurrentWindow: tauriGetWindow,
                 },
             },
         },
-        ipcRenderer: {
-            on: (ch, fn) => {
-                if (!ipcHandlers.has(ch)) ipcHandlers.set(ch, []);
-                ipcHandlers.get(ch).push(fn);
-            },
-        },
-    };
-    ctx.globalThis = ctx;
-    vm.createContext(ctx);
-    // Run the REAL declarations, handler registration, and listener wiring
-    // against the fakes, in file order.
-    for (const s of [seqDecl[0], applySrc[0], syncSrc[0], stateChangedSrc[0], resizeWiring[0], shownWiring[0]]) {
-        vm.runInContext(s, ctx);
-    }
-    const fireResize = () => resizeHandlers.forEach(fn => fn());
-    const emit = (ch, payload) => (ipcHandlers.get(ch) || []).forEach(fn => fn({}, payload));
-    return { ctx, btn, winEl, fireResize, emit };
+    });
+    const fireResize = () => vm.fireWindow('resize');
+    const emit = (ch, payload) => vm.emit(ch, payload);
+    return { ctx: vm.ctx, btn, winEl, fireResize, emit, advance: vm.advance };
 }
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -130,10 +102,11 @@ test('startup window-shown syncs a restored-maximized window without any resize'
 test('a stale in-flight answer cannot overwrite a newer query result', async () => {
     let mode = 'held';
     const held = deferred();
-    const { btn, fireResize } = fixture(() => (mode === 'held' ? held.promise : Promise.resolve(true)));
+    const { btn, fireResize, advance } = fixture(() => (mode === 'held' ? held.promise : Promise.resolve(true)));
     fireResize();               // query 1 stays pending (pre-toggle answer: false)
     mode = 'settled';
-    fireResize();               // query 2 answers maximized immediately
+    fireResize();               // queued on trailing throttle edge
+    advance(100);               // query 2 answers maximized immediately
     await flush();
     assert.equal(btn.innerHTML, RESTORE_ICON, 'latest answer applied');
     held.resolve(false);        // stale pre-toggle answer lands late
@@ -169,26 +142,9 @@ test('missing or broken Tauri API: sync is a silent no-op, presentation untouche
         () => ({ notIsMaximized: true }),
     ];
     for (const getCurrentWindow of broken) {
-        const btn = mkEl();
-        const winEl = mkEl();
-        const resizeHandlers = [];
-        const ctx = {
-            Icons: { iconSvg },
-            document: {
-                getElementById: (id) => (id === 'win-maximize' ? btn : null),
-                querySelector: (sel) => (sel === '.window' ? winEl : null),
-            },
-            window: {
-                addEventListener: (t, fn) => { if (t === 'resize') resizeHandlers.push(fn); },
-                __TAURI__: { window: { getCurrentWindow } },
-            },
-            ipcRenderer: { on() {} },
-        };
-        ctx.globalThis = ctx;
-        vm.createContext(ctx);
-        for (const s of [seqDecl[0], applySrc[0], syncSrc[0]]) vm.runInContext(s, ctx);
+        const { btn, fireResize } = fixture(() => { throw new Error('must not be called'); }, { getCurrentWindow });
         btn.innerHTML = 'untouched';
-        assert.doesNotThrow(() => resizeHandlers.forEach(fn => fn()));
+        assert.doesNotThrow(() => fireResize());
         await flush();
         assert.equal(btn.innerHTML, 'untouched', `presentation untouched (${getCurrentWindow.name || 'case'})`);
     }

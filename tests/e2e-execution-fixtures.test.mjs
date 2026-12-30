@@ -4,6 +4,7 @@ import { connect } from 'node:net';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { createUiSshFixture, createSshFailureEndpoint } from '../scripts/e2e-execution-fixtures.mjs';
+import { loadVm } from './helpers/renderer-vm.mjs';
 
 const endpoint = { host: '127.0.0.1', port: 32123 };
 const profile = () => ({ ...endpoint, username: 'e2e', credentialId: null, followCwd: false, loginScripts: [] });
@@ -43,16 +44,13 @@ test('real SSH broker and queue use UI fixture ticket without native traffic', a
   const native = [];
   const terminal = [];
   const fixture = createUiSshFixture((command, args) => { native.push({ command, args }); return Promise.resolve(); });
-  const context = vm.createContext({
-    window: {}, ipcRenderer: { invoke: fixture.invoke }, console,
-    setTimeout: () => 1, clearTimeout() {}, showToast: () => assert.fail('a granted UI fixture needs no toast'),
-    sshAttempts: { ownerWants: () => true, armSlot() {}, releaseSlot() {}, markInvoked() {},
-      onRpcTerminal: (...args) => terminal.push(args) },
-  });
+  const context = loadVm();
+  context.ipcRenderer.invoke = fixture.invoke;
+  context.showToast = () => assert.fail('a granted UI fixture needs no toast');
+  context.sshAttempts = { ownerWants: () => true, armSlot() {}, releaseSlot() {}, markInvoked() {},
+    onRpcTerminal: (...args) => terminal.push(args) };
   const read = file => readFileSync(new URL('../src/renderer/' + file, import.meta.url), 'utf8');
-  vm.runInContext(read('execution-trust.js'), context);
-  const enqueue = read('tabs.js').match(/function _enqueueSshConnect\([^)]*\) \{[\s\S]*?\n\}/)[0];
-  vm.runInContext('let _sshConnectChain=Promise.resolve();const SSH_CONNECT_SLOT_FALLBACK_MS=75000;\n' + enqueue, context);
+  vm.runInContext(read('execution-trust.js'), context, { filename: 'execution-trust.js' });
   context._enqueueSshConnect({ ...profile(), host: 'stub.invalid', port: 22 }, 'ui');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(fixture.prepares, 1);
