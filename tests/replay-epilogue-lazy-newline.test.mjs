@@ -65,7 +65,7 @@ async function settleReplay(term, maxTurns = 50) {
 }
 
 function createRestoreHarness({ viewportCols = 80, viewportRows = 24 } = {}) {
-    const ctx = loadRendererPersistenceVm();
+    const ctx = loadRendererPersistenceVm({ includeUnicodeWidth: true });
     ctx.applyHighlight = data => data;
     ctx._settingsConfig.restoreLocalContent = true;
     ctx.ClipboardAddon = class { activate() {} dispose() {} };

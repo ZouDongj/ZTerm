@@ -74,14 +74,14 @@ function mkTerm() {
 // -- _normalizeWordSeparators ----------------------------------------------
 
 test('_normalizeWordSeparators：未设置、空串或非字符串返回空串（表示跟随内置默认）', () => {
-    const f = loadPersistenceVm({ includeTerminal: true });
+    const f = loadPersistenceVm();
     for (const v of [undefined, null, '', 42, {}, true]) {
         assert.equal(f.context._normalizeWordSeparators(v), '', `value ${JSON.stringify(v)}`);
     }
 });
 
 test('_normalizeWordSeparators：非空字符串按原样返回（含空格、引号、反引号）', () => {
-    const f = loadPersistenceVm({ includeTerminal: true });
+    const f = loadPersistenceVm();
     for (const v of ['/', ' /:', ' ()[]{}\',"`', '  ', '\t']) {
         assert.equal(f.context._normalizeWordSeparators(v), v, `value ${JSON.stringify(v)} must survive verbatim`);
     }

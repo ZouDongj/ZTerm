@@ -89,7 +89,7 @@ function settleWrites(term) {
 // Harness mounting REAL vendored xterm + REAL restore-content + unicode-width +
 // terminal.js + tabs.js + ipc.js + saveConfig, with a controllable viewport grid.
 function createRestoreHarness({ viewportCols = 130, viewportRows = 35 } = {}) {
-    const ctx = loadRendererPersistenceVm();
+    const ctx = loadRendererPersistenceVm({ includeUnicodeWidth: true });
     ctx.applyHighlight = data => data;
     ctx._settingsConfig.restoreLocalContent = true;
     ctx.ClipboardAddon = class { activate() {} dispose() {} };

@@ -105,7 +105,7 @@ async function settleReplay(term, maxTurns = 50) {
 // Harness mounting REAL vendored xterm + REAL restore-content + unicode-width +
 // terminal.js + tabs.js + ipc.js + saveConfig + saveTerminal.
 function createRestoreHarness({ viewportCols = 120, viewportRows = 30 } = {}) {
-    const ctx = loadRendererPersistenceVm();
+    const ctx = loadRendererPersistenceVm({ includeUnicodeWidth: true });
     ctx.applyHighlight = data => data;
     ctx._settingsConfig.restoreLocalContent = true;
     ctx.ClipboardAddon = class { activate() {} dispose() {} };
