@@ -738,8 +738,6 @@ test('main.js saveConfig serializes single-flight writes (A -> B in-flight -> C 
             TabManager: { _restored: true, tabs },
             _settingsConfig: {},
             serializeSplitNode: () => ({}),
-            _setUpdateDesc() {},
-            showToast() {},
         },
         invoke: (cmd, payload) => {
             if (cmd === 'save-last-tabs') {
@@ -914,18 +912,25 @@ test('main.js saveConfig invalidates cache on config-corrupted and _applyDataDir
     assert.equal(errors.length, errCountBefore + 2);
     assert.ok(toasts.some(t => t.isErr === true && t.msg.includes('disk full')), 'config-write-error shows error toast');
 
-    // 4. Synchronous throw inside ipcRenderer.invoke (both initial call and inside pumpNext) does not leak _inflight.
+    // 4. Synchronous throw inside ipcRenderer.invoke (both initial call and inside pumpNext)
+    // must hit main.js catch (syncErr) immediately and never leak _inflight.
     tabs[0].name = 'Shell3';
+    const syncErrBefore = errors.length;
     syncThrowNext = true;
-    await assert.rejects(ctx.saveConfig(), /sync ipc boom/);
+    const pSync = ctx.saveConfig();
     assert.equal(ctx.saveConfig._inflight, null, 'sync invoke throw leaves no leaked _inflight handle');
+    assert.equal(errors.length, syncErrBefore + 1, 'sync invoke throw logged synchronously inside catch (syncErr)');
+    await assert.rejects(pSync, /sync ipc boom/);
     const p5 = ctx.saveConfig();
     assert.equal(dispatched.length, 6, 'subsequent saveConfig proceeds normally after sync throw');
     tabs[0].name = 'Shell4';
     const p6 = ctx.saveConfig();
+    const pumpErrBefore = errors.length;
     syncThrowNext = true;
     dispatched[5].resolve();
     await p5;
+    assert.equal(ctx.saveConfig._inflight, null, 'pumpNext sync throw leaves _inflight clean before queued rejection settles');
+    assert.equal(errors.length, pumpErrBefore + 1, 'pumpNext sync throw logged inside catch (syncErr) synchronously during pumpNext');
     await assert.rejects(p6, /sync ipc boom/, 'sync invoke throw inside pumpNext rejects queued caller cleanly');
     assert.equal(ctx.saveConfig._inflight, null, 'pumpNext sync throw leaves _inflight clean');
 });

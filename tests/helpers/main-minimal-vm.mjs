@@ -81,13 +81,14 @@ export function loadMainMinimalVm({
     defaultHtml.children.push(defaultBody);
     defaultBody.parentElement = defaultHtml;
 
+    const isCapture = (opts) => (typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture));
     const addDocListener = (type, fn, capture) => {
-        const key = type + (capture ? ':c' : ':b');
+        const key = type + (isCapture(capture) ? ':c' : ':b');
         if (!docListeners.has(key)) docListeners.set(key, []);
         docListeners.get(key).push(fn);
     };
     const removeDocListener = (type, fn, capture) => {
-        const key = type + (capture ? ':c' : ':b');
+        const key = type + (isCapture(capture) ? ':c' : ':b');
         const list = docListeners.get(key);
         if (!list) return;
         const i = list.indexOf(fn);
@@ -115,13 +116,7 @@ export function loadMainMinimalVm({
     if (!doc.addEventListener) doc.addEventListener = addDocListener;
     if (!doc.removeEventListener) doc.removeEventListener = removeDocListener;
 
-    const safeInvoke = (cmd, payload) => {
-        try {
-            return Promise.resolve(invoke(cmd, payload));
-        } catch (err) {
-            return Promise.reject(err);
-        }
-    };
+    const safeInvoke = (cmd, payload) => Promise.resolve(invoke(cmd, payload));
 
     let activeInvoke = (cmd, payload) => {
         if (holdGetDataDirDuringBoot && cmd === 'get-data-dir-info') {
@@ -165,7 +160,7 @@ export function loadMainMinimalVm({
     }
 
     const ctx = {
-        console: consoleOverride || { log() {}, warn() {}, error() {} },
+        console: consoleOverride || { log() {}, warn() {}, error() {}, debug() {} },
         setTimeout: (fn, ms = 0) => {
             const id = nextTimerId++;
             timers.set(id, { id, fn, due: now + (Number(ms) || 0) });
