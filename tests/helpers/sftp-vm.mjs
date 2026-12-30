@@ -13,7 +13,7 @@
 //   local-path-stat auto-answers "not a directory" (staged overrides via
 //   statAnswers) so drop tests drive the real guard.
 // Backend events are dispatched through the shared seam's __emit (the same
-// channel/payload path ipc-polyfill delivers). Effects only ever name SYNTHETIC
+// channel/payload path host-bridge delivers). Effects only ever name SYNTHETIC
 // sessions (sessA/sessB) and synthetic paths — no real SSH, files, dialogs or
 // clipboard.
 //
@@ -89,8 +89,25 @@ export function clickMenuItem(vmx, label) {
     item.dispatch('click', { preventDefault() {}, stopPropagation() {} });
 }
 
-export async function loadSftpVm() {
+export async function loadSftpVm({ tauri = false } = {}) {
     const ctx = loadVm();
+    const tauriListeners = new Map();
+    if (tauri) {
+        ctx.window.devicePixelRatio = 1;
+        ctx.window.__TAURI__ = {
+            event: {
+                listen: (ch, handler) => {
+                    tauriListeners.set(ch, handler);
+                    return Promise.resolve(() => { tauriListeners.delete(ch); });
+                },
+            },
+        };
+    }
+    const emitNative = (ch, payload) => {
+        const handler = tauriListeners.get(ch);
+        if (!handler) throw new Error(`no native Tauri listener registered for ${ch}`);
+        handler({ payload });
+    };
 
     // Recorded stubs sftp.js needs beyond the shared seam.
     const toasts = [];
@@ -206,12 +223,13 @@ export async function loadSftpVm() {
     const settle = (call, value) => { call.settled = true; call.resolve(value); };
     const fail = (call, err) => { call.settled = true; call.reject(err instanceof Error ? err : new Error(String(err))); };
     const of = (cmd) => calls.filter(c => c.cmd === cmd);
-    // Backend event through the REAL ipcRenderer.on handlers (ipc-polyfill shape).
+    // Backend event through the REAL ipcRenderer.on handlers (host-bridge shape).
     const emit = (ch, payload) => ctx.__emit(ch, payload);
 
     return {
         ctx, SFTP, TransferManager, toasts,
         els: { body, breadcrumb, overlay, sftpWin },
         calls, pending, settle, fail, of, emit, drain, statAnswers,
+        tauriListeners, emitNative,
     };
 }

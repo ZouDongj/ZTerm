@@ -21,6 +21,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { TimerQueue } from './helpers/renderer-vm.mjs';
+import { installHostBridge } from './helpers/host-bridge-vm.mjs';
 
 const src = f => readFileSync(new URL(`../src/renderer/${f}`, import.meta.url), 'utf8');
 const vendor = f => readFileSync(new URL(`../src/vendor/${f}`, import.meta.url), 'utf8');
@@ -423,6 +424,7 @@ function createRealXtermEnv({ dpr = 1, width = 800, height = 705, lineHeight = 1
     ctx.window.__imeCaretAnchor = { patchTerminal: () => true };
 
     vm.createContext(ctx);
+    installHostBridge(ctx);
     vm.runInContext('var _sftpAnimating = false;', ctx);
     vm.runInContext(XTERM_BUNDLE, ctx, { filename: 'xterm.js' });
     vm.runInContext(FIT_BUNDLE, ctx, { filename: 'addon-fit.js' });

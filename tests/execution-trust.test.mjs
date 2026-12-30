@@ -227,7 +227,7 @@ test('same pending local request follows a pane migration', async () => {
     assert.deepEqual(results.disposed, []);
 });
 
-test('actual shared-default restore crosses the polyfill ticket boundary directly', async () => {
+test('actual shared-default restore crosses the HostBridge ticket boundary directly', async () => {
     let resolvePrepare;
     const native = [];
     const f = fixture();
@@ -238,7 +238,7 @@ test('actual shared-default restore crosses the polyfill ticket boundary directl
             return Promise.resolve();
         } }, event: { listen: () => Promise.resolve(() => {}) },
     };
-    vm.runInContext(read('ipc-polyfill.js'), f.context, { filename: 'ipc-polyfill.js' });
+    vm.runInContext(read('renderer/host-bridge.js'), f.context, { filename: 'renderer/host-bridge.js' });
     vm.runInContext(read('renderer/session-selector.js'), f.context, { filename: 'session-selector.js' });
     f.context.ipcRenderer = f.context.window.electron.ipcRenderer;
     f.context._settingsConfig = { defaultShell: 'shared-custom', startupDir: 'D:/fixture' };

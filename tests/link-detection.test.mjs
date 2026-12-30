@@ -1,7 +1,7 @@
 // Real-path link detection regression: CJK/full-width punctuation boundaries.
 //
 // REAL: the production factory src/renderer/utils.js (_createWebLinksAddon)
-// loaded through the same require-shim contract as src/renderer.html, the
+// loaded through the same require-shim contract as src/renderer/host-bridge.js, the
 // REAL vendored WebLinksAddon (src/vendor/addon-web-links.js) and the REAL
 // vendored xterm Terminal (src/vendor/xterm.js). term.write feeds the real
 // parser/buffer; the addon's LinkComputer scans the real buffer line and maps

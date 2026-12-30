@@ -340,10 +340,7 @@ function _textMenuItems(el) {
     // the bridge generation and keep that write's failure fallback from
     // overwriting this one.
     const writeClipboard = (text) => {
-        try {
-            const bridge = window.require && window.require('electron').clipboard;
-            if (bridge && typeof bridge.noteDirectWrite === 'function') bridge.noteDirectWrite();
-        } catch (e) {}
+        window.HostBridge.clipboard.noteDirectWrite();
         return ipcRenderer.invoke('clipboard-write-text', { text });
     };
     const readClipboard = () => ipcRenderer.invoke('clipboard-read-text');

@@ -1,6 +1,6 @@
 // Authoritative native reduced-motion preference & smooth-cursor gate integration.
 //
-// REAL: src/ipc-polyfill.js, src/renderer/reduced-motion.js,
+// REAL: src/renderer/host-bridge.js, src/renderer/reduced-motion.js,
 // src/renderer/smooth-cursor-overlay.js, src/renderer/xterm-smooth-cursor.js,
 // and src/renderer/terminal.js's _wireSmoothCursorWebgl wiring.
 // FAKED: Tauri __TAURI__ globals / IPC bridge, window/document event targets,
@@ -483,11 +483,11 @@ test('missing or throwing matchMedia reports default source and backward clock j
     controller.stop();
 });
 
-test('real ipc-polyfill.js integration: default window.electron.ipcRenderer, pre-TAURI eventQueue flush, and pending listen unlisten on stop()', async () => {
-    const polyfillSrc = fs.readFileSync(new URL('../src/ipc-polyfill.js', import.meta.url), 'utf8');
+test('real host-bridge.js integration: default window.electron.ipcRenderer, pre-TAURI eventQueue flush, and pending listen unlisten on stop()', async () => {
+    const bridgeSrc = fs.readFileSync(new URL('../src/renderer/host-bridge.js', import.meta.url), 'utf8');
     const rmSrc = fs.readFileSync(new URL('../src/renderer/reduced-motion.js', import.meta.url), 'utf8');
 
-    // Case A: __TAURI__ is NOT injected yet when ipc-polyfill and ZTermReducedMotion.start() run.
+    // Case A: __TAURI__ is NOT injected yet when host-bridge and ZTermReducedMotion.start() run.
     // Once __TAURI__ arrives and the poll interval ticks, eventQueue flushes and pushes update state.
     const intervals = new Map();
     let nextIntervalId = 1;
@@ -511,7 +511,7 @@ test('real ipc-polyfill.js integration: default window.electron.ipcRenderer, pre
     ctxA.window = ctxA;
     ctxA.globalThis = ctxA;
     vm.createContext(ctxA);
-    vm.runInContext(polyfillSrc, ctxA, { filename: 'ipc-polyfill.js' });
+    vm.runInContext(bridgeSrc, ctxA, { filename: 'renderer/host-bridge.js' });
     vm.runInContext(rmSrc, ctxA, { filename: 'reduced-motion.js' });
 
     // Start before __TAURI__ exists: invoke rejects (fallback to page query), listener queues.
@@ -535,7 +535,7 @@ test('real ipc-polyfill.js integration: default window.electron.ipcRenderer, pre
             },
         },
     };
-    // Trigger ipc-polyfill's __TAURI__ readiness poll to flush eventQueue.
+    // Trigger HostBridge's __TAURI__ readiness poll to flush eventQueue.
     for (const fn of [...intervals.values()]) fn();
     assert.ok(tauriHandlersA.has('system-animation-preference-changed'),
         'pre-TAURI eventQueue must flush and register the native preference channel');
@@ -581,7 +581,7 @@ test('real ipc-polyfill.js integration: default window.electron.ipcRenderer, pre
     ctxB.window = ctxB;
     ctxB.globalThis = ctxB;
     vm.createContext(ctxB);
-    vm.runInContext(polyfillSrc, ctxB, { filename: 'ipc-polyfill.js' });
+    vm.runInContext(bridgeSrc, ctxB, { filename: 'renderer/host-bridge.js' });
     vm.runInContext(rmSrc, ctxB, { filename: 'reduced-motion.js' });
 
     const startPromise = ctxB.ZTermReducedMotion.start();

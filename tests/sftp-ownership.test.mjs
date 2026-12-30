@@ -215,6 +215,44 @@ test('upload completion refresh does not supersede a newer in-flight cwd follow'
     assert.ok(vm.els.body.children.some(r => r.innerHTML.includes('tmpfile.txt')), 'cwd follow rendered');
 });
 
+test('Tauri native drag-over, drag-leave, and drag-drop flow through HostBridge.events.listenNative', async () => {
+    const vm = await loadSftpVm({ tauri: true });
+    assert.equal(vm.ctx.window.HostBridge.platform.isTauri(), true, 'HostBridge detects injected Tauri event API');
+    assert.equal(vm.tauriListeners.has('tauri://drag-over'), true);
+    assert.equal(vm.tauriListeners.has('tauri://drag-leave'), true);
+    assert.equal(vm.tauriListeners.has('tauri://drag-drop'), true);
+
+    await openOn(vm, 'sessA', '/srv/app', []);
+    vm.ctx.document.elementFromPoint = (x, y) => (x < 100 && y < 100 ? vm.els.sftpWin : vm.ctx.document.body);
+
+    vm.emitNative('tauri://drag-over', { position: { x: 50, y: 50 } });
+    assert.equal(vm.els.sftpWin.classList.contains('drag-over'), true, 'drag-over inside panel highlights drop zone');
+
+    vm.emitNative('tauri://drag-over', { position: { x: 500, y: 500 } });
+    assert.equal(vm.els.sftpWin.classList.contains('drag-over'), false, 'drag-over outside panel clears highlight');
+
+    vm.emitNative('tauri://drag-over', { position: { x: 50, y: 50 } });
+    assert.equal(vm.els.sftpWin.classList.contains('drag-over'), true);
+    vm.emitNative('tauri://drag-leave', {});
+    assert.equal(vm.els.sftpWin.classList.contains('drag-over'), false, 'drag-leave clears highlight');
+
+    // Drop outside panel must not start any upload.
+    vm.emitNative('tauri://drag-drop', { position: { x: 500, y: 500 }, paths: ['C:/tmp/outside.txt'] });
+    await vm.drain();
+    assert.equal(vm.of('sftp-upload').length, 0, 'drop outside panel is ignored');
+
+    // Drop inside panel invokes local-path-stat then sftp-upload for the bound session.
+    vm.emitNative('tauri://drag-over', { position: { x: 50, y: 50 } });
+    vm.emitNative('tauri://drag-drop', { position: { x: 50, y: 50 }, paths: ['C:/tmp/dropped.txt'] });
+    await vm.drain();
+    assert.equal(vm.els.sftpWin.classList.contains('drag-over'), false, 'drop clears highlight');
+    const uploads = vm.of('sftp-upload');
+    assert.equal(uploads.length, 1, 'drop inside panel dispatches sftp-upload');
+    assert.equal(uploads[0].args.tabId, 'sessA');
+    assert.equal(uploads[0].args.localPath, 'C:/tmp/dropped.txt');
+    assert.equal(uploads[0].args.remotePath, '/srv/app/dropped.txt');
+});
+
 // ── D2: error paths obey the same ownership check as success paths ─────────
 
 test('late rejection of a superseded open leaves the newer panel intact (A -> B)', async () => {

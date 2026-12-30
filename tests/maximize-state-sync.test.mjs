@@ -52,6 +52,7 @@ function fixture(respond, { getCurrentWindow } = {}) {
     const winEl = mkEl();
     const tauriGetWindow = getCurrentWindow || (() => ({ isMaximized: () => respond() }));
     const vm = loadMainMinimalVm({
+        scripts: ['host-bridge.js'],
         startNow: 1000,
         useFakeDate: true,
         globals: { Icons: { iconSvg } },

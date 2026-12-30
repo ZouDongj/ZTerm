@@ -1051,25 +1051,36 @@ test('Fix 7: conpty-caret isWindowsPlatform fails closed when platform signals a
     assert.equal(winNav.caretRepairAllowed('local'), true);
 });
 
-test('Fix 7: renderer.html process.platform shim resolves win32/darwin/linux and falls back to unknown', () => {
-    const html = readSrc('src/renderer.html');
-    const match = html.match(/const _navPlatform = [\s\S]*?window\.process = \{[\s\S]*?platform: _shimPlatform \};/);
-    assert.ok(match, 'found inline process.platform shim in renderer.html');
-    const snippet = match[0];
+test('Fix 7: HostBridge process.platform resolves win32/darwin/linux and falls back to unknown', () => {
+    const bridgeSrc = readSrc('src/renderer/host-bridge.js');
 
     const runShim = (navigator) => {
-        const ctx = vm.createContext({ window: {}, navigator });
-        vm.runInContext(snippet, ctx);
-        return ctx.window.process.platform;
+        const ctx = vm.createContext({
+            window: {},
+            navigator,
+            console: { log() {}, warn() {}, error() {} },
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        vm.runInContext(bridgeSrc, ctx, { filename: 'renderer/host-bridge.js' });
+        return ctx.window;
     };
 
-    assert.equal(runShim({ platform: 'Win32', userAgent: '' }), 'win32');
-    assert.equal(runShim({ userAgentData: { platform: 'Windows' }, platform: '', userAgent: '' }), 'win32');
-    assert.equal(runShim({ platform: '', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }), 'win32');
-    assert.equal(runShim({ platform: 'MacIntel', userAgent: '' }), 'darwin');
-    assert.equal(runShim({ platform: 'Darwin', userAgent: '' }), 'darwin');
-    assert.equal(runShim({ platform: 'Linux x86_64', userAgent: '' }), 'linux');
-    assert.equal(runShim({ platform: '', userAgent: '' }), 'unknown', 'empty UA/platform must fall back to unknown');
-    assert.equal(runShim({ platform: 'FreeBSD', userAgent: 'FreeBSD' }), 'unknown', 'unrecognized OS falls back to unknown');
-    assert.equal(runShim({ platform: 'Cygwin', userAgent: '' }), 'unknown', 'Cygwin must not false-match win32');
+    const cases = [
+        [{ platform: 'Win32', userAgent: '' }, 'win32'],
+        [{ userAgentData: { platform: 'Windows' }, platform: '', userAgent: '' }, 'win32'],
+        [{ platform: '', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }, 'win32'],
+        [{ platform: 'MacIntel', userAgent: '' }, 'darwin'],
+        [{ platform: 'Darwin', userAgent: '' }, 'darwin'],
+        [{ platform: 'Linux x86_64', userAgent: '' }, 'linux'],
+        [{ platform: '', userAgent: '' }, 'unknown', 'empty UA/platform must fall back to unknown'],
+        [{ platform: 'FreeBSD', userAgent: 'FreeBSD' }, 'unknown', 'unrecognized OS falls back to unknown'],
+        [{ platform: 'Cygwin', userAgent: '' }, 'unknown', 'Cygwin must not false-match win32'],
+    ];
+
+    for (const [nav, expected, msg] of cases) {
+        const win = runShim(nav);
+        assert.equal(win.process.platform, expected, msg);
+        assert.equal(win.HostBridge.platform.os, expected, msg);
+    }
 });

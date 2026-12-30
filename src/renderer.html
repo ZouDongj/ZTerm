@@ -1023,7 +1023,7 @@
   </div>
 </div>
 
-  <!-- Script load order: polyfill + require shim + xterm UMD must load before the renderer/*.js scripts -->
+  <!-- Script load order: xterm UMD + HostBridge must load before the renderer/*.js scripts -->
   <!-- 1. xterm UMD bundle. The xterm/webgl bundles are mechanically extracted
        from the user's Tabby install (see vendor/PROVENANCE.json) so terminal
        text renders identically to Tabby; they attach TabbyXterm/TabbyWebgl
@@ -1039,121 +1039,8 @@
     window.WebglAddon = window.TabbyWebgl;
   </script>
 
-  <!-- 2. ipcRenderer polyfill (exposes window.ipcRenderer synchronously, loads the Tauri API asynchronously) -->
-  <script src="ipc-polyfill.js"></script>
-
-  <!-- 3. require shim: intercepts require('electron'/'fs'/'path'/'@xterm/...') and forwards to window globals -->
-  <script>
-    // Minimal path shim (state.js uses path.join, utils.js uses path.basename/dirname)
-    const pathShim = {
-      join: function() { return Array.from(arguments).join('/').replace(/\/+/g, '/'); },
-      basename: function(p) { return p.split(/[\\/]/).pop(); },
-      dirname: function(p) { return p.split(/[\\/]/).slice(0, -1).join('/') || '.'; },
-      extname: function(p) { var i = p.lastIndexOf('.'); return i < 0 ? '' : p.slice(i); },
-      normalize: function(p) { return p.replace(/\\/g, '/'); },
-      isAbsolute: function(p) { return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('/'); },
-      sep: '/',
-    };
-    // Minimal fs shim (utils.js uses fs.existsSync / fs.readFileSync / fs.writeFileSync)
-    const fsShim = {
-      existsSync: function() { return false; },
-      readFileSync: function() { return ''; },
-      writeFileSync: function() {},
-      statSync: function() { return { isFile: function() { return false; }, isDirectory: function() { return false; } }; },
-      mkdirSync: function() {},
-      unlinkSync: function() {},
-      renameSync: function() {},
-      copyFileSync: function() {},
-    };
-    // Electron clipboard stub. Plain-text writes use the Tauri backend (Rust
-    // arboard) when it is available; reads and rich-text writes use the browser
-    // Clipboard API.
-    // The WebView2 Clipboard API is fully async: readTextAsync serves the
-    // asynchronous right-click paste, while readText stays a synchronous
-    // placeholder (empty) for legacy synchronous call sites.
-    const electronClipboard = {
-      // Monotonic generation of clipboard writes. A failed bridge write may
-      // only fall back to the browser clipboard while no newer write has been
-      // issued: WebView2 accepts that fallback outside a user gesture, so a
-      // late one would silently restore stale contents.
-      _writeSeq: 0,
-      // A direct bridge write (context-menu copy, OSC 52) bypasses writeText;
-      // advancing the generation keeps an older in-flight failure from
-      // overwriting it through the fallback.
-      noteDirectWrite: function() {
-        electronClipboard._writeSeq++;
-      },
-      readText: function() { return ''; },
-      readTextAsync: function() { return navigator.clipboard.readText(); },
-      // ipc-polyfill.js has already installed window.electron before this
-      // stub; only __TAURI__ may be injected later, so test it at call time.
-      // Selection auto-copy runs from selectionchange, outside a user gesture,
-      // where navigator.clipboard rejects but arboard works.
-      writeText: function(text) {
-        if (window.__TAURI__ && window.__TAURI__.event &&
-            window.electron && window.electron.ipcRenderer) {
-          const seq = ++electronClipboard._writeSeq;
-          window.electron.ipcRenderer.invoke('clipboard-write-text', { text }).catch(function(err) {
-            console.warn('[ZTerm] clipboard bridge write failed:', err);
-            // A newer write owns the clipboard now; leave its contents alone.
-            if (electronClipboard._writeSeq !== seq) return;
-            try { navigator.clipboard.writeText(text).catch(function() {}); } catch(e) {}
-          });
-          return;
-        }
-        electronClipboard._writeSeq++;
-        try { navigator.clipboard.writeText(text).catch(function() {}); } catch(e) {}
-      },
-      write: function(data) {
-        try {
-          const items = {};
-          if (data && data.text != null) items['text/plain'] = new Blob([data.text], { type: 'text/plain' });
-          if (data && data.html != null) items['text/html'] = new Blob([data.html], { type: 'text/html' });
-          if (items['text/plain'] || items['text/html']) {
-            electronClipboard._writeSeq++;
-            navigator.clipboard.write([new ClipboardItem(items)]).catch(() => {});
-          }
-        } catch(e) {
-          // Fallback when ClipboardItem is unavailable (older WebView2): write plain text only
-          if (data && data.text != null) {
-            electronClipboard._writeSeq++;
-            try { navigator.clipboard.writeText(data.text); } catch(e2) {}
-          }
-        }
-      },
-    };
-    // electron shell stub
-    const electronShell = {
-      openExternal: function(url) { window.open(url, '_blank'); },
-      showItemInFolder: function() {},
-    };
-
-    // state.js uses path.join directly without require('path'), so expose a global path
-    // utils.js does require('fs') but some places use fs directly, so expose it globally too
-    // state.js uses process.env.APPDATA/HOME, so expose a global process
-    window.path = pathShim;
-    window.fs = fsShim;
-    const _navPlatform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '';
-    const _shimPlatform = /^win/i.test(_navPlatform) || /\bwindows\b|\bwin32\b|\bwin64\b/i.test(_navPlatform)
-      ? 'win32'
-      : (/mac|darwin/i.test(_navPlatform) ? 'darwin' : (/linux/i.test(_navPlatform) ? 'linux' : 'unknown'));
-    window.process = { env: { APPDATA: '', HOME: '', USERPROFILE: '', LOCALAPPDATA: '', TEMP: '' }, platform: _shimPlatform };
-
-    // The addon UMD factory returns { FitAddon: class } and is assigned to window.FitAddon directly, so unwrap it
-    window.require = function(name) {
-      if (name === 'electron') return { ipcRenderer: window.electron.ipcRenderer, clipboard: electronClipboard, shell: electronShell };
-      if (name === 'fs') return fsShim;
-      if (name === 'path') return pathShim;
-      if (name === '@xterm/xterm') return { Terminal: window.Terminal };
-      if (name === '@xterm/addon-fit') return { FitAddon: window.FitAddon.FitAddon };
-      if (name === '@xterm/addon-webgl') return { WebglAddon: window.WebglAddon.WebglAddon };
-      if (name === '@xterm/addon-search') return { SearchAddon: window.SearchAddon.SearchAddon };
-      if (name === '@xterm/addon-clipboard') return { ClipboardAddon: window.ClipboardAddon.ClipboardAddon };
-      if (name === '@xterm/addon-web-links') return { WebLinksAddon: window.WebLinksAddon.WebLinksAddon };
-      console.warn('[require-shim] unknown module:', name);
-      return {};
-    };
-  </script>
+  <!-- 2. HostBridge (exposes window.HostBridge plus legacy window.electron/require/path/fs/process shims) -->
+  <script src="renderer/host-bridge.js"></script>
 
   <script src="renderer/icons.js"></script>
   <script src="renderer/utils.js"></script>

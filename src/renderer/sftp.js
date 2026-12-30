@@ -2190,7 +2190,7 @@ ipcRenderer.on('ssh-disconnect-reason', (event, { tabId, kind, reason } = {}) =>
     const win = document.querySelector('#overlay-sftp .sftp-window');
     if (!win) return;
     // Tauri (WebView2) has no webUtils.getPathForFile; file paths come from window-level tauri://drag-* events instead
-    const isTauri = !!(window.__TAURI__ && window.__TAURI__.event);
+    const isTauri = window.HostBridge.platform.isTauri();
     let dragDepth = 0;
 
     // Handle a batch of local paths uniformly: reject folders + upload files one by one
@@ -2254,17 +2254,17 @@ ipcRenderer.on('ssh-disconnect-reason', (event, { tabId, kind, reason } = {}) =>
     });
 
     if (isTauri) {
-        const tauriEvent = window.__TAURI__.event;
+        const events = window.HostBridge.events;
         // highlight while hovering over the panel (drag-over payload only carries position)
-        tauriEvent.listen('tauri://drag-over', (event) => {
+        events.listenNative('tauri://drag-over', (event) => {
             const pos = event.payload && event.payload.position;
             if (pos && _pointInPanel(pos.x, pos.y)) win.classList.add('drag-over');
             else win.classList.remove('drag-over');
         });
         // dragged out of the window / cancelled
-        tauriEvent.listen('tauri://drag-leave', () => { win.classList.remove('drag-over'); });
+        events.listenNative('tauri://drag-leave', () => { win.classList.remove('drag-over'); });
         // drop: upload only when released inside the panel
-        tauriEvent.listen('tauri://drag-drop', (event) => {
+        events.listenNative('tauri://drag-drop', (event) => {
             win.classList.remove('drag-over');
             const payload = event.payload || {};
             const pos = payload.position;

@@ -1,7 +1,7 @@
 // Syntax gate for every first-party script. The CI frontend job used to
 // hard-code a `node --check` line per renderer file, so a newly added module
 // could silently escape the check. This test discovers the files instead:
-// scripts loaded by src/renderer.html (including src/ipc-polyfill.js), every
+// scripts loaded by src/renderer.html (including src/renderer/host-bridge.js), every
 // src/renderer/**/*.js, every scripts/**/*.mjs, and every tests/**/*.mjs,
 // plus guards against nested skipped test files, missing/duplicate <script>
 // tags, and global lexical collisions across inline and external page scripts.
@@ -46,7 +46,6 @@ const htmlExternalScripts = pageEntries.filter((e) => e.kind === 'external').map
 const rendererScriptsOnDisk = listRepoFiles(repoRoot, 'src/renderer', '.js');
 
 const files = [...new Set([
-  'src/ipc-polyfill.js',
   ...htmlExternalScripts,
   ...rendererScriptsOnDisk,
   ...listRepoFiles(repoRoot, 'scripts', '.mjs'),
@@ -54,7 +53,7 @@ const files = [...new Set([
 ])].sort();
 
 test('syntax gate discovers the frontend scripts, Node scripts, and test files', () => {
-  assert.ok(files.includes('src/ipc-polyfill.js'));
+  assert.ok(files.includes('src/renderer/host-bridge.js'));
   assert.ok(files.includes('src/renderer/main.js'));
   assert.ok(files.includes('scripts/e2e-check.mjs'));
   assert.ok(files.includes('tests/syntax-check.test.mjs'));
@@ -70,14 +69,14 @@ test('no unit tests are hidden inside subdirectories of tests/', () => {
   assert.deepEqual(nestedTests, []);
 });
 
-test('renderer.html loads ipc-polyfill.js and every renderer script exactly once', () => {
+test('renderer.html loads host-bridge.js and every renderer script exactly once', () => {
   const counts = new Map();
   for (const src of htmlExternalScripts) {
     counts.set(src, (counts.get(src) || 0) + 1);
   }
   const duplicates = [...counts.entries()].filter(([, count]) => count > 1);
   assert.deepEqual(duplicates, [], 'duplicate <script src> tags in renderer.html');
-  assert.ok(htmlExternalScripts.includes('src/ipc-polyfill.js'), 'renderer.html loads src/ipc-polyfill.js');
+  assert.ok(htmlExternalScripts.includes('src/renderer/host-bridge.js'), 'renderer.html loads src/renderer/host-bridge.js');
   const htmlRendererScripts = htmlExternalScripts.filter((src) => src.startsWith('src/renderer/')).sort();
   assert.deepEqual(htmlRendererScripts, rendererScriptsOnDisk);
 });

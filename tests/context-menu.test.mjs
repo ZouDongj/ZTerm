@@ -195,9 +195,7 @@ test('copy advances the bridge generation before writing directly', async () => 
     input.selectionStart = 0; input.selectionEnd = 5;
     vm.ctx.document.activeElement = input;
     let noted = 0;
-    vm.ctx.window.require = (name) => name === 'electron'
-        ? { clipboard: { noteDirectWrite: () => { noted++; } } }
-        : {};
+    vm.ctx.window.HostBridge.clipboard.noteDirectWrite = () => { noted++; };
 
     fireDocContextMenu(vm.ctx, input);
     clickItem(vm, '复制');

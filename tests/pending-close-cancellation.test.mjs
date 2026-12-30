@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
+import { installHostBridge } from './helpers/host-bridge-vm.mjs';
 
 const src = f => readFileSync(new URL(`../src/renderer/${f}`, import.meta.url), 'utf8');
 
@@ -289,6 +290,7 @@ function loadVm() {
     };
     ctx.globalThis = ctx;
     vm.createContext(ctx);
+    installHostBridge(ctx);
     // split.js/sftp.js own these as script-level bindings; the parts they read
     // at fit time are the drag/window-resize/dock-animation suppression flags.
     vm.runInContext('var _spannerDrag = false; var _windowResizing = false; var _sftpAnimating = false;', ctx);

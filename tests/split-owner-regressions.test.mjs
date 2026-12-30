@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
+import { installHostBridge } from './helpers/host-bridge-vm.mjs';
 
 const src = f => readFileSync(new URL(`../src/renderer/${f}`, import.meta.url), 'utf8');
 
@@ -208,11 +209,6 @@ function loadVm() {
     const imeProviders = new Map();   // term -> perceivedCaret provider installed on it
     const adapterCells = new Map();   // term -> {x,y} the fake smooth-cursor adapter reports
     const searchAddons = [];          // every FakeSearchAddon ever created
-    const clip = {
-        text: '', next: null,
-        readText: () => clip.text,
-        readTextAsync: () => (clip.next ? clip.next : Promise.resolve(clip.text)),
-    };
 
     class FakeFitAddon {
         constructor() { this.term = null; }
@@ -295,7 +291,6 @@ function loadVm() {
             // instantly-fulfilled stubs would fake queue completion.
             invoke: () => new Promise(() => {}),
         },
-        require: () => ({ clipboard: clip }),
         Terminal: FakeTerminal,
         FitAddon: FakeFitAddon,
         SearchAddon: FakeSearchAddon,
@@ -327,7 +322,7 @@ function loadVm() {
         // test-side handles onto the fake surfaces
         __tq: tq, __sends: sends, __fitLog: fitLog,
         __imeProviders: imeProviders, __adapterCells: adapterCells,
-        __clip: clip, __searchInput: searchInput, __mainArea: mainArea,
+        __clip: null, __searchInput: searchInput, __mainArea: mainArea,
         __searchHitsFor: (q) => searchAddons.flatMap(a => a.hits.filter(h => h.q === q)),
         __emit: (ch, payload) => {
             (ipcHandlers.get(ch) || []).slice().forEach(fn => fn({}, payload));
@@ -335,6 +330,14 @@ function loadVm() {
     };
     ctx.globalThis = ctx;
     vm.createContext(ctx);
+    const bridge = installHostBridge(ctx);
+    const clip = bridge.clipboard;
+    clip.text = '';
+    clip.next = null;
+    clip.readText = () => clip.text;
+    clip.readTextAsync = () => (clip.next ? clip.next : Promise.resolve(clip.text));
+    ctx.require = () => ({ clipboard: clip });
+    ctx.__clip = clip;
     // split.js owns these as script-level `let`s; the parts of it terminal.js
     // reads at fit time are just the drag/window-resize suppression flags
     // (_sftpAnimating is sftp.js's dock-animation flag, same role).

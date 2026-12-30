@@ -134,7 +134,7 @@ test('real IPC preserves queued completion for empty filtered output', () => {
 });
 
 test('real IPC send adds only correlation ID when armed, never mutates caller input', () => {
-    const source = fs.readFileSync(new URL('../src/ipc-polyfill.js', import.meta.url), 'utf8');
+    const source = fs.readFileSync(new URL('../src/renderer/host-bridge.js', import.meta.url), 'utf8');
     const calls = [], recorded = [];
     const diagnostics = { enabled: false, inputSent: (id, data) => { recorded.push([id, data.length]); return 42; } };
     const window = { ZTermDiagnostics: diagnostics, __TAURI__: { core: { invoke(cmd, args) { calls.push({ cmd, args }); return Promise.resolve(); } } } };
