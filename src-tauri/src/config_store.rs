@@ -31,6 +31,8 @@ pub(crate) static CONFIG_SEED_PENDING: std::sync::atomic::AtomicBool =
 // save_* commands must be atomic, or concurrent saves overwrite each other with stale snapshots
 pub(crate) static CONFIG_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+const CONFIG_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Dedicated single-thread FIFO queue for off-UI-thread config reads and
 /// writes. Fire-and-forget `ipcRenderer.send` saves (`save_highlight_rules`,
 /// `save_quick_commands`, `save_shortcuts`, `save_window_state`) enqueue
@@ -39,8 +41,6 @@ pub(crate) static CONFIG_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex
 /// Windows `read_to_string` / `rename` calls never collide and reads after
 /// writes observe committed state. Process exit paths (`quit_ready`,
 /// `apply_update`) drain with a bounded timeout before exiting.
-const CONFIG_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
 struct ConfigWriteQueue {
     tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
 }
