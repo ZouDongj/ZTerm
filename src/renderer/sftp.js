@@ -2253,7 +2253,7 @@ ipcRenderer.on('ssh-disconnect-reason', (event, { tabId, kind, reason } = {}) =>
         });
     });
 
-    if (isTauri) {
+    if (isTauri && window.HostBridge && window.HostBridge.events) {
         const events = window.HostBridge.events;
         // highlight while hovering over the panel (drag-over payload only carries position)
         events.listenNative('tauri://drag-over', (event) => {

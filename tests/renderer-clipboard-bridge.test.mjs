@@ -260,6 +260,38 @@ test('HostBridge.events.listenNative preserves raw payload event shape and retur
     assert.doesNotThrow(() => noopB());
 });
 
+test('HostBridge.events.once fires once and live HostBridge.events.removeListener detaches', async () => {
+    const handlers = new Map();
+    const unlistenCounts = new Map();
+    const listen = (channel, handler) => {
+        handlers.set(channel, handler);
+        unlistenCounts.set(channel, 0);
+        return Promise.resolve(() => {
+            handlers.delete(channel);
+            unlistenCounts.set(channel, unlistenCounts.get(channel) + 1);
+        });
+    };
+    const { bridge } = loadBridge({ tauri: true, eventListen: listen });
+
+    const onceSeen = [];
+    await bridge.events.once('one-shot', (_ev, payload) => onceSeen.push(payload));
+    await drain();
+    handlers.get('one-shot')({ payload: 'first' });
+    assert.equal(handlers.has('one-shot'), false, 'once detaches the Tauri listener after first delivery');
+    assert.deepEqual(onceSeen, ['first']);
+    assert.equal(unlistenCounts.get('one-shot'), 1, 'once unlistens after its first event');
+
+    const onSeen = [];
+    const onCb = (_ev, payload) => onSeen.push(payload);
+    await bridge.events.on('live-ch', onCb);
+    await drain();
+    handlers.get('live-ch')({ payload: 'a' });
+    bridge.events.removeListener('live-ch', onCb);
+    assert.equal(handlers.has('live-ch'), false, 'removeListener detaches the live Tauri listener');
+    assert.deepEqual(onSeen, ['a']);
+    assert.equal(unlistenCounts.get('live-ch'), 1, 'removeListener invokes tracked unlisten handle');
+});
+
 test('HostBridge.platform resolves os/isWindows/isTauri/getCurrentWindow dynamically and safely', () => {
     const winObj = { isMaximized: () => Promise.resolve(true) };
     const run = loadBridge({
@@ -284,8 +316,8 @@ test('HostBridge.platform resolves os/isWindows/isTauri/getCurrentWindow dynamic
     assert.equal(linuxRun.bridge.platform.isWindows(), false);
 });
 
-test('HostBridge preserves exact shared object references, mutable clipboard/ipcRenderer, frozen facade, and require compat', () => {
-    const { bridge, window, warnings } = loadBridge({ tauri: true });
+test('HostBridge preserves exact shared object references, mutable clipboard/ipcRenderer, frozen facade, and require compat', async () => {
+    const { bridge, window, invokes, warnings } = loadBridge({ tauri: true });
     const electronMod = window.require('electron');
 
     assert.equal(Object.isFrozen(bridge), true, 'top-level HostBridge is frozen');
@@ -309,13 +341,29 @@ test('HostBridge preserves exact shared object references, mutable clipboard/ipc
     assert.equal(window.electron.clipboard._writeSeq, 1);
     assert.equal(window.require('electron').clipboard._writeSeq, 1);
 
-    // legacy ipcRenderer.send stays writable for E2E interception.
+    // legacy ipcRenderer.send and invoke stay writable for E2E interception.
     const origSend = window.electron.ipcRenderer.send;
     let intercepted = null;
     window.electron.ipcRenderer.send = (ch, payload) => { intercepted = { ch, payload }; };
     window.require('electron').ipcRenderer.send('test-ch', { ok: true });
     assert.deepEqual(intercepted, { ch: 'test-ch', payload: { ok: true } });
     window.electron.ipcRenderer.send = origSend;
+
+    const origInvoke = window.electron.ipcRenderer.invoke;
+    const interceptedInvokes = [];
+    window.electron.ipcRenderer.invoke = (cmd, payload) => {
+        interceptedInvokes.push({ cmd, payload });
+        return Promise.resolve('patched');
+    };
+    assert.equal(await window.require('electron').ipcRenderer.invoke('sample-cmd', { v: 1 }), 'patched');
+    bridge.clipboard.writeText('patched-copy');
+    await drain();
+    assert.deepEqual(cloneRealm(interceptedInvokes), [
+        { cmd: 'sample-cmd', payload: { v: 1 } },
+        { cmd: 'clipboard-write-text', payload: { text: 'patched-copy' } },
+    ]);
+    assert.equal(invokes.length, 0, 'patched invoke intercepts both require(electron) and HostBridge.clipboard.writeText');
+    window.electron.ipcRenderer.invoke = origInvoke;
 
     // @xterm/* UMD unwrapping and unknown module warning.
     assert.equal(window.require('@xterm/xterm').Terminal, window.Terminal);
