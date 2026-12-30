@@ -125,7 +125,9 @@ async fn main() {
             let ctx = app_context::AppContext::new(sink);
             // Intentional process-lifetime Arc cycle:
             // AppManager -> StateManager -> AppContext -> TauriEventSink -> AppHandle.
-            // Production exits via std::process::exit after explicit drain_config_writes(&ctx).
+            // quit_ready and apply_update explicitly call drain_config_writes(&ctx)
+            // before std::process::exit(0), whereas the 15s close watchdog exits
+            // directly without draining.
             // Unit tests use acyclic RecordingEventSink so ConfigWriteQueue::drop joins cleanly.
             app.manage(ctx.clone());
             // Per-account data seed: release builds keep config in the current

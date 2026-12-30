@@ -1,4 +1,4 @@
-//! Shared per-application runtime context replacing business global statics.
+//! Shared per-application runtime state managed via Tauri state and unit-test fixtures.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

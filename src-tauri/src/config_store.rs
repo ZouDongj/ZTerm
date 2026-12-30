@@ -12,12 +12,11 @@ use crate::account_dirs::{account_dirs, anchor_data_dir_pointer, AccountDirs};
 use crate::app_context::AppContext;
 use crate::config_atomic::atomic_write_config;
 
-/// Per-application config runtime state replacing the former module-level
-/// globals (`APP_HANDLE`, `CONFIG_CORRUPT_HANDLED`, `CONFIG_PERSIST_SUPPRESSED`,
-/// `CONFIG_SEED_PENDING`, `CONFIG_WRITE_LOCK`, and `CONFIG_WRITE_QUEUE`).
+/// Per-application config runtime state (corruption tracking, save-suppression
+/// flags, serial write lock, and lazy FIFO writer queue).
 pub(crate) struct ConfigRuntime {
     /// A corrupt config is backed up / reported only once per application context.
-    pub(crate) corrupt_handled: AtomicBool,
+    corrupt_handled: AtomicBool,
     /// Set while `load_config_from` returned defaults because an existing config
     /// file could not be read (IO failure): `save_config` refuses to write so
     /// factory defaults never overwrite the unreadable file.
@@ -2145,9 +2144,9 @@ mod tests {
     }
 
     #[test]
-    fn data_dir_switch_uses_successful_current_read_over_stale_suppression() {
-        // set_data_dir_from no longer takes &AppContext, making suppression-flag
-        // interference impossible at compile time.
+    fn data_dir_switch_migrates_current_config() {
+        // set_data_dir_from does not take &AppContext, so persistence-suppression
+        // flags are unreachable at compile time.
         let dir = config_test_dir("migration-current-success");
         let primary = dir.join("current/config.json");
         let anchor = dir.join("anchor/config.json");

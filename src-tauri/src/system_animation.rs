@@ -139,7 +139,7 @@ fn should_check_on_message(message: u32, wparam: usize) -> bool {
 /// main window so live Windows animation / display / session changes push
 /// updated preferences immediately even while ZTerm stays visible and focused.
 ///
-/// The subclass procedure never calls `app.emit(...)` directly (from the GUI
+/// The subclass procedure never calls `sink.emit(...)` directly (from the GUI
 /// thread Tauri emits synchronously through a `Mutex` + `RefCell` + STA COM
 /// `ExecuteScript`, which could self-deadlock or abort on re-entrant broadcasts).
 /// Instead, `watcher` updates an atomic state slot and signals one background
