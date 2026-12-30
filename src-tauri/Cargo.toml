@@ -21,7 +21,7 @@ parking_lot = "0.12"
 regex = "1"
 russh = { version = "0.60", features = ["aws-lc-rs"] }
 anyhow = "1"
-winapi = { version = "0.3", features = ["bcrypt", "combaseapi", "dpapi", "fileapi", "handleapi", "knownfolders", "minwindef", "processthreadsapi", "securitybaseapi", "shellapi", "shlobj", "sysinfoapi", "winbase", "wincrypt", "wingdi", "winnt", "winreg", "winuser"] }
+winapi = { version = "0.3", features = ["combaseapi", "dpapi", "fileapi", "handleapi", "knownfolders", "minwindef", "processthreadsapi", "securitybaseapi", "shellapi", "shlobj", "sysinfoapi", "winbase", "wincrypt", "wingdi", "winnt", "winreg", "winuser"] }
 arboard = "3"
 # Electron safeStorage compatibility (OSCrypt AES-GCM decryption; enable zeroize on
 # both aes-gcm and aes so ephemeral GHASH subkeys and AES round-keys scrub on drop).
@@ -42,6 +42,8 @@ webview2-com = "0.38"
 windows-core = "0.61"
 # Explicit memory zeroization for transient credential keys and plaintexts.
 zeroize = "1"
+# Already in the lockfile as an indirect dep (via tauri); declared here for direct use.
+getrandom = "0.3"
 
 # portable-pty drives the local shell; output reaches the frontend over a Tauri Channel
 # russh 0.60 re-exports russh_keys as russh::key, so no separate russh-keys dependency

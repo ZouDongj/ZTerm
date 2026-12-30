@@ -159,21 +159,10 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(windows)]
 fn random_bytes() -> Result<[u8; 32], String> {
-    use winapi::shared::bcrypt::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
     let mut bytes = [0; 32];
-    let status = unsafe {
-        BCryptGenRandom(
-            std::ptr::null_mut(),
-            bytes.as_mut_ptr(),
-            bytes.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    if status < 0 {
-        Err("secure startup token generation failed".into())
-    } else {
-        Ok(bytes)
-    }
+    getrandom::fill(&mut bytes)
+        .map_err(|_| "secure startup token generation failed".to_string())?;
+    Ok(bytes)
 }
 
 #[cfg(not(windows))]
@@ -371,6 +360,23 @@ fn resolve_local_cwd(raw_cwd: Option<&str>, context: &Context) -> Result<PathBuf
     Ok(dir)
 }
 
+/// Parse and validate the SSH port from a profile: must be within 1-65535.
+/// Values above 65535 are rejected with the offending value in the message —
+/// a bare `as u16` would silently truncate them (70000 becomes 4464), pointing
+/// the connection and every error report at the wrong port.
+pub(crate) fn parse_ssh_port(profile: &Value) -> Result<u16, String> {
+    let raw = profile.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+    if raw == 0 {
+        return Err("ssh-connect: missing or invalid port".into());
+    }
+    if raw > u16::MAX as u64 {
+        return Err(format!(
+            "ssh-connect: invalid port {raw} (expected 1-65535)"
+        ));
+    }
+    Ok(raw as u16)
+}
+
 fn clean_original(payload: &Value) -> Value {
     let mut value = payload.clone();
     if let Some(object) = value.as_object_mut() {
@@ -452,7 +458,7 @@ fn make_record(
             {
                 return Err("SSH startup requires a host and username".into());
             }
-            let port = crate::zterm::parse_ssh_port(&original)?;
+            let port = parse_ssh_port(&original)?;
             if let Some(key) = auth
                 .identity
                 .get("keyPath")
@@ -1435,5 +1441,33 @@ mod tests {
         )
         .unwrap();
         assert!(prepare_record(overflow_rec, &registry).is_err());
+    }
+
+    #[test]
+    fn ssh_port_validation_rejects_out_of_range_values() {
+        // Regression: `as u16` silently truncated 70000 to 4464, connecting to
+        // the wrong port and reporting errors against it.
+        assert_eq!(parse_ssh_port(&json!({ "port": 22 })).unwrap(), 22);
+        assert_eq!(parse_ssh_port(&json!({ "port": 65535 })).unwrap(), 65535);
+        // Missing / zero keeps the original message.
+        assert_eq!(
+            parse_ssh_port(&json!({})).unwrap_err(),
+            "ssh-connect: missing or invalid port"
+        );
+        assert_eq!(
+            parse_ssh_port(&json!({ "port": 0 })).unwrap_err(),
+            "ssh-connect: missing or invalid port"
+        );
+        // Out of range: rejected, and the message names the user's own value.
+        let err = parse_ssh_port(&json!({ "port": 70000 })).unwrap_err();
+        assert!(
+            err.contains("70000"),
+            "error must name the input port: {err}"
+        );
+        let err = parse_ssh_port(&json!({ "port": 65536 })).unwrap_err();
+        assert!(
+            err.contains("65536"),
+            "error must name the input port: {err}"
+        );
     }
 }

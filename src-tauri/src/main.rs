@@ -7,10 +7,13 @@ mod account_dirs;
 mod background_e2e;
 mod config_atomic;
 mod config_seed;
+mod config_store;
 mod credential_crypto;
 mod cwd_parser;
 mod execution_trust;
 mod explorer_policy;
+#[cfg(test)]
+mod installer_acl;
 mod known_hosts;
 mod login_scripts;
 mod native_trace;
