@@ -6,10 +6,12 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    OnceLock,
+    Arc, OnceLock,
 };
 use std::time::{Duration, Instant};
-use tauri::{Emitter, Manager};
+use tauri::Manager;
+
+use crate::app_context::AppContext;
 
 const STARTUP_LIMIT: Duration = Duration::from_secs(25);
 const LEASE_LIMIT: Duration = Duration::from_secs(5);
@@ -371,7 +373,11 @@ pub fn require_released() -> Result<(), String> {
     Ok(())
 }
 
-pub fn install(window: &tauri::WebviewWindow, app: &tauri::AppHandle) -> Result<(), String> {
+pub fn install(
+    window: &tauri::WebviewWindow,
+    app: &tauri::AppHandle,
+    ctx: Arc<AppContext>,
+) -> Result<(), String> {
     let Some(rt) = runtime() else { return Ok(()) };
     match &rt.policy.mode {
         PolicyMode::HiddenDesktop { desktop_name } => {
@@ -383,15 +389,16 @@ pub fn install(window: &tauri::WebviewWindow, app: &tauri::AppHandle) -> Result<
                 let (visible, minimized) = native::window_visibility_state(rt);
                 write_status(rt, hidden_desktop_status("placed", visible, minimized))?;
                 let monitor_app = app.clone();
+                let monitor_ctx = Arc::clone(&ctx);
                 let expected_desktop = desktop_name.clone();
                 std::thread::spawn(move || {
-                    hidden_desktop_monitor_loop(monitor_app, rt, expected_desktop);
+                    hidden_desktop_monitor_loop(monitor_app, monitor_ctx, rt, expected_desktop);
                 });
                 Ok(())
             }
             #[cfg(not(windows))]
             {
-                let _ = (window, app, desktop_name);
+                let _ = (window, app, ctx, desktop_name);
                 Err("background E2E is supported only on Windows".into())
             }
         }
@@ -405,10 +412,11 @@ pub fn install(window: &tauri::WebviewWindow, app: &tauri::AppHandle) -> Result<
                     break;
                 }
                 let dispatch_app = app.clone();
+                let dispatch_ctx = Arc::clone(&ctx);
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 if app
                     .run_on_main_thread(move || {
-                        let _ = tx.send(tick(&dispatch_app));
+                        let _ = tx.send(tick(&dispatch_app, &dispatch_ctx));
                     })
                     .is_err()
                 {
@@ -430,7 +438,12 @@ pub fn install(window: &tauri::WebviewWindow, app: &tauri::AppHandle) -> Result<
 }
 
 #[cfg(windows)]
-fn hidden_desktop_monitor_loop(app: tauri::AppHandle, rt: &'static Runtime, desktop_name: String) {
+fn hidden_desktop_monitor_loop(
+    app: tauri::AppHandle,
+    ctx: Arc<AppContext>,
+    rt: &'static Runtime,
+    desktop_name: String,
+) {
     loop {
         if rt.terminating.load(Ordering::SeqCst) || *rt.phase.lock() == Phase::Failed {
             break;
@@ -470,6 +483,7 @@ fn hidden_desktop_monitor_loop(app: tauri::AppHandle, rt: &'static Runtime, desk
                         *guard = Phase::Showing;
                     }
                     let dispatch_app = app.clone();
+                    let dispatch_ctx = Arc::clone(&ctx);
                     let expected_desktop = desktop_name.clone();
                     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(bool, bool), String>>(1);
                     if app
@@ -485,7 +499,7 @@ fn hidden_desktop_monitor_loop(app: tauri::AppHandle, rt: &'static Runtime, desk
                                 let window = dispatch_app
                                     .get_webview_window("main")
                                     .ok_or_else(|| "background main window missing".to_string())?;
-                                crate::zterm::restore_window_state(&window);
+                                crate::zterm::restore_window_state(&window, &dispatch_ctx);
                                 let _ = window.show();
                                 Ok(native::window_visibility_state(rt))
                             })();
@@ -530,7 +544,7 @@ fn hidden_desktop_monitor_loop(app: tauri::AppHandle, rt: &'static Runtime, desk
                         }
                         *guard = Phase::Shown;
                     }
-                    let _ = app.emit("window-shown", json!({}));
+                    ctx.sink.emit("window-shown", json!({}));
                 } else {
                     let (visible, minimized) = native::window_visibility_state(rt);
                     if write_status(rt, hidden_desktop_status("placed", visible, minimized))
@@ -580,17 +594,20 @@ fn fail(app: &tauri::AppHandle, reason: &str) {
     }
 }
 
-fn tick(app: &tauri::AppHandle) -> bool {
+fn tick(app: &tauri::AppHandle, ctx: &Arc<AppContext>) -> bool {
     let Some(rt) = runtime() else { return false };
     let phase = *rt.phase.lock();
     if phase == Phase::Failed {
         return false;
     }
-    let Some(window) = app.get_webview_window("main") else {
+    let Some(_window) = app.get_webview_window("main") else {
         return false;
     };
+    #[cfg(not(windows))]
+    let _ = ctx;
     #[cfg(windows)]
     {
+        let window = _window;
         if let Err(error) = native::verify_guard(rt) {
             fail(app, &error);
             return false;
@@ -635,7 +652,7 @@ fn tick(app: &tauri::AppHandle) -> bool {
             }
             *rt.phase.lock() = Phase::Showing;
             let _ = window.unminimize();
-            crate::zterm::restore_window_state(&window);
+            crate::zterm::restore_window_state(&window, ctx);
             let _ = window.show();
         }
         let phase = *rt.phase.lock();
@@ -652,7 +669,7 @@ fn tick(app: &tauri::AppHandle) -> bool {
                 fail(app, "could not publish background release");
                 return false;
             }
-            let _ = app.emit("window-shown", json!({}));
+            ctx.sink.emit("window-shown", json!({}));
         } else if phase == Phase::Placed {
             if native::snapshot(rt, "placed")
                 .and_then(|status| write_status(rt, status))

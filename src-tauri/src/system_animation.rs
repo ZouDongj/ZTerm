@@ -9,10 +9,11 @@
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-#[cfg(windows)]
-use tauri::Emitter;
+use std::sync::Arc;
 #[cfg(windows)]
 use tokio::sync::Notify;
+
+use crate::event_sink::EventSink;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,7 +145,7 @@ fn should_check_on_message(message: u32, wparam: usize) -> bool {
 /// Instead, `watcher` updates an atomic state slot and signals one background
 /// Tokio task that emits asynchronously off the GUI thread.
 #[cfg(windows)]
-pub fn install(window: &tauri::WebviewWindow, app: &tauri::AppHandle) {
+pub fn install(window: &tauri::WebviewWindow, sink: Arc<dyn EventSink>) {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::RemoteDesktop::{
         WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
@@ -195,13 +196,14 @@ pub fn install(window: &tauri::WebviewWindow, app: &tauri::AppHandle) {
     );
 
     if !EMITTER_STARTED.swap(true, Ordering::AcqRel) {
-        let handle = app.clone();
         tauri::async_runtime::spawn(async move {
             loop {
                 EMIT_NOTIFY.notified().await;
                 let code = LAST_STATE.load(Ordering::Acquire);
                 if let Some(pref) = decode_preference(code) {
-                    let _ = handle.emit("system-animation-preference-changed", pref);
+                    if let Ok(payload) = serde_json::to_value(pref) {
+                        sink.emit("system-animation-preference-changed", payload);
+                    }
                 }
             }
         });
@@ -233,7 +235,7 @@ pub fn install(window: &tauri::WebviewWindow, app: &tauri::AppHandle) {
 }
 
 #[cfg(not(windows))]
-pub fn install(_window: &tauri::WebviewWindow, _app: &tauri::AppHandle) {}
+pub fn install(_window: &tauri::WebviewWindow, _sink: Arc<dyn EventSink>) {}
 
 #[cfg(test)]
 mod tests {
