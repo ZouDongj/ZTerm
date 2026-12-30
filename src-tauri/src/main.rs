@@ -123,6 +123,10 @@ async fn main() {
             let sink: Arc<dyn event_sink::EventSink> =
                 Arc::new(event_sink::TauriEventSink::new(app.handle().clone()));
             let ctx = app_context::AppContext::new(sink);
+            // Intentional process-lifetime Arc cycle:
+            // AppManager -> StateManager -> AppContext -> TauriEventSink -> AppHandle.
+            // Production exits via std::process::exit after explicit drain_config_writes(&ctx).
+            // Unit tests use acyclic RecordingEventSink so ConfigWriteQueue::drop joins cleanly.
             app.manage(ctx.clone());
             // Per-account data seed: release builds keep config in the current
             // account's Local AppData; a legacy release copy (<exe>/data) or

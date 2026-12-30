@@ -78,6 +78,8 @@ struct ConfigWriteQueue {
 impl Drop for ConfigWriteQueue {
     fn drop(&mut self) {
         // Close the channel so the worker exits after finishing queued work.
+        // Drop joins unconditionally (unlike bounded 3s drain()), so tests that
+        // block the worker must unblock it before dropping `queue`/`ctx`.
         drop(self.tx.take());
         if let Some(worker) = self.worker.take() {
             // Avoid self-join deadlock if the last Arc<AppContext> drops from
@@ -2144,6 +2146,8 @@ mod tests {
 
     #[test]
     fn data_dir_switch_uses_successful_current_read_over_stale_suppression() {
+        // set_data_dir_from no longer takes &AppContext, making suppression-flag
+        // interference impossible at compile time.
         let dir = config_test_dir("migration-current-success");
         let primary = dir.join("current/config.json");
         let anchor = dir.join("anchor/config.json");

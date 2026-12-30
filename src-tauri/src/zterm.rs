@@ -675,7 +675,7 @@ fn execution_auth_source(
 
 #[tauri::command]
 pub async fn prepare_execution(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     cred_state: State<'_, CredentialStore>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -706,7 +706,6 @@ pub async fn prepare_execution(
     .unwrap_or_else(|e| Err(format!("execution prepare task failed: {e}")));
     if let Err(ref error) = result {
         if kind == "local" {
-            let ctx = app.state::<Arc<AppContext>>().inner().clone();
             ctx.sink.emit(
                 "pty-created",
                 json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":error }),
@@ -717,7 +716,10 @@ pub async fn prepare_execution(
 }
 
 #[tauri::command]
-pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), String> {
+pub async fn cancel_execution(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<(), String> {
     let request = args.first().cloned().unwrap_or(json!({}));
     let owner = request
         .get("owner")
@@ -734,7 +736,6 @@ pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), St
         .unwrap_or_else(|e| Err(format!("execution cancel task failed: {e}")))?;
     if owner.starts_with("local:") {
         if let Some(request_id) = request_id {
-            let ctx = app.state::<Arc<AppContext>>().inner().clone();
             ctx.sink.emit("pty-created", json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":"启动已取消" }));
         }
     }
@@ -744,10 +745,12 @@ pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), St
 // ── Command: get_profiles (emit profiles event) ──
 
 #[tauri::command]
-pub async fn get_profiles(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_profiles(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let config = load_config_async(&ctx).await;
+    let config = load_config_async(ctx.inner()).await;
     let profiles = config.get("profiles").cloned().unwrap_or(json!([]));
     let ssh_profiles = config.get("sshProfiles").cloned().unwrap_or(json!([]));
     let last_tabs = config.get("lastTabs").cloned().unwrap_or(json!([]));
@@ -1202,11 +1205,10 @@ async fn run_local_writer<W: std::io::Write + Send + 'static>(
 
 #[tauri::command]
 pub async fn pty_create(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     let requested = args.into_iter().next().unwrap_or(json!({}));
     let execution = match crate::execution_trust::take_local(&requested) {
         Ok(execution) => execution,
@@ -1361,7 +1363,7 @@ pub async fn pty_create(
             }),
         )
     };
-    // Local backend ids come from a process-wide counter, so this insert cannot
+    // Local backend ids come from `ctx.counters`, so this insert cannot
     // replace a live session. Bind the return value and drop it outside the
     // guard anyway: teardown must never run under the shared lock.
     debug_assert!(replaced.is_none(), "local session ids are unique");
@@ -3137,14 +3139,13 @@ async fn finish_post_handshake_failure<H: russh::client::Handler + 'static>(
 
 #[tauri::command]
 pub async fn ssh_connect(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     cred_state: State<'_, CredentialStore>,
     decision_state: State<'_, KeyDecisionMap>,
     pending_state: State<'_, PendingMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     let params = args.into_iter().next().unwrap_or(json!({}));
     let requested_profile = params.get("profile").cloned().unwrap_or(json!({}));
     let expected_owner = format!(
@@ -4166,7 +4167,7 @@ fn cancel_pending_and_reject_hostkey(
 
 #[tauri::command]
 pub async fn ssh_disconnect(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     decision_state: State<'_, KeyDecisionMap>,
     pending_state: State<'_, PendingMap>,
@@ -4202,7 +4203,6 @@ pub async fn ssh_disconnect(
         announced,
     }) = close_plan
     {
-        let ctx = app.state::<Arc<AppContext>>().inner().clone();
         finish_user_closed_ssh_session(
             ctx.sink.as_ref(),
             &tab_id,
@@ -4533,7 +4533,7 @@ where
 
 #[tauri::command]
 pub async fn pty_destroy(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     decision_state: State<'_, KeyDecisionMap>,
     pending_state: State<'_, PendingMap>,
@@ -4581,7 +4581,6 @@ pub async fn pty_destroy(
             reason,
             announced,
         }) => {
-            let ctx = app.state::<Arc<AppContext>>().inner().clone();
             finish_user_closed_ssh_session(
                 ctx.sink.as_ref(),
                 &tab_id,
@@ -4601,13 +4600,15 @@ pub async fn pty_destroy(
 // ── Config persistence commands ──
 
 #[tauri::command]
-pub async fn save_last_tabs(app: AppHandle, args: Vec<Value>) -> Result<(), String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let job_ctx = Arc::clone(&ctx);
+pub async fn save_last_tabs(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<(), String> {
+    let job_ctx = ctx.inner().clone();
     let tabs = args.into_iter().next().unwrap_or(json!([]));
     // Runs every 15s carrying full scrollback payloads: keep the config read +
     // rewrite off the window UI thread on the FIFO writer queue.
-    enqueue_config_write(&ctx, move || {
+    enqueue_config_write(ctx.inner(), move || {
         let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             c.insert("lastTabs".into(), tabs);
@@ -4624,11 +4625,13 @@ fn apply_appearance(config: &mut Value, appearance: Value) {
 }
 
 #[tauri::command]
-pub async fn save_appearance(app: AppHandle, args: Vec<Value>) -> Result<(), String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let job_ctx = Arc::clone(&ctx);
+pub async fn save_appearance(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<(), String> {
+    let job_ctx = ctx.inner().clone();
     let appearance = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write(&ctx, move || {
+    enqueue_config_write(ctx.inner(), move || {
         let mut config = load_config(&job_ctx);
         apply_appearance(&mut config, appearance);
         save_config(&job_ctx, &config)
@@ -4640,15 +4643,14 @@ pub async fn save_appearance(app: AppHandle, args: Vec<Value>) -> Result<(), Str
 // state → show the window → tell it to play the startup animation. Renderer-initiated instead
 // of the main process's on_page_load, so the listener is guaranteed ready when the event fires — a lost event would leave the splash stuck on screen
 #[tauri::command]
-pub async fn renderer_ready(app: AppHandle) -> Result<(), String> {
+pub async fn renderer_ready(app: AppHandle, ctx: State<'_, Arc<AppContext>>) -> Result<(), String> {
     if crate::background_e2e::renderer_ready() {
         return Ok(());
     }
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
-    let ws = window_state_from_config(&load_config_async(&ctx).await);
+    let ws = window_state_from_config(&load_config_async(ctx.inner()).await);
     // If the main process's 5s fallback already showed the window (renderer-ready arrived late), only restore state; don't re-emit the fade-in
     let already_visible = window.is_visible().unwrap_or(false);
     apply_window_state(&window, ws);
@@ -4732,7 +4734,7 @@ pub fn window_minimize(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn window_maximize(app: AppHandle) -> Result<(), String> {
+pub fn window_maximize(app: AppHandle, ctx: State<'_, Arc<AppContext>>) -> Result<(), String> {
     crate::background_e2e::require_released()?;
     if let Some(w) = app.get_webview_window("main") {
         let maximized = w.is_maximized().unwrap_or(false);
@@ -4742,7 +4744,6 @@ pub fn window_maximize(app: AppHandle) -> Result<(), String> {
             let _ = w.maximize();
         }
         // Tell the renderer to update the icon
-        let ctx = app.state::<Arc<AppContext>>().inner().clone();
         ctx.sink
             .emit("window-state-changed", json!({ "maximized": !maximized }));
     }
@@ -4824,10 +4825,12 @@ pub fn reveal_window_for_prompt(app: AppHandle) -> Result<(), String> {
 // ── Quick Commands ──
 
 #[tauri::command]
-pub async fn get_quick_commands(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_quick_commands(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let config = load_config_async(&ctx).await;
+    let config = load_config_async(ctx.inner()).await;
     // Emit null when the quickCommands key is absent (first run — the renderer
     // seeds defaults) and the stored value otherwise, so an explicitly cleared
     // list ([]) is distinguishable from a never-saved one.
@@ -4837,11 +4840,13 @@ pub async fn get_quick_commands(app: AppHandle, args: Vec<Value>) -> Result<Valu
 }
 
 #[tauri::command]
-pub fn save_quick_commands(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let job_ctx = Arc::clone(&ctx);
+pub fn save_quick_commands(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let job_ctx = ctx.inner().clone();
     let commands = args.into_iter().next().unwrap_or(json!([]));
-    enqueue_config_write_detached(&ctx, "save-quick-commands", true, move || {
+    enqueue_config_write_detached(ctx.inner(), "save-quick-commands", true, move || {
         let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             c.insert("quickCommands".into(), commands);
@@ -4854,10 +4859,12 @@ pub fn save_quick_commands(app: AppHandle, args: Vec<Value>) -> Result<Value, St
 // ── Highlight Rules ──
 
 #[tauri::command]
-pub async fn get_highlight_rules(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_highlight_rules(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let config = load_config_async(&ctx).await;
+    let config = load_config_async(ctx.inner()).await;
     ctx.sink
         .emit("highlight-rules", highlight_rules_payload(&config));
     Ok(json!({ "ok": true }))
@@ -4882,11 +4889,13 @@ fn highlight_rules_payload(config: &Value) -> Value {
 }
 
 #[tauri::command]
-pub fn save_highlight_rules(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let job_ctx = Arc::clone(&ctx);
+pub fn save_highlight_rules(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let job_ctx = ctx.inner().clone();
     let params = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write_detached(&ctx, "save-highlight-rules", true, move || {
+    enqueue_config_write_detached(ctx.inner(), "save-highlight-rules", true, move || {
         let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             if let Some(rules) = params.get("rules") {
@@ -4909,11 +4918,13 @@ pub fn save_highlight_rules(app: AppHandle, args: Vec<Value>) -> Result<Value, S
 // ── Terminal Settings ──
 
 #[tauri::command]
-pub async fn save_terminal_settings(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let job_ctx = Arc::clone(&ctx);
+pub async fn save_terminal_settings(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let job_ctx = ctx.inner().clone();
     let settings = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write(&ctx, move || {
+    enqueue_config_write(ctx.inner(), move || {
         let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             c.insert("terminal".into(), settings);
@@ -4927,12 +4938,14 @@ pub async fn save_terminal_settings(app: AppHandle, args: Vec<Value>) -> Result<
 // ── SSH Profiles ──
 
 #[tauri::command]
-pub async fn save_ssh_profiles(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
+pub async fn save_ssh_profiles(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let profiles = params.get("sshProfiles").cloned().unwrap_or(json!([]));
     let dirs = account_dirs()?;
-    save_ssh_profiles_with_dirs(&ctx, dirs, profiles).await?;
+    save_ssh_profiles_with_dirs(ctx.inner(), dirs, profiles).await?;
     // The renderer listens for the ssh-profiles-saved event to refresh its UI
     ctx.sink.emit("ssh-profiles-saved", json!({}));
     Ok(json!({ "ok": true }))
@@ -4977,11 +4990,10 @@ fn save_ssh_profiles_in(
 // ── Shortcuts ──
 
 #[tauri::command]
-pub fn save_shortcuts(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let job_ctx = Arc::clone(&ctx);
+pub fn save_shortcuts(ctx: State<'_, Arc<AppContext>>, args: Vec<Value>) -> Result<Value, String> {
+    let job_ctx = ctx.inner().clone();
     let shortcuts = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write_detached(&ctx, "save-shortcuts", true, move || {
+    enqueue_config_write_detached(ctx.inner(), "save-shortcuts", true, move || {
         let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             c.insert("shortcuts".into(), shortcuts);
@@ -4994,15 +5006,17 @@ pub fn save_shortcuts(app: AppHandle, args: Vec<Value>) -> Result<Value, String>
 // ── Settings persistence (load at startup) ──
 
 #[tauri::command]
-pub async fn load_settings(app: AppHandle, args: Vec<Value>) -> Value {
+pub async fn load_settings(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let config = load_config_async(&ctx).await;
-    json!({
+    let config = load_config_async(ctx.inner()).await;
+    Ok(json!({
         "terminal": config.get("terminal").cloned().unwrap_or(json!({})),
         "appearance": config.get("appearance").cloned().unwrap_or(json!({})),
         "shortcuts": config.get("shortcuts").cloned().unwrap_or(json!({})),
-    })
+    }))
 }
 
 // ── Shell / Font / Info ──
@@ -5156,12 +5170,14 @@ pub async fn get_local_shells(args: Vec<Value>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn get_data_dir_info(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_data_dir_info(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     // Serialize through the FIFO config queue so anchor pointer reads never
     // race a concurrent set_data_dir or atomic config rename.
-    enqueue_config_write(&ctx, || {
+    enqueue_config_write(ctx.inner(), || {
         // Fails closed with a loud error when no account profile root resolves:
         // the renderer must never be handed a working-directory path.
         let dirs = account_dirs()?;
@@ -5180,8 +5196,10 @@ pub async fn get_data_dir_info(app: AppHandle, args: Vec<Value>) -> Result<Value
 }
 
 #[tauri::command]
-pub async fn set_data_dir(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
+pub async fn set_data_dir(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let dir = params
         .get("dir")
@@ -5194,7 +5212,7 @@ pub async fn set_data_dir(app: AppHandle, args: Vec<Value>) -> Result<Value, Str
         .get("force")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    enqueue_config_write(&ctx, move || {
+    enqueue_config_write(ctx.inner(), move || {
         let dirs = match account_dirs() {
             Ok(dirs) => dirs,
             Err(error) => {
@@ -5225,9 +5243,12 @@ pub fn get_about_info(args: Vec<Value>) -> Value {
 // ── Update check (GitHub Releases, check-only) ──
 
 #[tauri::command]
-pub async fn check_update(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn check_update(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
+    let ctx = ctx.inner().clone();
     tokio::task::spawn_blocking(move || {
         let proxy = update_proxy_choice(&ctx).map_err(|e| format!("update: {e}"))?;
         let http = WinHttpRelease { proxy };
@@ -5919,8 +5940,11 @@ where
 }
 
 #[tauri::command]
-pub async fn download_update(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
+pub async fn download_update(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let ctx = ctx.inner().clone();
     let params = args.into_iter().next().unwrap_or(json!({}));
     let want_tag = params
         .get("tag")
@@ -5975,16 +5999,16 @@ pub async fn download_update(app: AppHandle, args: Vec<Value>) -> Result<Value, 
 }
 
 #[tauri::command]
-pub fn update_download_state(app: AppHandle, args: Vec<Value>) -> Value {
+pub fn update_download_state(ctx: State<'_, Arc<AppContext>>, args: Vec<Value>) -> Value {
     let _ = args;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
-    let snapshot = ctx.update_dl.lock().snapshot_json();
-    snapshot
+    ctx.update_dl.lock().snapshot_json()
 }
 
 #[tauri::command]
-pub async fn apply_update(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
+pub async fn apply_update(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let dry_run = params
         .get("dry_run")
@@ -6030,7 +6054,7 @@ pub async fn apply_update(app: AppHandle, args: Vec<Value>) -> Result<Value, Str
     // Drain queued off-UI-thread config saves (bounded timeout) BEFORE
     // launching the installer so we never hold the verified handle while
     // waiting on slow disk I/O after the installer has already started.
-    let drain_ctx = Arc::clone(&ctx);
+    let drain_ctx = ctx.inner().clone();
     let _ = tokio::task::spawn_blocking(move || drain_config_writes(&drain_ctx)).await;
     // ShellExecuteExW with the "runas" verb blocks until the user answers the
     // UAC prompt — user-controlled and unbounded — so it must not run on the
@@ -6245,7 +6269,10 @@ fn enumerate_system_fonts() -> Vec<String> {
 // ── Credential management ──
 
 #[tauri::command]
-pub async fn encrypt_password(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn encrypt_password(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let plaintext = params
         .get("plaintext")
@@ -6260,7 +6287,6 @@ pub async fn encrypt_password(app: AppHandle, args: Vec<Value>) -> Result<Value,
     .map_err(|e| format!("Password encryption failed: {e}"))?
     .map_err(|e| format!("Password encryption failed: {e}"))?;
     // Emit the event (ssh.js's saveSSHEdit listens for it with once)
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     ctx.sink
         .emit("encrypt-password-result", json!({ "encrypted": encrypted }));
     // Also return the value so the invoke caller can read it directly
@@ -6329,11 +6355,10 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
 
 #[tauri::command]
 pub async fn register_credential(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     cred_state: State<'_, CredentialStore>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     let params = args.into_iter().next().unwrap_or(json!({}));
     let encrypted_pwd = params
         .get("encryptedPassword")
@@ -6465,8 +6490,10 @@ fn upgrade_ssh_profile_auth_in(
 }
 
 #[tauri::command]
-pub async fn upgrade_ssh_profile_auth(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
+pub async fn upgrade_ssh_profile_auth(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let profile_id = params
         .get("profileId")
@@ -6482,9 +6509,9 @@ pub async fn upgrade_ssh_profile_auth(app: AppHandle, args: Vec<Value>) -> Resul
         return Ok(json!({ "changed": false, "reason": "nothing-to-upgrade" }));
     }
     let dirs = account_dirs()?;
-    let job_ctx = Arc::clone(&ctx);
+    let job_ctx = ctx.inner().clone();
     // Disk IO and DPAPI off the async workers on the FIFO writer queue.
-    enqueue_config_write(&ctx, move || {
+    enqueue_config_write(ctx.inner(), move || {
         upgrade_ssh_profile_auth_in(
             &job_ctx,
             &dirs.config_path(),
@@ -6552,7 +6579,7 @@ async fn panel_readdir_op(
 
 #[tauri::command]
 pub async fn sftp_open(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6582,13 +6609,12 @@ pub async fn sftp_open(
         }
     })
     .await;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     panel_dir_read_outcome_json(ctx.sink.as_ref(), tab_id, outcome)
 }
 
 #[tauri::command]
 pub async fn sftp_readdir(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6603,13 +6629,12 @@ pub async fn sftp_readdir(
         panel_readdir_op(sftp, path.clone())
     })
     .await;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     panel_dir_read_outcome_json(ctx.sink.as_ref(), tab_id, outcome)
 }
 
 #[tauri::command]
 pub async fn sftp_mkdir(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6632,7 +6657,6 @@ pub async fn sftp_mkdir(
         async move { panel_mkdir_op(sftp, path).await }
     })
     .await;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     panel_mutation_outcome_json(ctx.sink.as_ref(), tab_id, outcome)
 }
 
@@ -6784,7 +6808,7 @@ async fn panel_remove_op(
 
 #[tauri::command]
 pub async fn sftp_rename(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6801,13 +6825,12 @@ pub async fn sftp_rename(
         async move { panel_rename_op(sftp, old_path, new_path).await }
     })
     .await;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     panel_mutation_outcome_json(ctx.sink.as_ref(), tab_id, outcome)
 }
 
 #[tauri::command]
 pub async fn sftp_remove(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6827,7 +6850,6 @@ pub async fn sftp_remove(
         async move { panel_remove_op(sftp, path, is_dir).await }
     })
     .await;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     panel_mutation_outcome_json(ctx.sink.as_ref(), tab_id, outcome)
 }
 
@@ -6864,7 +6886,7 @@ async fn cancel_sftp_transfers(cancels: &TransferCancels) {
 
 #[tauri::command]
 pub async fn sftp_download(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6922,7 +6944,6 @@ pub async fn sftp_download(
             Ok((file, metadata, tmp_local, local))
         }
     };
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     let (_sftp, init_result) =
         transfer_init_with_rebuild(ctx.sink.as_ref(), &state, tab_id, &registration, sftp, init)
             .await?;
@@ -7142,7 +7163,7 @@ async fn prepare_upload(
 
 #[tauri::command]
 pub async fn sftp_upload(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -7180,7 +7201,6 @@ pub async fn sftp_upload(
     // uploads of one destination cannot collide on it.
     let remote_backup = format!("{}.zterm-bak-{}", remote_path, transfer_id_num);
     // Clean up the cancel registry when init fails
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
     let (sftp, init_result) = transfer_init_with_rebuild(
         ctx.sink.as_ref(),
         &state,
@@ -7451,8 +7471,7 @@ pub fn begin_quit(ctx: &AppContext) -> Option<u64> {
 
 /// Abort the active attempt and invalidate every watchdog token issued so far.
 #[tauri::command]
-pub fn cancel_quit(app: AppHandle) {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
+pub fn cancel_quit(ctx: State<'_, Arc<AppContext>>) {
     cancel_quit_in(&mut ctx.quit_flow.lock());
 }
 
@@ -7462,8 +7481,8 @@ pub fn quit_force_exit_pending(ctx: &AppContext, generation: u64) -> bool {
 }
 
 #[tauri::command]
-pub async fn quit_ready(app: AppHandle) -> Value {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
+pub async fn quit_ready(ctx: State<'_, Arc<AppContext>>) -> Result<Value, String> {
+    let ctx = ctx.inner().clone();
     // Drain queued off-UI-thread config saves with a bounded timeout before
     // terminating so a hung disk cannot wedge quit after cancel-quit.
     let _ = tokio::task::spawn_blocking(move || drain_config_writes(&ctx)).await;
@@ -7490,8 +7509,11 @@ fn with_system_clipboard<T>(
 }
 
 #[tauri::command]
-pub async fn clipboard_write_text(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
+pub async fn clipboard_write_text(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let ctx = ctx.inner().clone();
     let params = args.into_iter().next().unwrap_or(json!({}));
     let text = params
         .get("text")
@@ -7507,9 +7529,12 @@ pub async fn clipboard_write_text(app: AppHandle, args: Vec<Value>) -> Result<Va
 }
 
 #[tauri::command]
-pub async fn clipboard_read_text(app: AppHandle, args: Vec<Value>) -> Result<String, String> {
+pub async fn clipboard_read_text(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<String, String> {
     let _ = args;
-    let ctx = app.state::<Arc<AppContext>>().inner().clone();
+    let ctx = ctx.inner().clone();
     tokio::task::spawn_blocking(move || with_system_clipboard(&ctx, |cb| cb.get_text()))
         .await
         .map_err(|e| format!("clipboard task failed: {e}"))?

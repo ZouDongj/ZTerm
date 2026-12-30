@@ -10,6 +10,13 @@ pub trait EventSink: Send + Sync {
 }
 
 /// Production event sink backed by a Tauri `AppHandle`.
+///
+/// When stored inside a Tauri-managed `AppContext`, this forms an intentional
+/// process-lifetime `Arc` cycle (`AppManager -> StateManager -> AppContext ->
+/// TauriEventSink -> AppHandle`). `emit` stays lock-free for the `pty-output`
+/// hot path; production exits via `std::process::exit` after explicit
+/// `drain_config_writes(&ctx)`. Unit tests use the acyclic `RecordingEventSink`,
+/// allowing `ConfigWriteQueue::drop` to join cleanly.
 pub struct TauriEventSink {
     app: tauri::AppHandle,
 }
