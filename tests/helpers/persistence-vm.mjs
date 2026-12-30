@@ -7,11 +7,13 @@
 //
 // - loadPersistenceVm: loads the REAL state/settings/shortcuts/main scripts
 //   (plus real utils/split-layout/tab-serialize/restore-content/update-utils
-//   and sftp-transfer-guard) in exact src/renderer.html script order.
+//   and sftp-transfer-guard) in exact src/renderer.html script order; pass
+//   includeTerminal: true to also load full terminal.js before settings-dropdown.js.
 // - loadRendererPersistenceVm: starts from renderer-vm.mjs (which loads
 //   tabs.js, terminal.js, ipc.js, etc.) and then loads tab-serialize.js,
 //   restore-content.js, and main.js on top so migration + saveConfig paths run
-//   on real production code without slicing.
+//   on real production code without slicing; pass includeUnicodeWidth: true to
+//   also load unicode-width.js and mirror __unicodeWidth onto ctx.window.
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -436,6 +438,7 @@ export function loadPersistenceVm({
     closingTabs = new Set(),
     restored = true,
     inputs = {},
+    includeTerminal = false,
 } = {}) {
     const tq = new TimerQueue();
     const intervals = new Map();
@@ -615,6 +618,9 @@ export function loadPersistenceVm({
 
     vm.createContext(ctx);
     for (const file of PERSISTENCE_SCRIPTS) {
+        if (includeTerminal && file === 'settings-dropdown.js') {
+            vm.runInContext(readRenderer('terminal.js'), ctx, { filename: 'terminal.js' });
+        }
         vm.runInContext(readRenderer(file), ctx, { filename: file });
     }
     calls.length = 0;
@@ -709,9 +715,10 @@ export function loadPersistenceVm({
 }
 
 // Load the full renderer VM via renderer-vm.mjs (tabs.js, terminal.js, ipc.js,
-// etc.) followed by real tab-serialize.js, restore-content.js, and main.js.
-export function loadRendererPersistenceVm(options = {}) {
-    const ctx = loadVm(options);
+// etc.) followed by real tab-serialize.js, restore-content.js, optionally
+// unicode-width.js (when includeUnicodeWidth is true), and main.js.
+export function loadRendererPersistenceVm({ includeUnicodeWidth = false, ...vmOptions } = {}) {
+    const ctx = loadVm(vmOptions);
     const intervals = new Map();
     let intervalSeq = 0;
 
@@ -737,9 +744,17 @@ export function loadRendererPersistenceVm(options = {}) {
 
     // Remove the empty saveConfig stub from renderer-vm.mjs so main.js installs
     // the real production saveConfig, resetSaveConfigCache, and _handleBeforeQuit.
+    // Only load unicode-width.js when opted in (RealTerm callers omit term.unicode,
+    // which would emit a missing-API warning). Mirror __unicodeWidth onto
+    // ctx.window because renderer-vm.mjs keeps ctx.window separate from globalThis.
     delete ctx.saveConfig;
-    for (const file of ['tab-serialize.js', 'restore-content.js', 'main.js']) {
+    for (const file of ['tab-serialize.js', 'restore-content.js']) {
         vm.runInContext(readRenderer(file), ctx, { filename: file });
     }
+    if (includeUnicodeWidth) {
+        vm.runInContext(readRenderer('unicode-width.js'), ctx, { filename: 'unicode-width.js' });
+        ctx.window.__unicodeWidth = ctx.__unicodeWidth;
+    }
+    vm.runInContext(readRenderer('main.js'), ctx, { filename: 'main.js' });
     return ctx;
 }

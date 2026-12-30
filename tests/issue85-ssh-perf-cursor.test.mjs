@@ -416,15 +416,13 @@ test('pty-output skips _contentBuffer capture when restoreLocalContent is off an
   assert.match(tab._contentBuffer, /BACK TO NORMAL/);
 
   // Toggling restoreLocalContent off via saveTerminal clears retained _contentBuffer.
-  const settingsSrc = source('settings.js');
-  const saveTermMatch = settingsSrc.match(/function saveTerminal\(\) \{[\s\S]*?\n\}/);
-  assert.ok(saveTermMatch, 'saveTerminal found in settings.js');
   ctx.getToggle = id => id !== 'toggle-restore-local';
-  ctx.persistSettings = () => Promise.resolve();
   ctx.TabManager.profiles = [];
-  ctx._normalizeWordSeparators = v => v || '';
   ctx.document.getElementById = () => null;
-  vm.runInContext(saveTermMatch[0], ctx);
+  ctx.ipcRenderer.invoke = (cmd) => (cmd.startsWith('save-') ? Promise.resolve() : new Promise(() => {}));
+  vm.runInContext(source('color-utils.js'), ctx, { filename: 'color-utils.js' });
+  vm.runInContext(source('settings-dropdown.js'), ctx, { filename: 'settings-dropdown.js' });
+  vm.runInContext(source('settings.js'), ctx, { filename: 'settings.js' });
   ctx.saveTerminal();
   assert.equal(tab._contentBuffer, '', 'turning off restoreLocalContent must clear retained _contentBuffer');
 });

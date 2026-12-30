@@ -16,6 +16,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { loadVm } from './helpers/renderer-vm.mjs';
+import { loadPersistenceVm } from './helpers/persistence-vm.mjs';
 import { listRepoFiles } from './helpers/repo-files.mjs';
 import { loadSftpVm } from './helpers/sftp-vm.mjs';
 
@@ -914,36 +915,20 @@ test('Fix 5: pty-exit cleans up pane.connected, _sessionFailed, header dot, and 
 // ── Fix 6: _handleBeforeQuit awaits persistSettings._pending ─────────────────
 
 function buildQuitSettingsFixture(invokeImpl) {
-    const main = readSrc('src/renderer/main.js');
-    const settings = readSrc('src/renderer/settings.js');
-    const save = main.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)?.[0];
-    const reveal = main.match(/async function _revealWindowForPrompt\(\) \{[\s\S]*?\n\}/)?.[0];
-    const beforeQuit = main.match(/async function _handleBeforeQuit\(\) \{[\s\S]*?\n\}/)?.[0];
-    const persist = settings.match(/function persistSettings\(\) \{[\s\S]*?\n\}/)?.[0];
-    assert.ok(save && reveal && beforeQuit && persist, 'extracted production quit & persistSettings functions');
-
-    const calls = [];
-    const sent = [];
-    const toasts = [];
-    const confirmations = [];
-    const errors = [];
-    const ctx = vm.createContext({
-        console: { error: (...a) => errors.push(a) },
-        TabManager: { _restored: true, tabs: [{ id: 't1', type: 'local', name: 'Shell' }] },
-        _settingsConfig: { scrollback: 10000, fontSize: 16 },
-        serializeSplitNode: () => { throw new Error('unexpected split'); },
-        ipcRenderer: {
-            invoke: (cmd, payload) => {
-                calls.push({ cmd, payload });
-                return invokeImpl(cmd, payload);
-            },
-            send: (cmd, payload) => sent.push({ cmd, payload }),
-        },
-        showToast: (msg, isError) => toasts.push({ msg: String(msg), isError: !!isError }),
-        showConfirm: (msg, onOk, okText) => confirmations.push({ msg, onOk, okText }),
+    const f = loadPersistenceVm({
+        invoke: invokeImpl,
+        initialSettings: { scrollback: 10000, fontSize: 16 },
+        tabs: [{ id: 't1', type: 'local', name: 'Shell' }],
+        restored: true,
     });
-    vm.runInContext(`${save}\n${reveal}\n${beforeQuit}\n${persist}`, ctx);
-    return { ctx, calls, sent, toasts, confirmations, errors };
+    return {
+        ctx: f.context,
+        get calls() { return f.calls.map(c => ({ cmd: c.command, payload: c.payload })); },
+        get sent() { return f.sent.map(s => ({ cmd: s.command, payload: s.payload })); },
+        toasts: f.toasts,
+        confirmations: f.confirmations,
+        errors: f.errors,
+    };
 }
 
 test('Fix 6: _handleBeforeQuit drains in-flight and chained persistSettings._pending before saving tabs and quitting', async () => {

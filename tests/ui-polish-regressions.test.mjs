@@ -8,9 +8,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { loadSshVm } from './helpers/manager-vm.mjs';
+import { loadPersistenceVm } from './helpers/persistence-vm.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -19,10 +19,8 @@ const require = createRequire(import.meta.url);
 
 const css = read('src/renderer/app.css');
 const html = read('src/renderer.html');
-const shortcutsSrc = read('src/renderer/shortcuts.js');
 const settingsSrc = read('src/renderer/settings.js');
 const mainSrc = read('src/renderer/main.js');
-const splitSrc = read('src/renderer/split.js');
 const terminalSrc = read('src/renderer/terminal.js');
 const utilsSrc = read('src/renderer/utils.js');
 const e2eCheckSrc = read('scripts/e2e-check.mjs');
@@ -146,53 +144,19 @@ test('ss-row and v3-item restore the unified 3px left accent bar for hover and s
 });
 
 test('applyNoAnimationsClass and saveAppearance mirror no-animations onto both .window and document.body', () => {
-    const applyNoAnimFn = utilsSrc.match(/function applyNoAnimationsClass\([\s\S]*?\n\}/)?.[0];
-    const saveAppFn = settingsSrc.match(/function saveAppearance\(\) \{[\s\S]*?\n\}/)?.[0];
-    const getToggleFn = splitSrc.match(/function getToggle\([\s\S]*?\n\}/)?.[0];
-    assert.ok(applyNoAnimFn && saveAppFn && getToggleFn, 'applyNoAnimationsClass, saveAppearance, and getToggle found');
-
-    const mkClassList = () => {
-        const set = new Set();
-        return {
-            toggle(name, force) {
-                const next = force === undefined ? !set.has(name) : !!force;
-                if (next) set.add(name);
-                else set.delete(name);
-                return next;
-            },
-            contains(name) { return set.has(name); },
-        };
-    };
-    const winEl = { classList: mkClassList() };
-    const bodyEl = { classList: mkClassList() };
-    const animToggle = { classList: mkClassList() };
-
-    const ctx = {
-        _settingsConfig: { fontFamily: 'monospace', lineHeight: 1.125, accentColor: '#61afef' },
-        TabManager: { tabs: [], render() {} },
-        document: {
-            body: bodyEl,
-            querySelector: (sel) => (sel === '.window' ? winEl : null),
-            getElementById: (id) => {
-                if (id === 'toggle-animations') return animToggle;
-                if (id === 'set-line-height') return { value: '1.125' };
-                if (id === 'set-accent') return { value: '#61afef' };
-                return null;
-            },
+    const f = loadPersistenceVm({
+        initialSettings: { fontFamily: 'monospace', lineHeight: 1.125, accentColor: '#61afef' },
+        inputs: {
+            'set-line-height': '1.125',
+            'set-accent': '#61afef',
         },
-        _fontSelectValue: (_id, fb) => fb || '',
-        _clampFontWeight: (v, d) => v || d,
-        _normalizeFontFamily: (f) => f || '',
-        updateAccentDot() {},
-        persistSettings() { return Promise.resolve(); },
-        applyUiFont() {},
-        _updateNfMonoHint() {},
-        applyChromeFlags() {},
-        applyTerminalScheme() {},
-        showToast() {},
-    };
-    vm.createContext(ctx);
-    vm.runInContext(`${applyNoAnimFn}\n${getToggleFn}\n${saveAppFn}`, ctx);
+    });
+    const ctx = f.context;
+    const winEl = f.elements.windowEl;
+    const bodyEl = f.doc.body;
+    const animToggle = f.doc.createElement('div');
+    animToggle.id = 'toggle-animations';
+    f.elements.settingsPane.appendChild(animToggle);
 
     // Direct applyNoAnimationsClass behavior: false adds, true / undefined remove, explicit doc overrides global document.
     ctx.applyNoAnimationsClass(false);
@@ -206,6 +170,18 @@ test('applyNoAnimationsClass and saveAppearance mirror no-animations onto both .
     assert.equal(winEl.classList.contains('no-animations'), false);
     assert.equal(bodyEl.classList.contains('no-animations'), false);
 
+    const mkClassList = () => {
+        const set = new Set();
+        return {
+            toggle(name, force) {
+                const next = force === undefined ? !set.has(name) : !!force;
+                if (next) set.add(name);
+                else set.delete(name);
+                return next;
+            },
+            contains(name) { return set.has(name); },
+        };
+    };
     const otherWin = { classList: mkClassList() };
     const otherBody = { classList: mkClassList() };
     const otherDoc = { body: otherBody, querySelector: (sel) => (sel === '.window' ? otherWin : null) };
@@ -228,6 +204,11 @@ test('applyNoAnimationsClass and saveAppearance mirror no-animations onto both .
     assert.equal(bodyEl.classList.contains('no-animations'), false);
 
     // Missing document.body or minimal { style: {} } body stays safe for VM harnesses.
+    // Match the isolated applyNoAnimationsClass contract (state.js applyChromeFlags
+    // touches document.body.classList and settings.js applyUiFont touches
+    // document.body.style unconditionally).
+    ctx.applyChromeFlags = () => {};
+    ctx.applyUiFont = () => {};
     ctx.document.body = { style: {} };
     assert.doesNotThrow(() => ctx.saveAppearance());
     ctx.document.body = null;
@@ -380,23 +361,18 @@ test('openSSHTemplatePicker resets scrollTop and syncs selection after openOverl
 // ── 4. About info formatting & rich-text copy stub cleanup ──
 
 test('loadAboutInfo formats Tauri backend metadata without duplicate prefixes or legacy Electron/node-pty labels', async () => {
-    const fnMatch = shortcutsSrc.match(/async function loadAboutInfo\(\) \{[\s\S]*?\n\}/);
-    assert.ok(fnMatch, 'loadAboutInfo found in shortcuts.js');
-
     const runWithPayload = async (payload) => {
-        const nodes = Object.fromEntries(
-            ['about-ver', 'about-fw', 'about-engine', 'about-ssh'].map(id => [id, { textContent: '', style: {} }]),
-        );
-        const ctx = {
-            window: {},
-            document: { getElementById: (id) => nodes[id] || null },
-            ipcRenderer: { invoke: async (ch) => (ch === 'get-about-info' ? payload : null) },
-            _stopUpdatePoll() {},
-            _syncUpdateCardFromState() {},
-        };
-        vm.createContext(ctx);
-        vm.runInContext(fnMatch[0], ctx, { filename: 'shortcuts.js (loadAboutInfo)' });
-        await ctx.loadAboutInfo();
+        const f = loadPersistenceVm({
+            invoke: async (ch) => (ch === 'get-about-info' ? payload : null),
+        });
+        const ids = ['about-ver', 'about-fw', 'about-engine', 'about-ssh'];
+        const nodes = Object.fromEntries(ids.map(id => {
+            const el = f.doc.createElement('span');
+            el.id = id;
+            f.elements.settingsPane.appendChild(el);
+            return [id, el];
+        }));
+        await f.context.loadAboutInfo();
         return Object.fromEntries(Object.entries(nodes).map(([k, v]) => [k, v.textContent]));
     };
 
@@ -427,63 +403,39 @@ test('rich-text copy stub is removed from UI/utils while legacy configs remain n
     assert.ok(!utilsSrc.includes('function _ansiToHtml'), 'unused _ansiToHtml stub removed from utils.js');
     assert.ok(!terminalSrc.includes('_ansiToHtml'), 'terminal.js selection auto-copy no longer invokes _ansiToHtml stub');
 
-    // Run real loadSettingsIntoForm, saveTerminal, and getToggle/setToggle with a
-    // legacy config containing richTextCopy: true and no #toggle-richtext node.
-    const loadFn = settingsSrc.match(/function loadSettingsIntoForm\(\) \{[\s\S]*?\n\}/)?.[0];
-    const saveFn = settingsSrc.match(/function saveTerminal\(\) \{[\s\S]*?\n\}/)?.[0];
-    const setToggleFn = splitSrc.match(/function setToggle\([\s\S]*?\n\}/)?.[0];
-    const getToggleFn = splitSrc.match(/function getToggle\([\s\S]*?\n\}/)?.[0];
-    assert.ok(loadFn && saveFn && setToggleFn && getToggleFn, 'settings/toggle helpers found');
-
-    const elements = new Map();
-    const mkInput = (value = '') => ({ value, style: {}, innerHTML: '', appendChild() {} });
-    const mkToggle = (on = false) => {
-        const cls = new Set(on ? ['on'] : []);
-        return {
-            classList: {
-                toggle(name, force) {
-                    const next = force === undefined ? !cls.has(name) : !!force;
-                    if (next) cls.add(name);
-                    else cls.delete(name);
-                    return next;
-                },
-                contains(name) { return cls.has(name); },
-            },
-        };
+    // Run full persistence stack (real loadSettingsIntoForm, saveTerminal, and
+    // getToggle/setToggle) with a legacy config containing richTextCopy: true
+    // and no #toggle-richtext node.
+    const f = loadPersistenceVm({
+        initialSettings: { richTextCopy: true, scrollback: 10000 },
+        inputs: {
+            'set-cursor': 'bar',
+            'set-scrollback': '10000',
+            'set-bell': 'off',
+            'set-blink': 'on',
+            'set-word-separators': '',
+        },
+    });
+    const ctx = f.context;
+    const addToggle = (id, on) => {
+        const el = f.doc.createElement('div');
+        el.id = id;
+        if (on) el.classList.add('on');
+        f.elements.settingsPane.appendChild(el);
     };
-    elements.set('set-cursor', mkInput('bar'));
-    elements.set('set-scrollback', mkInput('10000'));
-    elements.set('set-bell', mkInput('off'));
-    elements.set('set-blink', mkInput('on'));
-    elements.set('set-word-separators', mkInput(''));
-    elements.set('toggle-autocopy', mkToggle(true));
-    elements.set('toggle-rightclick', mkToggle(true));
-    elements.set('toggle-smartcopy', mkToggle(true));
-    elements.set('toggle-osc52', mkToggle(true));
-    elements.set('toggle-restore-local', mkToggle(false));
+    addToggle('toggle-autocopy', true);
+    addToggle('toggle-rightclick', true);
+    addToggle('toggle-smartcopy', true);
+    addToggle('toggle-osc52', true);
+    addToggle('toggle-restore-local', false);
     // Deliberately absent: 'toggle-richtext'
 
     let persisted = 0;
-    const ctx = {
-        _settingsConfig: { richTextCopy: true, scrollback: 10000 },
-        TabManager: { profiles: [], tabs: [] },
-        document: {
-            getElementById: (id) => elements.get(id) || null,
-            createElement: () => ({ value: '', textContent: '', className: '', appendChild() {} }),
-        },
-        _normalizeWordSeparators: (v) => String(v || ''),
-        getDefaultLocalProfile: () => ({ id: 'powershell' }),
-        populateTerminalSchemeSelect() {},
-        updateAccentDot() {},
-        renderAccentSwatches() {},
-        populateFontList() {},
-        convertSelects() {},
-        setTimeout() {},
-        showToast() {},
-        persistSettings() { persisted++; return Promise.resolve(); },
+    const realPersistSettings = ctx.persistSettings;
+    ctx.persistSettings = () => {
+        persisted++;
+        return realPersistSettings();
     };
-    vm.createContext(ctx);
-    vm.runInContext(`${setToggleFn}\n${getToggleFn}\n${loadFn}\n${saveFn}`, ctx);
 
     // Confirm getToggle's missing-element default really is true (the trap saveTerminal guards against).
     assert.equal(ctx.getToggle('toggle-richtext'), true);

@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import nodeVm from 'node:vm';
 import { loadVm } from './helpers/renderer-vm.mjs';
+import { loadRendererPersistenceVm } from './helpers/persistence-vm.mjs';
 import { loadSftpVm } from './helpers/sftp-vm.mjs';
 
 const require = createRequire(import.meta.url);
@@ -18,14 +19,7 @@ const { getAllPanes } = require('../src/renderer/split-layout.js');
 
 const utilsSrc = readFileSync(new URL('../src/renderer/utils.js', import.meta.url), 'utf8');
 const modalManagerSrc = readFileSync(new URL('../src/renderer/modal-manager.js', import.meta.url), 'utf8');
-const mainSrc = readFileSync(new URL('../src/renderer/main.js', import.meta.url), 'utf8');
 const rendererHtml = readFileSync(new URL('../src/renderer.html', import.meta.url), 'utf8');
-
-const saveConfigSrc = mainSrc.match(/function saveConfig\(\) \{[\s\S]*?\n\}/)?.[0];
-const revealWindowSrc = mainSrc.match(/async function _revealWindowForPrompt\(\) \{[\s\S]*?\n\}/)?.[0];
-const handleBeforeQuitSrc = mainSrc.match(/async function _handleBeforeQuit\(\) \{[\s\S]*?\n\}/)?.[0];
-assert.ok(saveConfigSrc && revealWindowSrc && handleBeforeQuitSrc,
-    'production saveConfig, _revealWindowForPrompt, and _handleBeforeQuit extracted from main.js');
 
 const SUBSYSTEM_REJECTED = 'SFTP subsystem not enabled on the server: the server rejected the "sftp" subsystem request';
 
@@ -578,7 +572,7 @@ test('reconnectTab fallback works cleanly when SFTP is absent (minimal renderer 
 // ── 6. _handleBeforeQuit (window close / app quit + watchdog disarmament) ───
 
 function buildQuitFixture({ invoke } = {}) {
-    const ctx = loadVm();
+    const ctx = loadRendererPersistenceVm();
     const ui = installRealShowConfirm(ctx);
     const calls = [];
     const errors = [];
@@ -593,7 +587,6 @@ function buildQuitFixture({ invoke } = {}) {
         calls.push({ cmd, payload });
         return invoke ? invoke(cmd, payload) : Promise.resolve();
     };
-    nodeVm.runInContext(`${saveConfigSrc}\n${revealWindowSrc}\n${handleBeforeQuitSrc}`, ctx, { filename: 'main-quit.js' });
     return {
         ctx, ui, calls, errors, toasts,
         sentCommands: () => ctx.__sends.map(s => s.cmd),
