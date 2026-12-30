@@ -4,12 +4,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account_dirs;
+mod app_context;
 mod background_e2e;
 mod config_atomic;
 mod config_seed;
 mod config_store;
 mod credential_crypto;
 mod cwd_parser;
+mod event_sink;
 mod execution_trust;
 mod explorer_policy;
 #[cfg(test)]
@@ -30,7 +32,7 @@ mod zterm;
 
 use serde_json::json;
 use std::sync::Arc;
-use tauri::Emitter;
+use tauri::Manager;
 
 /// Last-resort cap on the graceful-quit wait. Shutdown is completion-driven:
 /// the renderer answers app-before-quit with quit-ready as soon as its final
@@ -118,13 +120,21 @@ async fn main() {
         ])
         .setup(|app| {
             background_e2e::configure().map_err(std::io::Error::other)?;
-            // Register the global AppHandle (used to emit events such as config-corrupted)
-            zterm::init_app_handle(app.handle());
+            let sink: Arc<dyn event_sink::EventSink> =
+                Arc::new(event_sink::TauriEventSink::new(app.handle().clone()));
+            let ctx = app_context::AppContext::new(sink);
+            // Intentional process-lifetime Arc cycle:
+            // AppManager -> StateManager -> AppContext -> TauriEventSink -> AppHandle.
+            // quit_ready and apply_update explicitly call drain_config_writes(&ctx)
+            // before std::process::exit(0), whereas the 15s close watchdog exits
+            // directly without draining.
+            // Unit tests use acyclic RecordingEventSink so ConfigWriteQueue::drop joins cleanly.
+            app.manage(ctx.clone());
             // Per-account data seed: release builds keep config in the current
             // account's Local AppData; a legacy release copy (<exe>/data) or
             // the anchor mirror seeds that dir once, retrying on the next
             // launch when the publish fails (saves stay suppressed meanwhile).
-            zterm::migrate_legacy_config();
+            zterm::migrate_legacy_config(&ctx);
             // Create the main window manually (tauri.conf.json's windows list is empty):
             // enable_clipboard_access makes wry register a WebView2 PermissionRequested
             // handler that auto-allows CLIPBOARD_READ — otherwise every
@@ -179,12 +189,13 @@ async fn main() {
             .devtools(cfg!(debug_assertions))
             .build()?;
 
-            background_e2e::install(&window, app.handle()).map_err(std::io::Error::other)?;
+            background_e2e::install(&window, app.handle(), ctx.clone())
+                .map_err(std::io::Error::other)?;
 
             #[cfg(windows)]
             apply_browser_ui_policy(&window);
 
-            system_animation::install(&window, app.handle());
+            system_animation::install(&window, Arc::clone(&ctx.sink));
 
             // Window-state restore + show live in the renderer_ready command: the
             // renderer asks the main process to show the window only after it has
@@ -196,7 +207,7 @@ async fn main() {
                 }
             }
             // On close, notify the renderer to save state; also save the window state (position/size/maximized)
-            let handle = app.handle().clone();
+            let ctx_for_events = Arc::clone(&ctx);
             let win_for_state = window.clone();
             // Quit attempts are generation-based (zterm::begin_quit): later close
             // requests (repeated Alt+F4) only re-prevent while an attempt is
@@ -220,13 +231,16 @@ async fn main() {
                         // Closing while minimized must keep the last valid state (see minimized_at_close)
                         if !minimized_at_close(win_for_state.is_minimized().unwrap_or(false), x, y)
                         {
-                            zterm::save_window_state(&zterm::WindowState {
-                                x,
-                                y,
-                                width,
-                                height,
-                                maximized,
-                            });
+                            zterm::save_window_state(
+                                &ctx_for_events,
+                                &zterm::WindowState {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                    maximized,
+                                },
+                            );
                         }
                     }
                     // Hold the window open until the renderer's final save hits
@@ -239,8 +253,9 @@ async fn main() {
                     // is hung or already gone, the timer force-exits so the
                     // window can never become unclosable.
                     api.prevent_close();
-                    if let Some(generation) = zterm::begin_quit() {
-                        let _ = handle.emit("app-before-quit", json!({}));
+                    if let Some(generation) = zterm::begin_quit(&ctx_for_events) {
+                        ctx_for_events.sink.emit("app-before-quit", json!({}));
+                        let ctx_watchdog = Arc::clone(&ctx_for_events);
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_secs(
                                 QUIT_FORCE_EXIT_SECS,
@@ -248,7 +263,7 @@ async fn main() {
                             // Exit only while this attempt is still active: a
                             // cancelled save or a retry invalidates the token,
                             // so a stale watchdog cannot kill the process.
-                            if zterm::quit_force_exit_pending(generation) {
+                            if zterm::quit_force_exit_pending(&ctx_watchdog, generation) {
                                 std::process::exit(0);
                             }
                         });
@@ -259,7 +274,7 @@ async fn main() {
             // window stays hidden forever — if still invisible after 5s, force-show and re-emit
             // window-shown (normally is_visible is already true here, so this skips; no double fade-in)
             let win_fallback = window.clone();
-            let app_fallback = app.handle().clone();
+            let ctx_fallback = Arc::clone(&ctx);
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 if background_e2e::enabled() {
@@ -268,7 +283,7 @@ async fn main() {
                 match win_fallback.is_visible() {
                     Ok(false) | Err(_) => {
                         let _ = win_fallback.show();
-                        let _ = app_fallback.emit("window-shown", json!({}));
+                        ctx_fallback.sink.emit("window-shown", json!({}));
                     }
                     Ok(true) => {}
                 }

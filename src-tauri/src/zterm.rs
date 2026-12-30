@@ -9,8 +9,11 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use tokio::sync::{mpsc, oneshot};
+
+use crate::app_context::AppContext;
+use crate::event_sink::EventSink;
 
 #[cfg(test)]
 use crate::cwd_parser::parse_osc7_cwd;
@@ -36,20 +39,15 @@ use crate::url_policy::validate_then_dispatch;
 use crate::account_dirs::{account_dirs, anchor_data_dir_pointer, AccountDirs};
 #[cfg(test)]
 use crate::account_dirs::{account_dirs_from, config_test_dir};
+#[cfg(test)]
+use crate::config_store::sanitize_config;
 use crate::config_store::{
     drain_config_writes, enqueue_config_write, enqueue_config_write_detached, load_config,
     load_config_async, load_config_blocking, load_config_from, load_config_from_with_source,
     load_window_state, save_config, save_config_to, set_data_dir_from_anchor,
     window_state_from_config,
 };
-pub use crate::config_store::{
-    init_app_handle, migrate_legacy_config, save_window_state, WindowState,
-};
-#[cfg(test)]
-use crate::config_store::{
-    sanitize_config, CONFIG_PERSIST_SUPPRESSED, CONFIG_SEED_PENDING, CONFIG_WRITE_LOCK,
-    CORRUPT_TEST_LOCK,
-};
+pub use crate::config_store::{migrate_legacy_config, save_window_state, WindowState};
 use crate::credential_crypto::{base64_encode_bytes, decrypt_password_value, dpapi_encrypt};
 pub use crate::known_hosts::HostKeyDecision;
 use crate::known_hosts::{known_hosts_path, verify_server_host_key};
@@ -291,7 +289,7 @@ pub struct SshHandler {
     /// before the FRONTEND processed the claim — the token lets the renderer
     /// correlate the dialog with the right attempt regardless of order.
     pub attempt: String,
-    pub app: AppHandle,
+    pub sink: Arc<dyn EventSink>,
     pub decisions: Arc<Mutex<HashMap<String, oneshot::Sender<HostKeyDecision>>>>,
     pub disconnect_reason: Arc<Mutex<Option<String>>>,
     /// Set while a host-key-mismatch dialog is awaiting the user's decision:
@@ -420,7 +418,7 @@ fn disconnect_event_payload(
 /// disconnect reason when one is recorded. The reader task passes the renderer
 /// id and the reader path; the command paths only know the tab id.
 fn emit_ssh_disconnected(
-    app: &AppHandle,
+    sink: &dyn EventSink,
     tab_id: &str,
     renderer_id: Option<&str>,
     path: Option<&str>,
@@ -428,7 +426,7 @@ fn emit_ssh_disconnected(
     announced: &AtomicBool,
 ) {
     if let Some(payload) = disconnect_event_payload(tab_id, renderer_id, path, reason, announced) {
-        let _ = app.emit("ssh-disconnected", payload);
+        sink.emit("ssh-disconnected", payload);
     }
 }
 
@@ -578,7 +576,7 @@ impl russh::client::Handler for SshHandler {
         let port = self.port;
         let tab_id = self.tab_id.clone();
         let attempt = self.attempt.clone();
-        let app = self.app.clone();
+        let sink = Arc::clone(&self.sink);
         let decisions = Arc::clone(&self.decisions);
         let user_waiting = Arc::clone(&self.user_waiting);
         let new_algorithm = algorithm.clone();
@@ -593,7 +591,7 @@ impl russh::client::Handler for SshHandler {
             move |old_algorithm, old_fingerprint| async move {
                 // Fingerprint changed, possible MITM: suspend the connection until the user decides (parity with the Electron version's onHostKey)
                 let guard = KeyDecisionGuard::register(decisions, tab_id.clone(), user_waiting);
-                let _ = app.emit(
+                sink.emit(
                     "ssh-hostkey-mismatch",
                     json!({
                         "tabId": tab_id,
@@ -636,7 +634,7 @@ impl russh::client::Handler for SshHandler {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let _ = self.app.emit(
+        self.sink.emit(
             "ssh-disconnect-reason",
             json!({ "tabId": self.tab_id, "kind": kind, "reason": text, "at": at_ms }),
         );
@@ -677,7 +675,7 @@ fn execution_auth_source(
 
 #[tauri::command]
 pub async fn prepare_execution(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     cred_state: State<'_, CredentialStore>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -708,7 +706,7 @@ pub async fn prepare_execution(
     .unwrap_or_else(|e| Err(format!("execution prepare task failed: {e}")));
     if let Err(ref error) = result {
         if kind == "local" {
-            let _ = app.emit(
+            ctx.sink.emit(
                 "pty-created",
                 json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":error }),
             );
@@ -718,7 +716,10 @@ pub async fn prepare_execution(
 }
 
 #[tauri::command]
-pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), String> {
+pub async fn cancel_execution(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<(), String> {
     let request = args.first().cloned().unwrap_or(json!({}));
     let owner = request
         .get("owner")
@@ -735,7 +736,7 @@ pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), St
         .unwrap_or_else(|e| Err(format!("execution cancel task failed: {e}")))?;
     if owner.starts_with("local:") {
         if let Some(request_id) = request_id {
-            let _ = app.emit("pty-created", json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":"启动已取消" }));
+            ctx.sink.emit("pty-created", json!({ "tabId":"", "requestId":request_id, "executionOwner":owner, "spawnError":"启动已取消" }));
         }
     }
     Ok(())
@@ -744,13 +745,16 @@ pub async fn cancel_execution(app: AppHandle, args: Vec<Value>) -> Result<(), St
 // ── Command: get_profiles (emit profiles event) ──
 
 #[tauri::command]
-pub async fn get_profiles(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_profiles(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    let config = load_config_async().await;
+    let config = load_config_async(ctx.inner()).await;
     let profiles = config.get("profiles").cloned().unwrap_or(json!([]));
     let ssh_profiles = config.get("sshProfiles").cloned().unwrap_or(json!([]));
     let last_tabs = config.get("lastTabs").cloned().unwrap_or(json!([]));
-    let _ = app.emit(
+    ctx.sink.emit(
         "profiles",
         json!({ "profiles": profiles, "sshProfiles": ssh_profiles, "lastTabs": last_tabs }),
     );
@@ -854,7 +858,7 @@ impl SshOutbox {
 }
 
 fn flush_ssh_outbox(
-    app: &AppHandle,
+    sink: &dyn EventSink,
     tid: &str,
     outbox: &mut SshOutbox,
     flush_sleep: &mut PreciseSleep,
@@ -863,7 +867,7 @@ fn flush_ssh_outbox(
     *flush_armed = false;
     flush_sleep.cancel();
     if let Some(data) = outbox.take() {
-        let _ = app.emit("pty-output", json!({ "tabId": tid, "data": data }));
+        sink.emit("pty-output", json!({ "tabId": tid, "data": data }));
     }
 }
 
@@ -1201,7 +1205,7 @@ async fn run_local_writer<W: std::io::Write + Send + 'static>(
 
 #[tauri::command]
 pub async fn pty_create(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -1209,7 +1213,7 @@ pub async fn pty_create(
     let execution = match crate::execution_trust::take_local(&requested) {
         Ok(execution) => execution,
         Err(error) => {
-            let _ = app.emit("pty-created", json!({ "tabId":"", "requestId":requested.get("requestId"), "executionOwner":requested.get("executionOwner"), "spawnError":error }));
+            ctx.sink.emit("pty-created", json!({ "tabId":"", "requestId":requested.get("requestId"), "executionOwner":requested.get("executionOwner"), "spawnError":error }));
             return Err(error);
         }
     };
@@ -1251,19 +1255,15 @@ pub async fn pty_create(
     let cols = params.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
     let rows = params.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
 
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let tab_id = format!(
-        "local_{}",
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    );
+    let tab_id = ctx.counters.next_local_id();
 
     // A local-session create has no other failure signal: the renderer claims
     // a pty-created event by requestId, and a silent error return leaves the
     // tab blank forever. Each failure below therefore announces itself with a
     // spawnError payload (empty tabId: the session was never registered; the
     // renderer claims by requestId alone) before the error return.
-    let emit_spawn_error = |app: &AppHandle, request_id: &str, msg: &str| {
-        let _ = app.emit(
+    let emit_spawn_error = |sink: &dyn EventSink, request_id: &str, msg: &str| {
+        sink.emit(
             "pty-created",
             json!({ "tabId": "", "requestId": request_id, "executionOwner":execution_owner, "spawnError": msg }),
         );
@@ -1333,7 +1333,7 @@ pub async fn pty_create(
     .unwrap_or_else(|e| Err(format!("pty spawn task failed: {e}")));
 
     let (pair, child, mut reader, writer) = spawn.inspect_err(|msg| {
-        emit_spawn_error(&app, &request_id, msg);
+        emit_spawn_error(ctx.sink.as_ref(), &request_id, msg);
     })?;
 
     let loose = std::env::var("ZTERM_PTY_COALESCE")
@@ -1363,12 +1363,12 @@ pub async fn pty_create(
             }),
         )
     };
-    // Local backend ids come from a process-wide counter, so this insert cannot
+    // Local backend ids come from `ctx.counters`, so this insert cannot
     // replace a live session. Bind the return value and drop it outside the
     // guard anyway: teardown must never run under the shared lock.
     debug_assert!(replaced.is_none(), "local session ids are unique");
     drop(replaced);
-    let _ = app.emit(
+    ctx.sink.emit(
         "pty-created",
         json!({ "tabId": tab_id, "requestId": request_id, "executionOwner":execution_owner }),
     );
@@ -1376,7 +1376,7 @@ pub async fn pty_create(
     let writer = Arc::new(Mutex::new(Some(writer)));
     tokio::spawn(run_local_writer(writer_rx, writer, tab_id.clone()));
 
-    let app2 = app.clone();
+    let sink2 = Arc::clone(&ctx.sink);
     let tid = tab_id.clone();
     let outbox_for_flush = Arc::clone(&outbox);
     // Use dedicated OS threads (not Tokio's bounded blocking pool) for the
@@ -1435,15 +1435,15 @@ pub async fn pty_create(
                     if let Some(stamp) = stamp {
                         payload["nativeTrace"] = stamp;
                     }
-                    let _ = app2.emit("pty-output", payload);
+                    sink2.emit("pty-output", payload);
                 }
             }
-            let _ = app2.emit("pty-exit", json!({ "tabId": tid }));
+            sink2.emit("pty-exit", json!({ "tabId": tid }));
         })
     {
         eprintln!("[pty] failed to spawn flusher thread for {tab_id}: {e}");
         outbox.finish();
-        let _ = app.emit("pty-exit", json!({ "tabId": tab_id }));
+        ctx.sink.emit("pty-exit", json!({ "tabId": tab_id }));
     }
 
     Ok(json!({ "tabId": tab_id, "requestId": request_id }))
@@ -1785,12 +1785,12 @@ where
 }
 
 fn panel_mutation_outcome_json(
-    app: &AppHandle,
+    sink: &dyn EventSink,
     tab_id: &str,
     outcome: SftpOpOutcome<()>,
 ) -> Result<Value, String> {
     let (emit_rebuilt, payload) = mutation_outcome_payload(outcome)?;
-    emit_sftp_channel_rebuilt(app, tab_id, emit_rebuilt);
+    emit_sftp_channel_rebuilt(sink, tab_id, emit_rebuilt);
     Ok(payload)
 }
 
@@ -1974,7 +1974,7 @@ fn cancel_registered_transfer(cancels: &TransferCancels, key: &str) -> bool {
 /// registration stays with its original SSH generation. A channel rebuild
 /// must not retarget the operation onto a replacement SSH session.
 async fn transfer_init_with_rebuild<T, F, Fut>(
-    app: &AppHandle,
+    sink: &dyn EventSink,
     state: &SessionMap,
     tab_id: &str,
     registration: &TransferRegistration,
@@ -2007,7 +2007,7 @@ where
             registration.check_registry(&rebuilt_cancels)?;
             let retry = init(rebuilt.clone()).await;
             if retry.is_ok() {
-                let _ = app.emit("sftp-channel-rebuilt", json!({ "tabId": tab_id }));
+                sink.emit("sftp-channel-rebuilt", json!({ "tabId": tab_id }));
             }
             Ok((rebuilt, retry))
         }
@@ -2361,12 +2361,12 @@ impl CwdFollowUnavailable {
 }
 
 fn emit_cwd_follow_unavailable(
-    app: &AppHandle,
+    sink: &dyn EventSink,
     tab_id: &str,
     renderer_id: &str,
     cause: &CwdFollowUnavailable,
 ) {
-    let _ = app.emit(
+    sink.emit(
         "sftp-cwd-follow-unavailable",
         json!({
             "tabId": tab_id,
@@ -3116,7 +3116,7 @@ async fn disconnect_ssh_handle_bounded<H: russh::client::Handler + 'static>(
 // Keep individual parameters to avoid churn across the 7 ssh_connect failure sites.
 #[allow(clippy::too_many_arguments)]
 async fn finish_post_handshake_failure<H: russh::client::Handler + 'static>(
-    app: &AppHandle,
+    sink: &dyn EventSink,
     handle: &russh::client::Handle<H>,
     cancel_flag: &std::sync::atomic::AtomicBool,
     tab_id: &str,
@@ -3130,7 +3130,7 @@ async fn finish_post_handshake_failure<H: russh::client::Handler + 'static>(
         return Ok(ssh_cancelled_payload(tab_id, renderer_id, attempt_id));
     }
     disconnect_ssh_handle_bounded(handle, disconnect_reason).await;
-    let _ = app.emit(
+    sink.emit(
         "ssh-error",
         json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": msg }),
     );
@@ -3139,7 +3139,7 @@ async fn finish_post_handshake_failure<H: russh::client::Handler + 'static>(
 
 #[tauri::command]
 pub async fn ssh_connect(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     cred_state: State<'_, CredentialStore>,
     decision_state: State<'_, KeyDecisionMap>,
@@ -3248,11 +3248,7 @@ pub async fn ssh_connect(
     let start_dir =
         sanitize_ssh_start_dir(params.get("startDir").and_then(|v| v.as_str())).map(str::to_string);
 
-    static SSH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let tab_id = format!(
-        "ssh_{}",
-        SSH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    );
+    let tab_id = ctx.counters.next_ssh_id();
 
     // In-flight registration BEFORE the connecting event: once the renderer
     // learns the backend id it may close the tab, and the cancellation must
@@ -3281,7 +3277,7 @@ pub async fn ssh_connect(
         ))
     })?;
     let cancel_flag = _guard.cancel_flag();
-    let _ = app.emit(
+    ctx.sink.emit(
         "ssh-connecting",
         json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id }),
     );
@@ -3342,7 +3338,7 @@ pub async fn ssh_connect(
                 port,
                 tab_id: tab_id.clone(),
                 attempt: attempt_id.clone(),
-                app: app.clone(),
+                sink: Arc::clone(&ctx.sink),
                 decisions: decision_state.inner().clone(),
                 disconnect_reason: Arc::clone(&disconnect_reason),
                 user_waiting: Arc::clone(&user_waiting),
@@ -3366,7 +3362,7 @@ pub async fn ssh_connect(
             let hostkey_reason = hostkey_error.lock().clone();
             let msg = format_ssh_connect_error(&addr, hostkey_reason.as_deref(), &e);
             let retryable = ssh_connect_error_is_retryable(hostkey_reason.as_deref(), &e);
-            let _ = app.emit(
+            ctx.sink.emit(
                 "ssh-error",
                 json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": msg, "retryable": retryable }),
             );
@@ -3382,7 +3378,7 @@ pub async fn ssh_connect(
                 "SSH connect (tcp/handshake {addr}): timed out after {}s (no response)",
                 SSH_CONNECT_TIMEOUT.as_secs()
             );
-            let _ = app.emit(
+            ctx.sink.emit(
                 "ssh-error",
                 json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": msg }),
             );
@@ -3417,7 +3413,7 @@ pub async fn ssh_connect(
                         SSH_ESTABLISH_TIMEOUT.as_secs()
                     );
                     disconnect_ssh_handle_bounded(&handle, "ZTerm establishment timeout").await;
-                    let _ = app.emit(
+                    ctx.sink.emit(
                         "ssh-error",
                         json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": msg }),
                     );
@@ -3443,7 +3439,7 @@ pub async fn ssh_connect(
             Ok(c) => c,
             Err(e) => {
                 return finish_post_handshake_failure(
-                    &app,
+                    ctx.sink.as_ref(),
                     &handle,
                     &cancel_flag,
                     &tab_id,
@@ -3459,7 +3455,7 @@ pub async fn ssh_connect(
             Ok(k) => k,
             Err(e) => {
                 return finish_post_handshake_failure(
-                    &app,
+                    ctx.sink.as_ref(),
                     &handle,
                     &cancel_flag,
                     &tab_id,
@@ -3476,7 +3472,7 @@ pub async fn ssh_connect(
             Ok(r) => r,
             Err(e) => {
                 return finish_post_handshake_failure(
-                    &app,
+                    ctx.sink.as_ref(),
                     &handle,
                     &cancel_flag,
                     &tab_id,
@@ -3496,7 +3492,7 @@ pub async fn ssh_connect(
             Ok(r) => r,
             Err(e) => {
                 return finish_post_handshake_failure(
-                    &app,
+                    ctx.sink.as_ref(),
                     &handle,
                     &cancel_flag,
                     &tab_id,
@@ -3513,7 +3509,7 @@ pub async fn ssh_connect(
 
     if !auth_result.success() {
         return finish_post_handshake_failure(
-            &app,
+            ctx.sink.as_ref(),
             &handle,
             &cancel_flag,
             &tab_id,
@@ -3530,7 +3526,7 @@ pub async fn ssh_connect(
         Ok(ch) => ch,
         Err(e) => {
             return finish_post_handshake_failure(
-                &app,
+                ctx.sink.as_ref(),
                 &handle,
                 &cancel_flag,
                 &tab_id,
@@ -3561,7 +3557,7 @@ pub async fn ssh_connect(
         "PTY"
     ) {
         return finish_post_handshake_failure(
-            &app,
+            ctx.sink.as_ref(),
             &handle,
             &cancel_flag,
             &tab_id,
@@ -3671,7 +3667,12 @@ pub async fn ssh_connect(
                         eprintln!("[zterm] followCwd: no RC wrapper for fish; relying on native OSC 1337 reporting");
                     } else {
                         eprintln!("[zterm] followCwd unavailable: {}", cause.reason());
-                        emit_cwd_follow_unavailable(&app, &tab_id, &renderer_id, &cause);
+                        emit_cwd_follow_unavailable(
+                            ctx.sink.as_ref(),
+                            &tab_id,
+                            &renderer_id,
+                            &cause,
+                        );
                     }
                 }
             },
@@ -3680,7 +3681,7 @@ pub async fn ssh_connect(
             EstablishOutcome::TimedOut => {
                 eprintln!("[zterm] followCwd SFTP prep timed out; continuing with a plain shell");
                 emit_cwd_follow_unavailable(
-                    &app,
+                    ctx.sink.as_ref(),
                     &tab_id,
                     &renderer_id,
                     &CwdFollowUnavailable::PrepTimedOut,
@@ -3721,7 +3722,7 @@ pub async fn ssh_connect(
         // The refusal was confirmed even if the fallback later failed, timed
         // out, or was cancelled. This is the only emission site for that cause.
         emit_cwd_follow_unavailable(
-            &app,
+            ctx.sink.as_ref(),
             &tab_id,
             &renderer_id,
             &CwdFollowUnavailable::WrapperStartFailed,
@@ -3755,7 +3756,7 @@ pub async fn ssh_connect(
                 ShellStartError::Failed(reason) => format!("SSH shell: {reason}"),
                 ShellStartError::Cancelled => unreachable!(),
             };
-            let _ = app.emit(
+            ctx.sink.emit(
                 "ssh-error",
                 json!({ "tabId": tab_id, "rendererId": renderer_id, "attemptId": attempt_id, "error": message }),
             );
@@ -3803,7 +3804,7 @@ pub async fn ssh_connect(
     let track_cwd = follow_cwd;
 
     // Spawn reader task (owns Channel — wait() needs &mut, handles resize via select!)
-    let app2 = app.clone();
+    let sink2 = Arc::clone(&ctx.sink);
     let tid = tab_id.clone();
     let rid = renderer_id.clone();
     let (resize_tx, mut resize_rx) = mpsc::channel::<(u16, u16)>(8);
@@ -3863,7 +3864,7 @@ pub async fn ssh_connect(
         loop {
             tokio::select! {
                 _ = &mut flush_sleep, if flush_armed => {
-                    flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
+                    flush_ssh_outbox(sink2.as_ref(), &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
                 }
                 _ = &mut login_retire_timeout, if !login_retire_fired => {
                     login_retire_fired = true;
@@ -3875,7 +3876,7 @@ pub async fn ssh_connect(
                                 "[zterm] login script steps never matched, auto-answer retired: {}",
                                 missed_required.join(" | ")
                             );
-                            let _ = app2.emit(
+                            sink2.emit(
                                 "ssh-login-script-timeout",
                                 json!({ "tabId": tid, "rendererId": rid, "expects": missed_required }),
                             );
@@ -3925,7 +3926,7 @@ pub async fn ssh_connect(
                                         } else { false }
                                     };
                                     if changed {
-                                        let _ = app2.emit("sftp-cwd-changed", json!({ "tabId": tid, "cwd": new_cwd }));
+                                        sink2.emit("sftp-cwd-changed", json!({ "tabId": tid, "cwd": new_cwd }));
                                     }
                                 }
                             }
@@ -3938,12 +3939,12 @@ pub async fn ssh_connect(
                                 SshOutboxAction::FlushNow(data) => {
                                     flush_armed = false;
                                     flush_sleep.cancel();
-                                    let _ = app2.emit("pty-output", json!({ "tabId": tid, "data": data }));
+                                    sink2.emit("pty-output", json!({ "tabId": tid, "data": data }));
                                 }
                             }
                         }
                         Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) => {
-                            flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
+                            flush_ssh_outbox(sink2.as_ref(), &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
                             let path = if matches!(msg, Some(russh::ChannelMsg::Eof)) {
                                 "channel-eof"
                             } else {
@@ -3951,14 +3952,14 @@ pub async fn ssh_connect(
                             };
                             wrapper_session_ended_reader
                                 .store(true, std::sync::atomic::Ordering::SeqCst);
-                            emit_ssh_disconnected(&app2, &tid, Some(&rid), Some(path), &reason_reader, &announced_reader);
+                            emit_ssh_disconnected(sink2.as_ref(), &tid, Some(&rid), Some(path), &reason_reader, &announced_reader);
                             break;
                         }
                         None => {
-                            flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
+                            flush_ssh_outbox(sink2.as_ref(), &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
                             wrapper_session_ended_reader
                                 .store(true, std::sync::atomic::Ordering::SeqCst);
-                            emit_ssh_disconnected(&app2, &tid, Some(&rid), Some("session-ended"), &reason_reader, &announced_reader);
+                            emit_ssh_disconnected(sink2.as_ref(), &tid, Some(&rid), Some("session-ended"), &reason_reader, &announced_reader);
                             break;
                         }
                         _ => {}
@@ -3968,7 +3969,7 @@ pub async fn ssh_connect(
                     if let Some((cols, rows)) = resize {
                         let _ = channel.window_change(cols as u32, rows as u32, 0, 0).await;
                     } else {
-                        flush_ssh_outbox(&app2, &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
+                        flush_ssh_outbox(sink2.as_ref(), &tid, &mut ssh_outbox, &mut flush_sleep, &mut flush_armed);
                         break; // channel closed
                     }
                 }
@@ -4005,7 +4006,7 @@ pub async fn ssh_connect(
     // Spawn the post-start wrapper verifier only once the session is committed
     // to registration (no further cancellation exits remain).
     let wrapper_verifier = settled_wrapper.take().map(|paths| {
-        let app_for_probe = app.clone();
+        let sink_for_probe = Arc::clone(&ctx.sink);
         let tab_for_probe = tab_id.clone();
         let renderer_for_probe = renderer_id.clone();
         CwdWrapperVerifier::spawn(
@@ -4020,7 +4021,7 @@ pub async fn ssh_connect(
                     CwdFollowUnavailable::WrapperNotLoaded.reason()
                 );
                 emit_cwd_follow_unavailable(
-                    &app_for_probe,
+                    sink_for_probe.as_ref(),
                     &tab_for_probe,
                     &renderer_for_probe,
                     &CwdFollowUnavailable::WrapperNotLoaded,
@@ -4029,7 +4030,7 @@ pub async fn ssh_connect(
         )
     });
 
-    // Store session. Session ids are minted uniquely per attempt (SSH_COUNTER),
+    // Store session. Session ids are minted uniquely per attempt (ctx.counters),
     // so this insert should never replace a live entry; bind the return value
     // and drop it after the guard defensively, because teardown must never run
     // under the shared lock every session's input waits on.
@@ -4054,7 +4055,7 @@ pub async fn ssh_connect(
     debug_assert!(replaced.is_none(), "ssh session ids are unique per attempt");
     drop(replaced);
 
-    let _ = app.emit(
+    ctx.sink.emit(
         "ssh-connected",
         json!({
             "tabId": tab_id,
@@ -4166,7 +4167,7 @@ fn cancel_pending_and_reject_hostkey(
 
 #[tauri::command]
 pub async fn ssh_disconnect(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     decision_state: State<'_, KeyDecisionMap>,
     pending_state: State<'_, PendingMap>,
@@ -4203,7 +4204,7 @@ pub async fn ssh_disconnect(
     }) = close_plan
     {
         finish_user_closed_ssh_session(
-            &app,
+            ctx.sink.as_ref(),
             &tab_id,
             &handle,
             cancels,
@@ -4475,7 +4476,7 @@ async fn teardown_ssh_session<H: russh::client::Handler + 'static>(
 /// transport is still open, drain active SFTP transfers, send a bounded
 /// transport disconnect, and emit the single ssh-disconnected event.
 async fn finish_user_closed_ssh_session(
-    app: &AppHandle,
+    sink: &dyn EventSink,
     tab_id: &str,
     handle: &russh::client::Handle<SshHandler>,
     cancels: TransferCancels,
@@ -4484,7 +4485,7 @@ async fn finish_user_closed_ssh_session(
     announced: &AtomicBool,
 ) {
     teardown_ssh_session(handle, cancels, wrapper_verifier, "ZTerm closed").await;
-    emit_ssh_disconnected(app, tab_id, None, None, reason, announced);
+    emit_ssh_disconnected(sink, tab_id, None, None, reason, announced);
 }
 
 /// Finish tearing down an SSH session reaped by its channel reader: finish any
@@ -4532,7 +4533,7 @@ where
 
 #[tauri::command]
 pub async fn pty_destroy(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     decision_state: State<'_, KeyDecisionMap>,
     pending_state: State<'_, PendingMap>,
@@ -4581,7 +4582,7 @@ pub async fn pty_destroy(
             announced,
         }) => {
             finish_user_closed_ssh_session(
-                &app,
+                ctx.sink.as_ref(),
                 &tab_id,
                 &handle,
                 cancels,
@@ -4599,16 +4600,20 @@ pub async fn pty_destroy(
 // ── Config persistence commands ──
 
 #[tauri::command]
-pub async fn save_last_tabs(args: Vec<Value>) -> Result<(), String> {
+pub async fn save_last_tabs(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<(), String> {
+    let job_ctx = ctx.inner().clone();
     let tabs = args.into_iter().next().unwrap_or(json!([]));
     // Runs every 15s carrying full scrollback payloads: keep the config read +
     // rewrite off the window UI thread on the FIFO writer queue.
-    enqueue_config_write(move || {
-        let mut config = load_config();
+    enqueue_config_write(ctx.inner(), move || {
+        let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             c.insert("lastTabs".into(), tabs);
         }
-        save_config(&config)
+        save_config(&job_ctx, &config)
     })
     .await
 }
@@ -4620,12 +4625,16 @@ fn apply_appearance(config: &mut Value, appearance: Value) {
 }
 
 #[tauri::command]
-pub async fn save_appearance(args: Vec<Value>) -> Result<(), String> {
+pub async fn save_appearance(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<(), String> {
+    let job_ctx = ctx.inner().clone();
     let appearance = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write(move || {
-        let mut config = load_config();
+    enqueue_config_write(ctx.inner(), move || {
+        let mut config = load_config(&job_ctx);
         apply_appearance(&mut config, appearance);
-        save_config(&config)
+        save_config(&job_ctx, &config)
     })
     .await
 }
@@ -4634,14 +4643,14 @@ pub async fn save_appearance(args: Vec<Value>) -> Result<(), String> {
 // state → show the window → tell it to play the startup animation. Renderer-initiated instead
 // of the main process's on_page_load, so the listener is guaranteed ready when the event fires — a lost event would leave the splash stuck on screen
 #[tauri::command]
-pub async fn renderer_ready(app: AppHandle) -> Result<(), String> {
+pub async fn renderer_ready(app: AppHandle, ctx: State<'_, Arc<AppContext>>) -> Result<(), String> {
     if crate::background_e2e::renderer_ready() {
         return Ok(());
     }
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
-    let ws = window_state_from_config(&load_config_async().await);
+    let ws = window_state_from_config(&load_config_async(ctx.inner()).await);
     // If the main process's 5s fallback already showed the window (renderer-ready arrived late), only restore state; don't re-emit the fade-in
     let already_visible = window.is_visible().unwrap_or(false);
     apply_window_state(&window, ws);
@@ -4651,7 +4660,7 @@ pub async fn renderer_ready(app: AppHandle) -> Result<(), String> {
     // Show the window once state is applied (maximize/size already set, no flash)
     let _ = window.show();
     // Tell the renderer to play the startup animation (its listener is registered, so the event cannot be lost)
-    let _ = app.emit("window-shown", json!({}));
+    ctx.sink.emit("window-shown", json!({}));
     Ok(())
 }
 
@@ -4667,8 +4676,8 @@ fn apply_window_state(window: &tauri::WebviewWindow, ws: Option<WindowState>) {
     }
 }
 
-pub(crate) fn restore_window_state(window: &tauri::WebviewWindow) {
-    apply_window_state(window, load_window_state());
+pub(crate) fn restore_window_state(window: &tauri::WebviewWindow, ctx: &Arc<AppContext>) {
+    apply_window_state(window, load_window_state(ctx));
 }
 
 // Monitor rectangle (plain data, unit-testable)
@@ -4725,7 +4734,7 @@ pub fn window_minimize(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn window_maximize(app: AppHandle) -> Result<(), String> {
+pub fn window_maximize(app: AppHandle, ctx: State<'_, Arc<AppContext>>) -> Result<(), String> {
     crate::background_e2e::require_released()?;
     if let Some(w) = app.get_webview_window("main") {
         let maximized = w.is_maximized().unwrap_or(false);
@@ -4735,7 +4744,8 @@ pub fn window_maximize(app: AppHandle) -> Result<(), String> {
             let _ = w.maximize();
         }
         // Tell the renderer to update the icon
-        let _ = app.emit("window-state-changed", json!({ "maximized": !maximized }));
+        ctx.sink
+            .emit("window-state-changed", json!({ "maximized": !maximized }));
     }
     Ok(())
 }
@@ -4815,26 +4825,33 @@ pub fn reveal_window_for_prompt(app: AppHandle) -> Result<(), String> {
 // ── Quick Commands ──
 
 #[tauri::command]
-pub async fn get_quick_commands(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_quick_commands(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    let config = load_config_async().await;
+    let config = load_config_async(ctx.inner()).await;
     // Emit null when the quickCommands key is absent (first run — the renderer
     // seeds defaults) and the stored value otherwise, so an explicitly cleared
     // list ([]) is distinguishable from a never-saved one.
     let cmds = config.get("quickCommands").cloned().unwrap_or(Value::Null);
-    let _ = app.emit("quick-commands", cmds);
+    ctx.sink.emit("quick-commands", cmds);
     Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
-pub fn save_quick_commands(args: Vec<Value>) -> Result<Value, String> {
+pub fn save_quick_commands(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let job_ctx = ctx.inner().clone();
     let commands = args.into_iter().next().unwrap_or(json!([]));
-    enqueue_config_write_detached("save-quick-commands", true, move || {
-        let mut config = load_config();
+    enqueue_config_write_detached(ctx.inner(), "save-quick-commands", true, move || {
+        let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             c.insert("quickCommands".into(), commands);
         }
-        save_config(&config)
+        save_config(&job_ctx, &config)
     })?;
     Ok(json!({ "ok": true }))
 }
@@ -4842,10 +4859,14 @@ pub fn save_quick_commands(args: Vec<Value>) -> Result<Value, String> {
 // ── Highlight Rules ──
 
 #[tauri::command]
-pub async fn get_highlight_rules(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_highlight_rules(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    let config = load_config_async().await;
-    let _ = app.emit("highlight-rules", highlight_rules_payload(&config));
+    let config = load_config_async(ctx.inner()).await;
+    ctx.sink
+        .emit("highlight-rules", highlight_rules_payload(&config));
     Ok(json!({ "ok": true }))
 }
 
@@ -4868,10 +4889,14 @@ fn highlight_rules_payload(config: &Value) -> Value {
 }
 
 #[tauri::command]
-pub fn save_highlight_rules(args: Vec<Value>) -> Result<Value, String> {
+pub fn save_highlight_rules(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let job_ctx = ctx.inner().clone();
     let params = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write_detached("save-highlight-rules", true, move || {
-        let mut config = load_config();
+    enqueue_config_write_detached(ctx.inner(), "save-highlight-rules", true, move || {
+        let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             if let Some(rules) = params.get("rules") {
                 c.insert("highlightRules".into(), rules.clone());
@@ -4885,7 +4910,7 @@ pub fn save_highlight_rules(args: Vec<Value>) -> Result<Value, String> {
                 }
             }
         }
-        save_config(&config)
+        save_config(&job_ctx, &config)
     })?;
     Ok(json!({ "ok": true }))
 }
@@ -4893,14 +4918,18 @@ pub fn save_highlight_rules(args: Vec<Value>) -> Result<Value, String> {
 // ── Terminal Settings ──
 
 #[tauri::command]
-pub async fn save_terminal_settings(args: Vec<Value>) -> Result<Value, String> {
+pub async fn save_terminal_settings(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let job_ctx = ctx.inner().clone();
     let settings = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write(move || {
-        let mut config = load_config();
+    enqueue_config_write(ctx.inner(), move || {
+        let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             c.insert("terminal".into(), settings);
         }
-        save_config(&config)?;
+        save_config(&job_ctx, &config)?;
         Ok(json!({ "ok": true }))
     })
     .await
@@ -4909,52 +4938,67 @@ pub async fn save_terminal_settings(args: Vec<Value>) -> Result<Value, String> {
 // ── SSH Profiles ──
 
 #[tauri::command]
-pub async fn save_ssh_profiles(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn save_ssh_profiles(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let profiles = params.get("sshProfiles").cloned().unwrap_or(json!([]));
     let dirs = account_dirs()?;
-    save_ssh_profiles_with_dirs(dirs, profiles).await?;
+    save_ssh_profiles_with_dirs(ctx.inner(), dirs, profiles).await?;
     // The renderer listens for the ssh-profiles-saved event to refresh its UI
-    let _ = app.emit("ssh-profiles-saved", json!({}));
+    ctx.sink.emit("ssh-profiles-saved", json!({}));
     Ok(json!({ "ok": true }))
 }
 
 /// Replace the whole profile list under the config write lock. Async because
 /// sync commands run on the window thread: this path reads and rewrites
 /// config.json.
-async fn save_ssh_profiles_with_dirs(dirs: AccountDirs, profiles: Value) -> Result<(), String> {
-    enqueue_config_write(move || {
+async fn save_ssh_profiles_with_dirs(
+    ctx: &Arc<AppContext>,
+    dirs: AccountDirs,
+    profiles: Value,
+) -> Result<(), String> {
+    let job_ctx = Arc::clone(ctx);
+    enqueue_config_write(ctx, move || {
         // Resolve the paths under the lock: changing the data directory
         // updates the anchor config's `dataDir` pointer, so a path captured
         // earlier could target a directory that is no longer current.
-        save_ssh_profiles_in(&dirs.config_path(), &dirs.anchor_config_path(), profiles)
+        save_ssh_profiles_in(
+            &job_ctx,
+            &dirs.config_path(),
+            &dirs.anchor_config_path(),
+            profiles,
+        )
     })
     .await
 }
 
 fn save_ssh_profiles_in(
+    ctx: &AppContext,
     primary: &std::path::Path,
     anchor: &std::path::Path,
     profiles: Value,
 ) -> Result<(), String> {
-    let mut config = load_config_from(primary, anchor);
+    let mut config = load_config_from(ctx, primary, anchor);
     if let Value::Object(ref mut c) = config {
         c.insert("sshProfiles".into(), profiles);
     }
-    save_config_to(primary, anchor, &config)
+    save_config_to(ctx, primary, anchor, &config)
 }
 
 // ── Shortcuts ──
 
 #[tauri::command]
-pub fn save_shortcuts(args: Vec<Value>) -> Result<Value, String> {
+pub fn save_shortcuts(ctx: State<'_, Arc<AppContext>>, args: Vec<Value>) -> Result<Value, String> {
+    let job_ctx = ctx.inner().clone();
     let shortcuts = args.into_iter().next().unwrap_or(json!({}));
-    enqueue_config_write_detached("save-shortcuts", true, move || {
-        let mut config = load_config();
+    enqueue_config_write_detached(ctx.inner(), "save-shortcuts", true, move || {
+        let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             c.insert("shortcuts".into(), shortcuts);
         }
-        save_config(&config)
+        save_config(&job_ctx, &config)
     })?;
     Ok(json!({ "ok": true }))
 }
@@ -4962,14 +5006,17 @@ pub fn save_shortcuts(args: Vec<Value>) -> Result<Value, String> {
 // ── Settings persistence (load at startup) ──
 
 #[tauri::command]
-pub async fn load_settings(args: Vec<Value>) -> Value {
+pub async fn load_settings(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    let config = load_config_async().await;
-    json!({
+    let config = load_config_async(ctx.inner()).await;
+    Ok(json!({
         "terminal": config.get("terminal").cloned().unwrap_or(json!({})),
         "appearance": config.get("appearance").cloned().unwrap_or(json!({})),
         "shortcuts": config.get("shortcuts").cloned().unwrap_or(json!({})),
-    })
+    }))
 }
 
 // ── Shell / Font / Info ──
@@ -5123,11 +5170,14 @@ pub async fn get_local_shells(args: Vec<Value>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn get_data_dir_info(args: Vec<Value>) -> Result<Value, String> {
+pub async fn get_data_dir_info(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
     // Serialize through the FIFO config queue so anchor pointer reads never
     // race a concurrent set_data_dir or atomic config rename.
-    enqueue_config_write(|| {
+    enqueue_config_write(ctx.inner(), || {
         // Fails closed with a loud error when no account profile root resolves:
         // the renderer must never be handed a working-directory path.
         let dirs = account_dirs()?;
@@ -5146,7 +5196,10 @@ pub async fn get_data_dir_info(args: Vec<Value>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn set_data_dir(args: Vec<Value>) -> Result<Value, String> {
+pub async fn set_data_dir(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let dir = params
         .get("dir")
@@ -5159,7 +5212,7 @@ pub async fn set_data_dir(args: Vec<Value>) -> Result<Value, String> {
         .get("force")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    enqueue_config_write(move || {
+    enqueue_config_write(ctx.inner(), move || {
         let dirs = match account_dirs() {
             Ok(dirs) => dirs,
             Err(error) => {
@@ -5190,18 +5243,26 @@ pub fn get_about_info(args: Vec<Value>) -> Value {
 // ── Update check (GitHub Releases, check-only) ──
 
 #[tauri::command]
-pub async fn check_update(args: Vec<Value>) -> Result<Value, String> {
+pub async fn check_update(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let _ = args;
-    tokio::task::spawn_blocking(|| {
-        let proxy = update_proxy_choice().map_err(|e| format!("update: {e}"))?;
+    let ctx = ctx.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let proxy = update_proxy_choice(&ctx).map_err(|e| format!("update: {e}"))?;
         let http = WinHttpRelease { proxy };
-        check_update_with(&http, env!("CARGO_PKG_VERSION"))
+        check_update_with(&ctx, &http, env!("CARGO_PKG_VERSION"))
     })
     .await
     .map_err(|e| format!("update check task: {e}"))?
 }
 
-fn check_update_with(http: &dyn ReleaseHttp, current: &str) -> Result<Value, String> {
+fn check_update_with(
+    ctx: &AppContext,
+    http: &dyn ReleaseHttp,
+    current: &str,
+) -> Result<Value, String> {
     let channel = UpdateChannel::for_version(current);
     let Some(resolved) = resolve_latest_update_for_channel(http, current, channel)? else {
         // The repo has no published release on this channel yet — a state, not a failure.
@@ -5261,7 +5322,7 @@ fn check_update_with(http: &dyn ReleaseHttp, current: &str) -> Result<Value, Str
     // Seed the state machine from the on-disk installer, otherwise
     // apply_update (which requires the Ready phase) would refuse the very
     // installer this ready flag advertises — the card would deadlock.
-    seed_ready_from_check(&tag, &info);
+    seed_ready_from_check(ctx, &tag, &info);
     Ok(json!({
         "current": current,
         "latest": latest,
@@ -5292,7 +5353,7 @@ fn update_download_dir() -> PathBuf {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UpdateDlPhase {
+pub(crate) enum UpdateDlPhase {
     Idle,
     Downloading,
     Ready,
@@ -5300,7 +5361,7 @@ enum UpdateDlPhase {
 }
 
 #[derive(Debug, Clone)]
-struct UpdateDlState {
+pub(crate) struct UpdateDlState {
     phase: UpdateDlPhase,
     attempt: u64,
     tag: String,
@@ -5312,7 +5373,7 @@ struct UpdateDlState {
 }
 
 impl UpdateDlState {
-    const fn idle() -> Self {
+    pub(crate) const fn idle() -> Self {
         UpdateDlState {
             phase: UpdateDlPhase::Idle,
             attempt: 0,
@@ -5351,9 +5412,6 @@ impl UpdateDlState {
         next_attempt
     }
 }
-
-static UPDATE_DL: parking_lot::Mutex<UpdateDlState> =
-    parking_lot::Mutex::new(UpdateDlState::idle());
 
 /// Streaming SHA-256 of a file, lowercase hex.
 fn file_sha256_hex(path: &std::path::Path) -> std::io::Result<String> {
@@ -5537,11 +5595,11 @@ fn asset_info(asset: SetupAsset) -> NewerAssetInfo {
 /// state machine with Ready so apply_update can act on it directly (the
 /// download step was completed on a previous run). Only seeds from Idle —
 /// never clobbers an in-flight or finished download of this run.
-fn seed_ready_from_check(tag: &str, info: &NewerAssetInfo) {
+fn seed_ready_from_check(ctx: &AppContext, tag: &str, info: &NewerAssetInfo) {
     if !info.ready {
         return;
     }
-    let mut st = UPDATE_DL.lock();
+    let mut st = ctx.update_dl.lock();
     if st.phase != UpdateDlPhase::Idle {
         return;
     }
@@ -5567,8 +5625,8 @@ fn configured_update_proxy(config: &Value) -> Option<String> {
 /// a silent fallback would masquerade as the very network failure the user
 /// is trying to fix); otherwise WinHTTP resolves env vars, the user's
 /// WinINET config (static registry proxy or PAC) and falls back to direct.
-fn update_proxy_choice() -> Result<crate::update_http::ProxyChoice, String> {
-    match configured_update_proxy(&load_config_blocking()) {
+fn update_proxy_choice(ctx: &Arc<AppContext>) -> Result<crate::update_http::ProxyChoice, String> {
+    match configured_update_proxy(&load_config_blocking(ctx)) {
         Some(url) => {
             crate::update_http::validate_proxy_url(&url)?;
             Ok(crate::update_http::ProxyChoice::Explicit(url))
@@ -5584,8 +5642,14 @@ fn update_http_fail(prefix: &str, e: crate::update_http::HttpFail) -> String {
 }
 
 /// Stream the installer to <name>.part, verify sha256, rename to final.
-/// Progress is written into UPDATE_DL as (downloaded, total).
-fn download_setup_exe(url: &str, name: &str, size_hint: u64, sha256: &str) -> Result<(), String> {
+/// Progress is written into `ctx.update_dl` as (downloaded, total).
+fn download_setup_exe(
+    ctx: &Arc<AppContext>,
+    url: &str,
+    name: &str,
+    size_hint: u64,
+    sha256: &str,
+) -> Result<(), String> {
     let dir = update_download_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("update: create download dir: {e}"))?;
     // Keep the dir single-version: drop installers and partials of any
@@ -5604,7 +5668,7 @@ fn download_setup_exe(url: &str, name: &str, size_hint: u64, sha256: &str) -> Re
     let _ = std::fs::remove_file(&part);
     let final_path = dir.join(name);
 
-    let proxy = update_proxy_choice().map_err(|e| format!("update: {e}"))?;
+    let proxy = update_proxy_choice(ctx).map_err(|e| format!("update: {e}"))?;
     let (status, content_length, mut stream) = crate::update_http::http_open_stream(
         url,
         &[("User-Agent", concat!("zterm/", env!("CARGO_PKG_VERSION")))],
@@ -5617,7 +5681,7 @@ fn download_setup_exe(url: &str, name: &str, size_hint: u64, sha256: &str) -> Re
     }
     let total = content_length.unwrap_or(size_hint);
     {
-        let mut st = UPDATE_DL.lock();
+        let mut st = ctx.update_dl.lock();
         st.total = total;
         st.downloaded = 0;
     }
@@ -5641,7 +5705,7 @@ fn download_setup_exe(url: &str, name: &str, size_hint: u64, sha256: &str) -> Re
                 return Err(format!("update: download interrupted: {e}"));
             }
             downloaded += n as u64;
-            UPDATE_DL.lock().downloaded = downloaded;
+            ctx.update_dl.lock().downloaded = downloaded;
         }
         Ok(())
     })();
@@ -5735,15 +5799,15 @@ fn resolve_update_asset_for(
 /// Scoped to `attempt` so a late unwind or `JoinError` recovery from a prior
 /// attempt can never clobber a newer retry that has already started.
 struct DownloadStateGuard {
-    state: &'static parking_lot::Mutex<UpdateDlState>,
+    ctx: Arc<AppContext>,
     attempt: u64,
     committed: bool,
 }
 
 impl DownloadStateGuard {
-    fn new(state: &'static parking_lot::Mutex<UpdateDlState>, attempt: u64) -> Self {
+    fn new(ctx: Arc<AppContext>, attempt: u64) -> Self {
         Self {
-            state,
+            ctx,
             attempt,
             committed: false,
         }
@@ -5759,7 +5823,7 @@ impl Drop for DownloadStateGuard {
         if self.committed {
             return;
         }
-        let mut st = self.state.lock();
+        let mut st = self.ctx.update_dl.lock();
         if st.attempt == self.attempt && st.phase == UpdateDlPhase::Downloading {
             st.phase = UpdateDlPhase::Failed;
             st.error = "update download task aborted unexpectedly".to_string();
@@ -5769,19 +5833,20 @@ impl Drop for DownloadStateGuard {
 }
 
 async fn run_download_update_task_on<F>(
-    state: &'static parking_lot::Mutex<UpdateDlState>,
+    ctx: Arc<AppContext>,
     attempt: u64,
     work: F,
 ) -> Result<Value, String>
 where
     F: FnOnce() -> Result<(), String> + Send + 'static,
 {
+    let task_ctx = Arc::clone(&ctx);
     let joined = tokio::task::spawn_blocking(move || {
-        let mut guard = DownloadStateGuard::new(state, attempt);
-        // Evaluate work() BEFORE taking the lock: work() acquires `state`
+        let mut guard = DownloadStateGuard::new(Arc::clone(&task_ctx), attempt);
+        // Evaluate work() BEFORE taking the lock: work() acquires `update_dl`
         // itself for progress updates — locking first would self-deadlock.
         let result = work();
-        let mut st = state.lock();
+        let mut st = task_ctx.update_dl.lock();
         let out = if st.attempt != attempt {
             match result {
                 Ok(()) => Ok(st.snapshot_json()),
@@ -5811,7 +5876,7 @@ where
         Ok(result) => result,
         Err(e) => {
             let msg = format!("update download task: {e}");
-            let mut st = state.lock();
+            let mut st = ctx.update_dl.lock();
             if st.attempt == attempt && st.phase == UpdateDlPhase::Downloading {
                 st.phase = UpdateDlPhase::Failed;
                 st.error = msg.clone();
@@ -5875,7 +5940,11 @@ where
 }
 
 #[tauri::command]
-pub async fn download_update(args: Vec<Value>) -> Result<Value, String> {
+pub async fn download_update(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let ctx = ctx.inner().clone();
     let params = args.into_iter().next().unwrap_or(json!({}));
     let want_tag = params
         .get("tag")
@@ -5886,56 +5955,67 @@ pub async fn download_update(args: Vec<Value>) -> Result<Value, String> {
     if !want_tag.is_empty() {
         validate_upgrade_tag(current, &want_tag)?;
     }
-    let attempt = match begin_download_update_on(&UPDATE_DL, &want_tag, |path, sha| async move {
-        tokio::task::spawn_blocking(move || {
-            file_sha256_hex(&path)
-                .map(|h| h.eq_ignore_ascii_case(&sha))
-                .unwrap_or(false)
+    let attempt =
+        match begin_download_update_on(&ctx.update_dl, &want_tag, |path, sha| async move {
+            tokio::task::spawn_blocking(move || {
+                file_sha256_hex(&path)
+                    .map(|h| h.eq_ignore_ascii_case(&sha))
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false)
         })
-        .await
-        .unwrap_or(false)
-    })
-    .await?
-    {
-        DownloadStart::AlreadyReady(snapshot) => return Ok(snapshot),
-        DownloadStart::Started(attempt) => attempt,
-    };
-    run_download_update_task_on(&UPDATE_DL, attempt, move || {
+        .await?
+        {
+            DownloadStart::AlreadyReady(snapshot) => return Ok(snapshot),
+            DownloadStart::Started(attempt) => attempt,
+        };
+    let work_ctx = Arc::clone(&ctx);
+    run_download_update_task_on(ctx, attempt, move || {
         // Resolve the asset for the exact tag selected by the check instead of
         // trusting URLs or digests passed from the renderer. An empty tag is
         // only possible for direct command callers; resolve the latest eligible
         // release for the current channel in that case.
-        let proxy = update_proxy_choice().map_err(|e| format!("update: {e}"))?;
+        let proxy = update_proxy_choice(&work_ctx).map_err(|e| format!("update: {e}"))?;
         let http = WinHttpRelease { proxy };
         let (tag, asset) = resolve_update_asset_for(&http, current, &want_tag)?;
         {
-            let mut st = UPDATE_DL.lock();
+            let mut st = work_ctx.update_dl.lock();
             if st.attempt == attempt {
                 st.tag = tag.clone();
                 st.file_name = asset.name.clone();
                 st.sha256 = asset.sha256.clone();
             }
         }
-        download_setup_exe(&asset.url, &asset.name, asset.size, &asset.sha256)
+        download_setup_exe(
+            &work_ctx,
+            &asset.url,
+            &asset.name,
+            asset.size,
+            &asset.sha256,
+        )
     })
     .await
 }
 
 #[tauri::command]
-pub fn update_download_state(args: Vec<Value>) -> Value {
+pub fn update_download_state(ctx: State<'_, Arc<AppContext>>, args: Vec<Value>) -> Value {
     let _ = args;
-    UPDATE_DL.lock().snapshot_json()
+    ctx.update_dl.lock().snapshot_json()
 }
 
 #[tauri::command]
-pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
+pub async fn apply_update(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let dry_run = params
         .get("dry_run")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let (path, sha, tag) = {
-        let st = UPDATE_DL.lock();
+        let st = ctx.update_dl.lock();
         if st.phase != UpdateDlPhase::Ready {
             return Err("apply-update: no verified update ready".to_string());
         }
@@ -5974,7 +6054,8 @@ pub async fn apply_update(args: Vec<Value>) -> Result<Value, String> {
     // Drain queued off-UI-thread config saves (bounded timeout) BEFORE
     // launching the installer so we never hold the verified handle while
     // waiting on slow disk I/O after the installer has already started.
-    let _ = tokio::task::spawn_blocking(drain_config_writes).await;
+    let drain_ctx = ctx.inner().clone();
+    let _ = tokio::task::spawn_blocking(move || drain_config_writes(&drain_ctx)).await;
     // ShellExecuteExW with the "runas" verb blocks until the user answers the
     // UAC prompt — user-controlled and unbounded — so it must not run on the
     // webview's message thread.
@@ -6188,7 +6269,10 @@ fn enumerate_system_fonts() -> Vec<String> {
 // ── Credential management ──
 
 #[tauri::command]
-pub async fn encrypt_password(app: AppHandle, args: Vec<Value>) -> Result<Value, String> {
+pub async fn encrypt_password(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let plaintext = params
         .get("plaintext")
@@ -6203,7 +6287,8 @@ pub async fn encrypt_password(app: AppHandle, args: Vec<Value>) -> Result<Value,
     .map_err(|e| format!("Password encryption failed: {e}"))?
     .map_err(|e| format!("Password encryption failed: {e}"))?;
     // Emit the event (ssh.js's saveSSHEdit listens for it with once)
-    let _ = app.emit("encrypt-password-result", json!({ "encrypted": encrypted }));
+    ctx.sink
+        .emit("encrypt-password-result", json!({ "encrypted": encrypted }));
     // Also return the value so the invoke caller can read it directly
     Ok(json!({ "encrypted": encrypted }))
 }
@@ -6270,6 +6355,7 @@ fn credential_from_encrypted(encrypted_pwd: &str, key_path: &str) -> Result<Cred
 
 #[tauri::command]
 pub async fn register_credential(
+    ctx: State<'_, Arc<AppContext>>,
     cred_state: State<'_, CredentialStore>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6297,11 +6383,7 @@ pub async fn register_credential(
         Err(payload) => return Ok(payload),
     };
 
-    static CRED_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let cred_id = format!(
-        "cred_{}",
-        CRED_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    );
+    let cred_id = ctx.counters.next_cred_id();
 
     {
         let mut store = cred_state.lock();
@@ -6334,6 +6416,7 @@ pub fn revoke_credential(
 ///
 /// Split from the command (explicit paths, no lock) for unit testing.
 fn upgrade_ssh_profile_auth_in(
+    ctx: &AppContext,
     primary: &std::path::Path,
     anchor: &std::path::Path,
     profile_id: &str,
@@ -6342,7 +6425,7 @@ fn upgrade_ssh_profile_auth_in(
     if profile_id.is_empty() || expected.is_empty() {
         return Ok(json!({ "changed": false, "reason": "nothing-to-upgrade" }));
     }
-    let snapshot = load_config_from_with_source(primary, anchor);
+    let snapshot = load_config_from_with_source(ctx, primary, anchor);
     if snapshot.from_anchor {
         // The primary is unreadable right now; rewriting from the recovery copy
         // would persist an older snapshot over it.
@@ -6398,7 +6481,7 @@ fn upgrade_ssh_profile_auth_in(
     if let Some(auth_type) = normalized_auth_type {
         profile["authType"] = json!(auth_type);
     }
-    save_config_to(primary, anchor, &config)?;
+    save_config_to(ctx, primary, anchor, &config)?;
     let mut reply = json!({ "changed": true, "encryptedPassword": next });
     if let Some(auth_type) = normalized_auth_type {
         reply["authType"] = json!(auth_type);
@@ -6407,7 +6490,10 @@ fn upgrade_ssh_profile_auth_in(
 }
 
 #[tauri::command]
-pub async fn upgrade_ssh_profile_auth(args: Vec<Value>) -> Result<Value, String> {
+pub async fn upgrade_ssh_profile_auth(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
     let params = args.into_iter().next().unwrap_or(json!({}));
     let profile_id = params
         .get("profileId")
@@ -6423,9 +6509,11 @@ pub async fn upgrade_ssh_profile_auth(args: Vec<Value>) -> Result<Value, String>
         return Ok(json!({ "changed": false, "reason": "nothing-to-upgrade" }));
     }
     let dirs = account_dirs()?;
+    let job_ctx = ctx.inner().clone();
     // Disk IO and DPAPI off the async workers on the FIFO writer queue.
-    enqueue_config_write(move || {
+    enqueue_config_write(ctx.inner(), move || {
         upgrade_ssh_profile_auth_in(
+            &job_ctx,
             &dirs.config_path(),
             &dirs.anchor_config_path(),
             &profile_id,
@@ -6462,19 +6550,19 @@ fn sftp_dir_files_json(entries: russh_sftp::client::fs::ReadDir) -> Value {
 }
 
 /// Emit the panel's channel-rebuilt notice after a mid-session recovery (4a).
-fn emit_sftp_channel_rebuilt(app: &AppHandle, tab_id: &str, rebuilt: bool) {
+fn emit_sftp_channel_rebuilt(sink: &dyn EventSink, tab_id: &str, rebuilt: bool) {
     if rebuilt {
-        let _ = app.emit("sftp-channel-rebuilt", json!({ "tabId": tab_id }));
+        sink.emit("sftp-channel-rebuilt", json!({ "tabId": tab_id }));
     }
 }
 
 fn panel_dir_read_outcome_json(
-    app: &AppHandle,
+    sink: &dyn EventSink,
     tab_id: &str,
     outcome: SftpOpOutcome<(String, russh_sftp::client::fs::ReadDir)>,
 ) -> Result<Value, String> {
     let (emit_rebuilt, payload) = dir_read_outcome_payload(outcome, sftp_dir_files_json)?;
-    emit_sftp_channel_rebuilt(app, tab_id, emit_rebuilt);
+    emit_sftp_channel_rebuilt(sink, tab_id, emit_rebuilt);
     Ok(payload)
 }
 
@@ -6491,7 +6579,7 @@ async fn panel_readdir_op(
 
 #[tauri::command]
 pub async fn sftp_open(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6521,12 +6609,12 @@ pub async fn sftp_open(
         }
     })
     .await;
-    panel_dir_read_outcome_json(&app, tab_id, outcome)
+    panel_dir_read_outcome_json(ctx.sink.as_ref(), tab_id, outcome)
 }
 
 #[tauri::command]
 pub async fn sftp_readdir(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6541,12 +6629,12 @@ pub async fn sftp_readdir(
         panel_readdir_op(sftp, path.clone())
     })
     .await;
-    panel_dir_read_outcome_json(&app, tab_id, outcome)
+    panel_dir_read_outcome_json(ctx.sink.as_ref(), tab_id, outcome)
 }
 
 #[tauri::command]
 pub async fn sftp_mkdir(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6569,7 +6657,7 @@ pub async fn sftp_mkdir(
         async move { panel_mkdir_op(sftp, path).await }
     })
     .await;
-    panel_mutation_outcome_json(&app, tab_id, outcome)
+    panel_mutation_outcome_json(ctx.sink.as_ref(), tab_id, outcome)
 }
 
 /// Parent directory of an absolute SFTP path ("/" for first-level entries).
@@ -6720,7 +6808,7 @@ async fn panel_remove_op(
 
 #[tauri::command]
 pub async fn sftp_rename(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6737,12 +6825,12 @@ pub async fn sftp_rename(
         async move { panel_rename_op(sftp, old_path, new_path).await }
     })
     .await;
-    panel_mutation_outcome_json(&app, tab_id, outcome)
+    panel_mutation_outcome_json(ctx.sink.as_ref(), tab_id, outcome)
 }
 
 #[tauri::command]
 pub async fn sftp_remove(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6762,7 +6850,7 @@ pub async fn sftp_remove(
         async move { panel_remove_op(sftp, path, is_dir).await }
     })
     .await;
-    panel_mutation_outcome_json(&app, tab_id, outcome)
+    panel_mutation_outcome_json(ctx.sink.as_ref(), tab_id, outcome)
 }
 
 /// Grace window for cancelled SFTP transfers to remove their remote
@@ -6798,7 +6886,7 @@ async fn cancel_sftp_transfers(cancels: &TransferCancels) {
 
 #[tauri::command]
 pub async fn sftp_download(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -6857,7 +6945,8 @@ pub async fn sftp_download(
         }
     };
     let (_sftp, init_result) =
-        transfer_init_with_rebuild(&app, &state, tab_id, &registration, sftp, init).await?;
+        transfer_init_with_rebuild(ctx.sink.as_ref(), &state, tab_id, &registration, sftp, init)
+            .await?;
     let (mut file, metadata, tmp_local, mut local) = match init_result {
         Ok(v) => v,
         Err(e) => {
@@ -6867,7 +6956,7 @@ pub async fn sftp_download(
     let total = metadata.len();
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let app2 = app.clone();
+    let sink2 = Arc::clone(&ctx.sink);
     let tid = tab_id.to_string();
     let tid_num = transfer_id_num; // number for JSON event
     let local_final = local_path.to_string(); // 'static, for the rename
@@ -6901,7 +6990,7 @@ pub async fn sftp_download(
                 }
                 transferred += n as u64;
                 if progress.should_emit(transferred, total, std::time::Instant::now()) {
-                    let _ = app2.emit(
+                    sink2.emit(
                         "sftp-progress",
                         json!({
                             "tabId": tid, "transferId": tid_num,
@@ -6911,7 +7000,7 @@ pub async fn sftp_download(
                 }
             }
             if transferred > 0 && progress.needs_final_emit(transferred) {
-                let _ = app2.emit(
+                sink2.emit(
                     "sftp-progress",
                     json!({
                         "tabId": tid, "transferId": tid_num,
@@ -7074,7 +7163,7 @@ async fn prepare_upload(
 
 #[tauri::command]
 pub async fn sftp_upload(
-    app: AppHandle,
+    ctx: State<'_, Arc<AppContext>>,
     state: State<'_, SessionMap>,
     args: Vec<Value>,
 ) -> Result<Value, String> {
@@ -7112,8 +7201,13 @@ pub async fn sftp_upload(
     // uploads of one destination cannot collide on it.
     let remote_backup = format!("{}.zterm-bak-{}", remote_path, transfer_id_num);
     // Clean up the cancel registry when init fails
-    let (sftp, init_result) =
-        transfer_init_with_rebuild(&app, &state, tab_id, &registration, sftp, |s| {
+    let (sftp, init_result) = transfer_init_with_rebuild(
+        ctx.sink.as_ref(),
+        &state,
+        tab_id,
+        &registration,
+        sftp,
+        |s| {
             let cancelled = cancelled.clone();
             async move {
                 prepare_upload(
@@ -7125,8 +7219,9 @@ pub async fn sftp_upload(
                 )
                 .await
             }
-        })
-        .await?;
+        },
+    )
+    .await?;
     let (local_meta, tmp_remote, mut file, mut local) = match init_result {
         Ok(v) => v,
         Err(e) => {
@@ -7136,7 +7231,7 @@ pub async fn sftp_upload(
     let total = local_meta.len();
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let app2 = app.clone();
+    let sink2 = Arc::clone(&ctx.sink);
     let tid = tab_id.to_string();
     let tid_num = transfer_id_num;
     let sftp2 = sftp.clone();
@@ -7168,7 +7263,7 @@ pub async fn sftp_upload(
                 }
                 transferred += n as u64;
                 if progress.should_emit(transferred, total, std::time::Instant::now()) {
-                    let _ = app2.emit(
+                    sink2.emit(
                         "sftp-progress",
                         json!({
                             "tabId": tid, "transferId": tid_num,
@@ -7178,7 +7273,7 @@ pub async fn sftp_upload(
                 }
             }
             if transferred > 0 && progress.needs_final_emit(transferred) {
-                let _ = app2.emit(
+                sink2.emit(
                     "sftp-progress",
                     json!({
                         "tabId": tid, "transferId": tid_num,
@@ -7337,16 +7432,19 @@ pub async fn show_save_dialog(app: AppHandle, args: Vec<Value>) -> Result<Value,
 // ── Quit ready ──
 
 #[derive(Default)]
-struct QuitFlowState {
+pub(crate) struct QuitFlowState {
     requested: bool,
     generation: u64,
 }
 
-static QUIT_FLOW_STATE: parking_lot::Mutex<QuitFlowState> =
-    parking_lot::Mutex::new(QuitFlowState {
-        requested: false,
-        generation: 0,
-    });
+impl QuitFlowState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            requested: false,
+            generation: 0,
+        }
+    }
+}
 
 fn begin_quit_in(state: &mut QuitFlowState) -> Option<u64> {
     if state.requested {
@@ -7367,26 +7465,27 @@ fn quit_force_exit_pending_in(state: &QuitFlowState, generation: u64) -> bool {
 }
 
 /// Start one graceful-quit attempt, or return None when one is already active.
-pub fn begin_quit() -> Option<u64> {
-    begin_quit_in(&mut QUIT_FLOW_STATE.lock())
+pub fn begin_quit(ctx: &AppContext) -> Option<u64> {
+    begin_quit_in(&mut ctx.quit_flow.lock())
 }
 
 /// Abort the active attempt and invalidate every watchdog token issued so far.
 #[tauri::command]
-pub fn cancel_quit() {
-    cancel_quit_in(&mut QUIT_FLOW_STATE.lock());
+pub fn cancel_quit(ctx: State<'_, Arc<AppContext>>) {
+    cancel_quit_in(&mut ctx.quit_flow.lock());
 }
 
 /// A watchdog may exit only for the still-active attempt that created it.
-pub fn quit_force_exit_pending(generation: u64) -> bool {
-    quit_force_exit_pending_in(&QUIT_FLOW_STATE.lock(), generation)
+pub fn quit_force_exit_pending(ctx: &AppContext, generation: u64) -> bool {
+    quit_force_exit_pending_in(&ctx.quit_flow.lock(), generation)
 }
 
 #[tauri::command]
-pub async fn quit_ready() -> Value {
+pub async fn quit_ready(ctx: State<'_, Arc<AppContext>>) -> Result<Value, String> {
+    let ctx = ctx.inner().clone();
     // Drain queued off-UI-thread config saves with a bounded timeout before
     // terminating so a hung disk cannot wedge quit after cancel-quit.
-    let _ = tokio::task::spawn_blocking(drain_config_writes).await;
+    let _ = tokio::task::spawn_blocking(move || drain_config_writes(&ctx)).await;
     std::process::exit(0);
 }
 
@@ -7400,34 +7499,43 @@ pub async fn quit_ready() -> Value {
 // satisfies arboard's drop-before-exit contract, avoids doubling Windows
 // ClipboardOccupied retry latency (ZST handle), and relies on arboard's own
 // platform handle management (including X11's internal static clipboard).
-static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
-
 fn with_system_clipboard<T>(
+    ctx: &AppContext,
     op: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
 ) -> Result<T, String> {
-    let _guard = CLIPBOARD_LOCK.lock();
+    let _guard = ctx.clipboard_lock.lock();
     let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard: {e}"))?;
     op(&mut cb).map_err(|e| format!("clipboard: {e}"))
 }
 
 #[tauri::command]
-pub async fn clipboard_write_text(args: Vec<Value>) -> Result<Value, String> {
+pub async fn clipboard_write_text(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<Value, String> {
+    let ctx = ctx.inner().clone();
     let params = args.into_iter().next().unwrap_or(json!({}));
     let text = params
         .get("text")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    tokio::task::spawn_blocking(move || with_system_clipboard(|cb| cb.set_text(text.as_str())))
-        .await
-        .map_err(|e| format!("clipboard task failed: {e}"))??;
+    tokio::task::spawn_blocking(move || {
+        with_system_clipboard(&ctx, |cb| cb.set_text(text.as_str()))
+    })
+    .await
+    .map_err(|e| format!("clipboard task failed: {e}"))??;
     Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
-pub async fn clipboard_read_text(args: Vec<Value>) -> Result<String, String> {
+pub async fn clipboard_read_text(
+    ctx: State<'_, Arc<AppContext>>,
+    args: Vec<Value>,
+) -> Result<String, String> {
     let _ = args;
-    tokio::task::spawn_blocking(|| with_system_clipboard(|cb| cb.get_text()))
+    let ctx = ctx.inner().clone();
+    tokio::task::spawn_blocking(move || with_system_clipboard(&ctx, |cb| cb.get_text()))
         .await
         .map_err(|e| format!("clipboard task failed: {e}"))?
 }
@@ -7773,7 +7881,7 @@ mod tests {
 
     #[test]
     fn adaptive_tab_width_appearance_round_trip() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         // Legacy configs lacking adaptiveTabWidth default to false.
         let (legacy, corrupt) = sanitize_config(json!({
             "appearance": { "fontSize": 16 }
@@ -7788,7 +7896,7 @@ mod tests {
         std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
 
-        let mut cfg = load_config_from(&primary, &anchor);
+        let mut cfg = load_config_from(&ctx, &primary, &anchor);
         apply_appearance(
             &mut cfg,
             json!({
@@ -7797,9 +7905,9 @@ mod tests {
                 "adaptiveTabWidth": true,
             }),
         );
-        save_config_to(&primary, &anchor, &cfg).unwrap();
+        save_config_to(&ctx, &primary, &anchor, &cfg).unwrap();
 
-        let reloaded = load_config_from(&primary, &anchor);
+        let reloaded = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(reloaded["appearance"]["adaptiveTabWidth"], true);
         assert_eq!(reloaded["appearance"]["theme"], "dark");
 
@@ -7813,9 +7921,9 @@ mod tests {
                 "adaptiveTabWidth": false,
             }),
         );
-        save_config_to(&primary, &anchor, &cfg_off).unwrap();
+        save_config_to(&ctx, &primary, &anchor, &cfg_off).unwrap();
 
-        let reloaded_off = load_config_from(&primary, &anchor);
+        let reloaded_off = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(reloaded_off["appearance"]["adaptiveTabWidth"], false);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -7989,7 +8097,7 @@ mod tests {
 
     #[test]
     fn save_ssh_profiles_with_dirs_replaces_the_profile_list() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("save_ssh_profiles_with_dirs");
         let dirs = account_dirs_from(
             Some(dir.join("roaming").into_os_string()),
@@ -7999,6 +8107,7 @@ mod tests {
         let primary = dirs.config_path();
         let anchor = dirs.anchor_config_path();
         save_config_to(
+            &ctx,
             &primary,
             &anchor,
             &json!({ "sshProfiles": [{ "id": "old" }], "theme": "dark" }),
@@ -8011,12 +8120,13 @@ mod tests {
             .unwrap();
         runtime
             .block_on(save_ssh_profiles_with_dirs(
+                &ctx,
                 dirs,
                 json!([{ "id": "new", "host": "h" }]),
             ))
             .unwrap();
 
-        let stored = load_config_from(&primary, &anchor);
+        let stored = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(stored["sshProfiles"][0]["id"], "new");
         assert_eq!(stored["theme"], "dark", "unrelated keys survive");
         let _ = std::fs::remove_dir_all(&dir);
@@ -8024,7 +8134,7 @@ mod tests {
 
     #[test]
     fn save_ssh_profiles_does_not_park_the_async_worker() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("save_ssh_profiles_off_worker");
         let dirs = account_dirs_from(
             Some(dir.join("roaming").into_os_string()),
@@ -8035,8 +8145,9 @@ mod tests {
         let anchor = dirs.anchor_config_path();
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_ctx = Arc::clone(&ctx);
         let holder = std::thread::spawn(move || {
-            let _guard = CONFIG_WRITE_LOCK.lock();
+            let _guard = holder_ctx.config.write_lock.lock();
             let _ = locked_tx.send(());
             let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
         });
@@ -8045,7 +8156,7 @@ mod tests {
             .expect("the holder must take the lock before the probe runs");
 
         // Single-worker runtime: if save_ssh_profiles_with_dirs waited for
-        // CONFIG_WRITE_LOCK inline on the worker, the concurrent probe task
+        // ctx.config.write_lock inline on the worker, the concurrent probe task
         // below would be starved until the lock was released.
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -8053,9 +8164,10 @@ mod tests {
             .build()
             .unwrap();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let write_ctx = Arc::clone(&ctx);
         let write_task = runtime.spawn(async move {
             let _ = started_tx.send(());
-            save_ssh_profiles_with_dirs(dirs, json!([{ "id": "off-worker" }])).await
+            save_ssh_profiles_with_dirs(&write_ctx, dirs, json!([{ "id": "off-worker" }])).await
         });
         started_rx
             .recv_timeout(std::time::Duration::from_secs(2))
@@ -8072,7 +8184,7 @@ mod tests {
         assert_eq!(probe_result, 42);
         assert!(
             !write_task.is_finished(),
-            "the write must still be blocked on CONFIG_WRITE_LOCK while the holder holds it"
+            "the write must still be blocked on write_lock while the holder holds it"
         );
 
         let _ = release_tx.send(());
@@ -8080,7 +8192,7 @@ mod tests {
         // Await the original write_task to completion before inspecting disk or
         // cleaning up so no detached blocking task can race remove_dir_all.
         runtime.block_on(write_task).unwrap().unwrap();
-        let stored = load_config_from(&primary, &anchor);
+        let stored = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(stored["sshProfiles"][0]["id"], "off-worker");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14691,7 +14803,7 @@ mod tests {
             "https://api.github.com/repos/ZouDongj/ZTerm/releases/tags/v9.9.9",
             FakeReply::response(200, &release.to_string()),
         );
-        let value = check_update_with(&http, "1.2.5").expect("check");
+        let value = check_update_with(&AppContext::for_test(), &http, "1.2.5").expect("check");
         assert_eq!(value["tag"], "v9.9.9");
         assert_eq!(value["latest"], "9.9.9");
         assert_eq!(value["newer"], true);
@@ -14755,7 +14867,8 @@ mod tests {
             "https://api.github.com/repos/ZouDongj/ZTerm/releases/tags/v1.2.5",
             FakeReply::response(200, &release.to_string()),
         );
-        let value = check_update_with(&http, "1.2.5-dev.1").expect("check");
+        let value =
+            check_update_with(&AppContext::for_test(), &http, "1.2.5-dev.1").expect("check");
         assert_eq!(value["newer"], true);
         assert_eq!(value["latest"], "1.2.5");
         assert_eq!(value["isPrerelease"], false);
@@ -14793,7 +14906,8 @@ mod tests {
             "https://api.github.com/repos/ZouDongj/ZTerm/releases/tags/v1.2.5-dev.4",
             FakeReply::response(200, &dev4_release.to_string()),
         );
-        let v = check_update_with(&dev_upgrade, "1.2.5-dev.3").expect("dev upgrade");
+        let v = check_update_with(&AppContext::for_test(), &dev_upgrade, "1.2.5-dev.3")
+            .expect("dev upgrade");
         assert_eq!(v["newer"], true);
         assert_eq!(v["latest"], "1.2.5-dev.4");
         assert_eq!(v["tag"], "v1.2.5-dev.4");
@@ -14818,7 +14932,8 @@ mod tests {
                 &atom_feed_for_tags(&["v1.2.5-dev.3", "v1.2.5-dev.2", "v1.2.5-dev.1", "v1.2.4"]),
             ),
         );
-        let v = check_update_with(&up_to_date, "1.2.5-dev.3").expect("up to date");
+        let v = check_update_with(&AppContext::for_test(), &up_to_date, "1.2.5-dev.3")
+            .expect("up to date");
         assert_eq!(v["newer"], false);
         assert_eq!(v["latest"], "1.2.5-dev.3");
         assert_eq!(v["isPrerelease"], true);
@@ -14845,7 +14960,8 @@ mod tests {
             "https://api.github.com/repos/ZouDongj/ZTerm/releases/tags/v1.2.5",
             FakeReply::response(200, &stable_125.to_string()),
         );
-        let v = check_update_with(&graduate, "1.2.5-dev.3").expect("graduate");
+        let v =
+            check_update_with(&AppContext::for_test(), &graduate, "1.2.5-dev.3").expect("graduate");
         assert_eq!(v["newer"], true);
         assert_eq!(v["latest"], "1.2.5");
         assert_eq!(v["isPrerelease"], false);
@@ -14872,7 +14988,8 @@ mod tests {
             "https://api.github.com/repos/ZouDongj/ZTerm/releases/tags/v1.2.6-dev.1",
             FakeReply::response(200, &dev_126.to_string()),
         );
-        let v = check_update_with(&next_cycle, "1.2.5-dev.3").expect("next cycle");
+        let v = check_update_with(&AppContext::for_test(), &next_cycle, "1.2.5-dev.3")
+            .expect("next cycle");
         assert_eq!(v["newer"], true);
         assert_eq!(v["latest"], "1.2.6-dev.1");
         assert_eq!(v["isPrerelease"], true);
@@ -14893,7 +15010,8 @@ mod tests {
                 ),
             ),
         );
-        let v = check_update_with(&stable_only, "1.2.4").expect("stable stays stable");
+        let v = check_update_with(&AppContext::for_test(), &stable_only, "1.2.4")
+            .expect("stable stays stable");
         assert_eq!(v["newer"], false);
         assert_eq!(v["latest"], "1.2.4");
         assert_eq!(v["isPrerelease"], false);
@@ -14926,7 +15044,8 @@ mod tests {
                 r#"[{"tag_name":"v1.2.5-dev.4","draft":true,"prerelease":true,"assets":[]}]"#,
             ),
         );
-        let v = check_update_with(&draft_check, "1.2.5-dev.3").expect("draft skipped");
+        let v = check_update_with(&AppContext::for_test(), &draft_check, "1.2.5-dev.3")
+            .expect("draft skipped");
         assert_eq!(v["none"], true);
         assert_eq!(v["channel"], "prerelease");
 
@@ -14944,7 +15063,8 @@ mod tests {
                 r#"[{"tag_name":"v1.2.5-dev.04","draft":false},{"tag_name":"v1.2.5-","draft":false}]"#,
             ),
         );
-        let v = check_update_with(&bad_tags, "1.2.5-dev.3").expect("malformed ignored");
+        let v = check_update_with(&AppContext::for_test(), &bad_tags, "1.2.5-dev.3")
+            .expect("malformed ignored");
         assert_eq!(v["none"], true);
         assert_eq!(v["channel"], "prerelease");
 
@@ -14958,7 +15078,8 @@ mod tests {
             RELEASES_LIST_API,
             FakeReply::fail("connect", "WinHttpSendRequest: 0x80072EFD"),
         );
-        let err = check_update_with(&dead_proxy, "1.2.5-dev.3").unwrap_err();
+        let err =
+            check_update_with(&AppContext::for_test(), &dead_proxy, "1.2.5-dev.3").unwrap_err();
         assert!(err.contains("[connect]"), "{err}");
 
         // 9. Plain git tag / anonymous draft 404 masking: Atom [v1.2.6-dev.1, v1.2.5],
@@ -14996,7 +15117,8 @@ mod tests {
             RELEASES_LIST_API,
             FakeReply::response(200, &list_with_125.to_string()),
         );
-        let v = check_update_with(&masked, "1.2.5-dev.3").expect("unmasked v1.2.5");
+        let v = check_update_with(&AppContext::for_test(), &masked, "1.2.5-dev.3")
+            .expect("unmasked v1.2.5");
         assert_eq!(v["newer"], true);
         assert_eq!(v["latest"], "1.2.5");
         assert_eq!(v["tag"], "v1.2.5");
@@ -15029,7 +15151,8 @@ mod tests {
             FakeReply::response(404, r#"{"message":"Not Found"}"#),
         );
         plain_tags_only.on_get(RELEASES_LIST_API, FakeReply::response(200, "[]"));
-        let v = check_update_with(&plain_tags_only, "1.2.5-dev.3").expect("plain tags only");
+        let v = check_update_with(&AppContext::for_test(), &plain_tags_only, "1.2.5-dev.3")
+            .expect("plain tags only");
         assert_eq!(v["none"], true);
         assert_eq!(v["channel"], "prerelease");
 
@@ -15051,7 +15174,8 @@ mod tests {
                 r#"[{"tag_name":"v1.2.5-dev.3","draft":false,"prerelease":true,"assets":[]},{"tag_name":"v1.2.4","draft":false,"prerelease":false,"assets":[]}]"#,
             ),
         );
-        let v = check_update_with(&plain_above_current, "1.2.5-dev.3").expect("up to date");
+        let v = check_update_with(&AppContext::for_test(), &plain_above_current, "1.2.5-dev.3")
+            .expect("up to date");
         assert_eq!(v["newer"], false);
         assert_eq!(v["latest"], "1.2.5-dev.3");
     }
@@ -15228,7 +15352,7 @@ mod tests {
             "https://github.com/ZouDongj/ZTerm/releases/expanded_assets/v9.9.9",
             limited(),
         );
-        let value = check_update_with(&http, "1.0.0").expect("check");
+        let value = check_update_with(&AppContext::for_test(), &http, "1.0.0").expect("check");
         assert_eq!(value["newer"], true);
         assert_eq!(value["download_available"], false);
         assert_eq!(value["rate_limited"], true);
@@ -15240,7 +15364,7 @@ mod tests {
         use crate::update_release::RELEASES_LATEST_PAGE;
         let http = FakeHttp::new();
         http.on_no_redirect(RELEASES_LATEST_PAGE, FakeReply::response(404, ""));
-        let value = check_update_with(&http, "1.0.0").expect("check");
+        let value = check_update_with(&AppContext::for_test(), &http, "1.0.0").expect("check");
         assert_eq!(value["none"], true);
         assert!(value.get("latest").is_some_and(Value::is_null));
         assert_eq!(http.calls().len(), 1);
@@ -15411,7 +15535,7 @@ mod tests {
                 ),
             ),
         );
-        let err = check_update_with(&rejected, "1.2.5").unwrap_err();
+        let err = check_update_with(&AppContext::for_test(), &rejected, "1.2.5").unwrap_err();
         assert!(err.contains("stable channel"), "{err}");
 
         let asset_offline = FakeHttp::new();
@@ -15436,7 +15560,8 @@ mod tests {
             "https://github.com/ZouDongj/ZTerm/releases/expanded_assets/v9.9.9",
             FakeReply::fail("connect", "connection refused"),
         );
-        let val = check_update_with(&asset_offline, "1.2.5").expect("newer with asset error");
+        let val = check_update_with(&AppContext::for_test(), &asset_offline, "1.2.5")
+            .expect("newer with asset error");
         assert_eq!(val["newer"], json!(true));
         assert_eq!(val["download_available"], json!(false));
         assert_eq!(val["rate_limited"], json!(false));
@@ -15451,10 +15576,9 @@ mod tests {
 
     #[test]
     fn download_task_panic_resets_state_from_downloading_to_failed() {
-        static TEST_DL: parking_lot::Mutex<UpdateDlState> =
-            parking_lot::Mutex::new(UpdateDlState::idle());
+        let ctx = AppContext::for_test();
         {
-            let mut st = TEST_DL.lock();
+            let mut st = ctx.update_dl.lock();
             *st = UpdateDlState::idle();
             st.attempt = 1;
             st.phase = UpdateDlPhase::Downloading;
@@ -15466,12 +15590,12 @@ mod tests {
             .build()
             .unwrap();
         let err = rt
-            .block_on(run_download_update_task_on(&TEST_DL, 1, || {
+            .block_on(run_download_update_task_on(Arc::clone(&ctx), 1, || {
                 panic!("simulated worker panic");
             }))
             .unwrap_err();
         assert!(err.contains("update download task"), "{err}");
-        let st = TEST_DL.lock();
+        let st = ctx.update_dl.lock();
         assert_eq!(st.phase, UpdateDlPhase::Failed);
         assert_eq!(st.downloaded, 0);
         assert!(!st.error.is_empty());
@@ -15479,10 +15603,9 @@ mod tests {
 
     #[test]
     fn download_task_stale_attempt_does_not_clobber_active_retry() {
-        static TEST_DL_RACE: parking_lot::Mutex<UpdateDlState> =
-            parking_lot::Mutex::new(UpdateDlState::idle());
+        let ctx = AppContext::for_test();
         {
-            let mut st = TEST_DL_RACE.lock();
+            let mut st = ctx.update_dl.lock();
             *st = UpdateDlState::idle();
             st.attempt = 1;
             st.phase = UpdateDlPhase::Downloading;
@@ -15494,10 +15617,14 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let (started_tx, started_rx) = std::sync::mpsc::channel();
-            let attempt1 = tokio::spawn(run_download_update_task_on(&TEST_DL_RACE, 1, move || {
-                let _ = started_tx.send(());
-                panic!("attempt 1 worker panic");
-            }));
+            let attempt1 = tokio::spawn(run_download_update_task_on(
+                Arc::clone(&ctx),
+                1,
+                move || {
+                    let _ = started_tx.send(());
+                    panic!("attempt 1 worker panic");
+                },
+            ));
             // Drive attempt 1 once so spawn_blocking starts on the blocking pool.
             tokio::task::yield_now().await;
             started_rx.recv().unwrap();
@@ -15506,7 +15633,7 @@ mod tests {
             // DownloadStateGuard::drop to flip phase -> Failed.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                if TEST_DL_RACE.lock().phase == UpdateDlPhase::Failed {
+                if ctx.update_dl.lock().phase == UpdateDlPhase::Failed {
                     break;
                 }
                 assert!(
@@ -15517,7 +15644,7 @@ mod tests {
             }
             // Start attempt 2 before attempt 1's JoinError continuation runs.
             {
-                let mut st = TEST_DL_RACE.lock();
+                let mut st = ctx.update_dl.lock();
                 *st = UpdateDlState::idle();
                 st.attempt = 2;
                 st.phase = UpdateDlPhase::Downloading;
@@ -15528,7 +15655,7 @@ mod tests {
             let err = attempt1.await.unwrap().unwrap_err();
             assert!(err.contains("update download task"), "{err}");
             // Attempt 2 must remain intact in Downloading.
-            let st = TEST_DL_RACE.lock();
+            let st = ctx.update_dl.lock();
             assert_eq!(st.attempt, 2);
             assert_eq!(st.phase, UpdateDlPhase::Downloading);
             assert_eq!(st.tag, "v9.9.9");
@@ -15570,6 +15697,7 @@ mod tests {
 
     #[test]
     fn seed_ready_from_check_only_seeds_from_idle() {
+        let ctx = AppContext::for_test();
         let info = NewerAssetInfo {
             name: Some("ZTerm_9.9.9seed_x64-setup.exe".to_string()),
             size: Some(7),
@@ -15577,13 +15705,9 @@ mod tests {
             ready: true,
         };
         // From Idle the state machine adopts the ready installer.
+        seed_ready_from_check(&ctx, "v9.9.9", &info);
         {
-            let mut st = UPDATE_DL.lock();
-            *st = UpdateDlState::idle();
-        }
-        seed_ready_from_check("v9.9.9", &info);
-        {
-            let st = UPDATE_DL.lock();
+            let st = ctx.update_dl.lock();
             assert_eq!(st.phase, UpdateDlPhase::Ready);
             assert_eq!(st.tag, "v9.9.9");
             assert_eq!(st.file_name, "ZTerm_9.9.9seed_x64-setup.exe");
@@ -15591,22 +15715,47 @@ mod tests {
         }
         // A non-Idle phase (e.g. an in-flight download) is never clobbered.
         {
-            let mut st = UPDATE_DL.lock();
+            let mut st = ctx.update_dl.lock();
             *st = UpdateDlState::idle();
             st.phase = UpdateDlPhase::Downloading;
             st.tag = "v1.1.1".to_string();
         }
-        seed_ready_from_check("v9.9.9", &info);
+        seed_ready_from_check(&ctx, "v9.9.9", &info);
         {
-            let st = UPDATE_DL.lock();
+            let st = ctx.update_dl.lock();
             assert_eq!(st.phase, UpdateDlPhase::Downloading);
             assert_eq!(st.tag, "v1.1.1");
         }
-        // Leave the global idle again for other tests.
-        *UPDATE_DL.lock() = UpdateDlState::idle();
         // Not-ready info never seeds.
-        seed_ready_from_check("v9.9.9", &NewerAssetInfo::default());
-        assert_eq!(UPDATE_DL.lock().phase, UpdateDlPhase::Idle);
+        let fresh = AppContext::for_test();
+        seed_ready_from_check(&fresh, "v9.9.9", &NewerAssetInfo::default());
+        assert_eq!(fresh.update_dl.lock().phase, UpdateDlPhase::Idle);
+    }
+
+    #[test]
+    fn quit_flow_and_update_dl_are_isolated_per_context() {
+        let ctx_a = AppContext::for_test();
+        let ctx_b = AppContext::for_test();
+
+        let gen_a = begin_quit(&ctx_a).expect("first quit on ctx_a succeeds");
+        assert!(begin_quit(&ctx_a).is_none());
+        let gen_b = begin_quit(&ctx_b).expect("ctx_b quit state is independent");
+        assert!(quit_force_exit_pending(&ctx_a, gen_a));
+        assert!(quit_force_exit_pending(&ctx_b, gen_b));
+
+        cancel_quit_in(&mut ctx_a.quit_flow.lock());
+        assert!(!quit_force_exit_pending(&ctx_a, gen_a));
+        assert!(quit_force_exit_pending(&ctx_b, gen_b));
+
+        let info = NewerAssetInfo {
+            name: Some("ZTerm_9.9.9_x64-setup.exe".to_string()),
+            size: Some(42),
+            sha256: Some("a".repeat(64)),
+            ready: true,
+        };
+        seed_ready_from_check(&ctx_a, "v9.9.9", &info);
+        assert_eq!(ctx_a.update_dl.lock().phase, UpdateDlPhase::Ready);
+        assert_eq!(ctx_b.update_dl.lock().phase, UpdateDlPhase::Idle);
     }
 
     #[test]
@@ -15808,7 +15957,8 @@ mod tests {
     #[test]
     #[ignore = "live network probe (downloads the real installer)"]
     fn update_download_live_probe() {
-        let proxy = update_proxy_choice().expect("proxy");
+        let ctx = AppContext::for_test();
+        let proxy = update_proxy_choice(&ctx).expect("proxy");
         let http = WinHttpRelease { proxy };
         let tag = resolve_latest_tag(&http)
             .expect("release query failed")
@@ -15817,7 +15967,7 @@ mod tests {
             .asset
             .expect("no usable asset");
         println!("asset: {} size={}", asset.name, asset.size);
-        download_setup_exe(&asset.url, &asset.name, asset.size, &asset.sha256)
+        download_setup_exe(&ctx, &asset.url, &asset.name, asset.size, &asset.sha256)
             .expect("download failed");
         let p = update_download_dir().join(&asset.name);
         let got = file_sha256_hex(&p).expect("hash");
@@ -16151,7 +16301,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn upgrade_profile_auth_rewrites_a_legacy_password_to_dpapi() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("upgrade-legacy");
         let legacy = base64_encode_bytes(b"legacy-secret");
         let (primary, anchor) = seed_profile_config(
@@ -16159,7 +16309,7 @@ mod tests {
             json!({ "id": "p1", "encryptedPassword": legacy, "privateKeyPath": "" }),
         );
 
-        let result = upgrade_ssh_profile_auth_in(&primary, &anchor, "p1", &legacy).unwrap();
+        let result = upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p1", &legacy).unwrap();
         assert_eq!(result["changed"], json!(true));
         let stored = result["encryptedPassword"].as_str().unwrap();
         assert!(
@@ -16173,11 +16323,11 @@ mod tests {
         );
 
         // The file itself holds the new value, not only the reply.
-        let config = load_config_from(&primary, &anchor);
+        let config = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(config["sshProfiles"][0]["encryptedPassword"], json!(stored));
 
         // Idempotent: repeating with the superseded value is a stale no-op.
-        let again = upgrade_ssh_profile_auth_in(&primary, &anchor, "p1", &legacy).unwrap();
+        let again = upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p1", &legacy).unwrap();
         assert_eq!(again["changed"], json!(false));
         assert_eq!(again["reason"], json!("stale"));
 
@@ -16186,7 +16336,7 @@ mod tests {
 
     #[test]
     fn upgrade_profile_auth_ignores_a_stale_expectation() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("upgrade-stale");
         let legacy = base64_encode_bytes(b"legacy-secret");
         let (primary, anchor) = seed_profile_config(
@@ -16196,7 +16346,8 @@ mod tests {
         let before = std::fs::read_to_string(&primary).unwrap();
 
         let result =
-            upgrade_ssh_profile_auth_in(&primary, &anchor, "p1", "some-other-ciphertext").unwrap();
+            upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p1", "some-other-ciphertext")
+                .unwrap();
         assert_eq!(result["changed"], json!(false));
         assert_eq!(result["reason"], json!("stale"));
         assert_eq!(std::fs::read_to_string(&primary).unwrap(), before);
@@ -16206,7 +16357,7 @@ mod tests {
 
     #[test]
     fn upgrade_profile_auth_leaves_an_undecryptable_password_alone() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         // An Electron OSCrypt blob from another machine: versioned payloads
         // never fall back to plaintext, so the migration must not write.
         let undecryptable = base64_encode_bytes(b"v10\x00\x01not-a-real-gcm-blob");
@@ -16217,7 +16368,8 @@ mod tests {
         );
         let before = std::fs::read_to_string(&primary).unwrap();
 
-        let result = upgrade_ssh_profile_auth_in(&primary, &anchor, "p1", &undecryptable).unwrap();
+        let result =
+            upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p1", &undecryptable).unwrap();
         assert_eq!(result["changed"], json!(false));
         assert_eq!(result["reason"], json!("decrypt-failed"));
         assert_eq!(std::fs::read_to_string(&primary).unwrap(), before);
@@ -16227,7 +16379,7 @@ mod tests {
 
     #[test]
     fn upgrade_profile_auth_clears_a_password_stored_for_key_auth() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         // Key profiles never use the password: clear it without decrypting,
         // even when the ciphertext would fail decryption on this machine.
         let undecryptable = base64_encode_bytes(b"v10\x00\x01not-a-real-gcm-blob");
@@ -16238,10 +16390,11 @@ mod tests {
                 "privateKeyPath": "C:/keys/id_ed25519" }),
         );
 
-        let result = upgrade_ssh_profile_auth_in(&primary, &anchor, "p1", &undecryptable).unwrap();
+        let result =
+            upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p1", &undecryptable).unwrap();
         assert_eq!(result["changed"], json!(true));
         assert_eq!(result["encryptedPassword"], json!(""));
-        let config = load_config_from(&primary, &anchor);
+        let config = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(config["sshProfiles"][0]["encryptedPassword"], json!(""));
         assert_eq!(
             config["sshProfiles"][0]["privateKeyPath"],
@@ -16253,7 +16406,7 @@ mod tests {
 
     #[test]
     fn upgrade_profile_auth_skips_an_anchor_fallback() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("upgrade-anchor");
         // A directory at the primary path makes the read fail without looking
         // corrupt, so the loader falls back to the anchor recovery copy.
@@ -16271,7 +16424,7 @@ mod tests {
         .unwrap();
         let before = std::fs::read_to_string(&anchor).unwrap();
 
-        let result = upgrade_ssh_profile_auth_in(&primary, &anchor, "p1", &legacy).unwrap();
+        let result = upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p1", &legacy).unwrap();
         assert_eq!(result["changed"], json!(false));
         assert_eq!(result["reason"], json!("loaded-from-anchor"));
         assert_eq!(
@@ -16286,7 +16439,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn upgrade_profile_auth_never_writes_while_config_saves_are_suppressed() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("upgrade-suppressed");
         let legacy = base64_encode_bytes(b"legacy-secret");
         let (primary, anchor) = seed_profile_config(
@@ -16296,17 +16449,25 @@ mod tests {
         let before = std::fs::read_to_string(&primary).unwrap();
 
         // A pending account seed survives the load and refuses the rewrite.
-        CONFIG_SEED_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
-        let seeded = upgrade_ssh_profile_auth_in(&primary, &anchor, "p1", &legacy);
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        ctx.config
+            .seed_pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let seeded = upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p1", &legacy);
+        ctx.config
+            .seed_pending
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(seeded.is_err(), "a suppressed save must fail loudly");
         assert_eq!(std::fs::read_to_string(&primary).unwrap(), before);
 
         // The persistence flag is cleared by a successful load by design, so
         // it can only be exercised directly against the save path.
-        CONFIG_PERSIST_SUPPRESSED.store(true, std::sync::atomic::Ordering::SeqCst);
-        let direct = save_config_to(&primary, &anchor, &json!({ "sshProfiles": [] }));
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        ctx.config
+            .persist_suppressed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let direct = save_config_to(&ctx, &primary, &anchor, &json!({ "sshProfiles": [] }));
+        ctx.config
+            .persist_suppressed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(
             direct.is_err(),
             "suppressed persistence refuses every write"
@@ -16318,7 +16479,7 @@ mod tests {
 
     #[test]
     fn upgrade_profile_auth_clears_a_password_beside_a_key_path() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         // Older data can carry both fields. A key path makes the connection use
         // publickey auth regardless of authType, so the password is dead weight
         // and is dropped without decrypting it.
@@ -16330,11 +16491,12 @@ mod tests {
                 "privateKeyPath": "C:/keys/old_id_ed25519" }),
         );
 
-        let result = upgrade_ssh_profile_auth_in(&primary, &anchor, "p1", &undecryptable).unwrap();
+        let result =
+            upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p1", &undecryptable).unwrap();
         assert_eq!(result["changed"], json!(true));
         assert_eq!(result["encryptedPassword"], json!(""));
         assert_eq!(result["authType"], json!("key"));
-        let config = load_config_from(&primary, &anchor);
+        let config = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(config["sshProfiles"][0]["encryptedPassword"], json!(""));
         assert_eq!(
             config["sshProfiles"][0]["authType"],
@@ -16353,7 +16515,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn upgrade_profile_auth_migrates_legacy_key_auth_without_a_key_path() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         // A legacy profile may say "key" and still authenticate by password
         // because it has no key path. It must migrate like any password
         // profile, not be reported stale forever.
@@ -16365,7 +16527,7 @@ mod tests {
                 "privateKeyPath": "" }),
         );
 
-        let result = upgrade_ssh_profile_auth_in(&primary, &anchor, "p1", &legacy).unwrap();
+        let result = upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p1", &legacy).unwrap();
         assert_eq!(result["changed"], json!(true));
         let stored = result["encryptedPassword"].as_str().unwrap();
         assert!(stored.starts_with("dpapi:"));
@@ -16373,7 +16535,7 @@ mod tests {
             decrypt_password_value(stored).as_deref(),
             Some("legacy-secret")
         );
-        let config = load_config_from(&primary, &anchor);
+        let config = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(config["sshProfiles"][0]["encryptedPassword"], json!(stored));
 
         std::fs::remove_dir_all(&dir).ok();
@@ -16381,7 +16543,7 @@ mod tests {
 
     #[test]
     fn upgrade_profile_auth_is_a_noop_when_current_or_missing() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("upgrade-noop");
         let (primary, anchor) = seed_profile_config(
             &dir,
@@ -16389,10 +16551,12 @@ mod tests {
         );
         let before = std::fs::read_to_string(&primary).unwrap();
 
-        let current = upgrade_ssh_profile_auth_in(&primary, &anchor, "p1", "dpapi:stored").unwrap();
+        let current =
+            upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p1", "dpapi:stored").unwrap();
         assert_eq!(current["changed"], json!(false));
         assert_eq!(current["reason"], json!("already-current"));
-        let missing = upgrade_ssh_profile_auth_in(&primary, &anchor, "p2", "dpapi:other").unwrap();
+        let missing =
+            upgrade_ssh_profile_auth_in(&ctx, &primary, &anchor, "p2", "dpapi:other").unwrap();
         assert_eq!(missing["reason"], json!("profile-missing"));
         assert_eq!(std::fs::read_to_string(&primary).unwrap(), before);
 

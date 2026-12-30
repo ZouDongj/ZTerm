@@ -2,34 +2,62 @@
 // and data-dir migration helpers.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 
 use crate::account_dirs::{account_dirs, anchor_data_dir_pointer, AccountDirs};
+use crate::app_context::AppContext;
 use crate::config_atomic::atomic_write_config;
 
-// Registered once at setup; used to emit events that need an AppHandle (e.g. config-corrupted)
-static APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
-// A corrupt config is backed up / reported only once, not re-handled on every load_config
-static CONFIG_CORRUPT_HANDLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-// Set while load_config_from returned defaults because an existing config file
-// could not be READ (IO failure): save_config refuses to write so factory
-// defaults never overwrite the unreadable file. Any later successful read
-// clears it, so saving resumes as soon as the real config is readable again.
-pub(crate) static CONFIG_PERSIST_SUPPRESSED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-// Set for the whole process when the one-time account seed could not publish
-// its config (unwritable target dir): a save would plant a derived/default
-// config over the seed source's data, so save_config refuses everything
-// until the next launch retries the seed (see seed_account_config).
-pub(crate) static CONFIG_SEED_PENDING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-// Serial write lock for config: the load-modify-save cycle of the
-// save_* commands must be atomic, or concurrent saves overwrite each other with stale snapshots
-pub(crate) static CONFIG_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// Per-application config runtime state (corruption tracking, save-suppression
+/// flags, serial write lock, and lazy FIFO writer queue).
+pub(crate) struct ConfigRuntime {
+    /// A corrupt config is backed up / reported only once per application context.
+    corrupt_handled: AtomicBool,
+    /// Set while `load_config_from` returned defaults because an existing config
+    /// file could not be read (IO failure): `save_config` refuses to write so
+    /// factory defaults never overwrite the unreadable file.
+    pub(crate) persist_suppressed: AtomicBool,
+    /// Set when the one-time account seed could not publish its config
+    /// (unwritable target dir): saves stay refused until the next launch
+    /// retries the seed.
+    pub(crate) seed_pending: AtomicBool,
+    /// Serial write lock making each `save_*` load-modify-save cycle atomic.
+    pub(crate) write_lock: parking_lot::Mutex<()>,
+    /// Lazily spawned single-thread FIFO queue (zero threads for unit tests
+    /// that never enqueue async config operations).
+    write_queue: OnceLock<ConfigWriteQueue>,
+}
+
+impl ConfigRuntime {
+    pub(crate) fn new() -> Self {
+        Self {
+            corrupt_handled: AtomicBool::new(false),
+            persist_suppressed: AtomicBool::new(false),
+            seed_pending: AtomicBool::new(false),
+            write_lock: parking_lot::Mutex::new(()),
+            write_queue: OnceLock::new(),
+        }
+    }
+
+    fn queue(&self) -> &ConfigWriteQueue {
+        self.write_queue
+            .get_or_init(|| ConfigWriteQueue::spawn("zterm-config-writer"))
+    }
+
+    fn existing_queue(&self) -> Option<&ConfigWriteQueue> {
+        self.write_queue.get()
+    }
+}
+
+impl Default for ConfigRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 const CONFIG_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -37,12 +65,29 @@ const CONFIG_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// writes. Fire-and-forget `ipcRenderer.send` saves (`save_highlight_rules`,
 /// `save_quick_commands`, `save_shortcuts`, `save_window_state`) enqueue
 /// synchronously in IPC arrival order with zero UI-thread disk I/O, and all
-/// config reads serialize through the same queue under `CONFIG_WRITE_LOCK` so
+/// config reads serialize through the same queue under `ctx.config.write_lock` so
 /// Windows `read_to_string` / `rename` calls never collide and reads after
 /// writes observe committed state. Process exit paths (`quit_ready`,
 /// `apply_update`) drain with a bounded timeout before exiting.
 struct ConfigWriteQueue {
     tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ConfigWriteQueue {
+    fn drop(&mut self) {
+        // Close the channel so the worker exits after finishing queued work.
+        // Drop joins unconditionally (unlike bounded 3s drain()), so tests that
+        // block the worker must unblock it before dropping `queue`/`ctx`.
+        drop(self.tx.take());
+        if let Some(worker) = self.worker.take() {
+            // Avoid self-join deadlock if the last Arc<AppContext> drops from
+            // inside a task executing on the worker thread itself.
+            if worker.thread().id() != std::thread::current().id() {
+                let _ = worker.join();
+            }
+        }
+    }
 }
 
 impl ConfigWriteQueue {
@@ -57,10 +102,16 @@ impl ConfigWriteQueue {
                     }
                 }
             }) {
-            Ok(_) => Self { tx: Some(tx) },
+            Ok(worker) => Self {
+                tx: Some(tx),
+                worker: Some(worker),
+            },
             Err(e) => {
                 eprintln!("[config-write] failed to spawn worker thread ({name}): {e}; falling back to inline writes");
-                Self { tx: None }
+                Self {
+                    tx: None,
+                    worker: None,
+                }
             }
         }
     }
@@ -154,35 +205,30 @@ impl ConfigWriteQueue {
     }
 }
 
-static CONFIG_WRITE_QUEUE: std::sync::OnceLock<ConfigWriteQueue> = std::sync::OnceLock::new();
-
-fn config_write_queue() -> &'static ConfigWriteQueue {
-    CONFIG_WRITE_QUEUE.get_or_init(|| ConfigWriteQueue::spawn("zterm-config-writer"))
-}
-
-fn emit_config_write_error(operation: &'static str, error: &str) {
-    if let Some(app) = APP_HANDLE.get() {
-        let _ = app.emit(
-            "config-write-error",
-            json!({ "operation": operation, "error": error }),
-        );
-    }
+fn emit_config_write_error(ctx: &AppContext, operation: &'static str, error: &str) {
+    ctx.sink.emit(
+        "config-write-error",
+        json!({ "operation": operation, "error": error }),
+    );
 }
 
 pub(crate) fn enqueue_config_write<T, F>(
+    ctx: &Arc<AppContext>,
     job: F,
 ) -> impl std::future::Future<Output = Result<T, String>>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    config_write_queue().enqueue(move || {
-        let _config_guard = CONFIG_WRITE_LOCK.lock();
+    let task_ctx = Arc::clone(ctx);
+    ctx.config.queue().enqueue(move || {
+        let _config_guard = task_ctx.config.write_lock.lock();
         job()
     })
 }
 
 pub(crate) fn enqueue_config_write_detached<F>(
+    ctx: &Arc<AppContext>,
     label: &'static str,
     notify_renderer: bool,
     job: F,
@@ -190,52 +236,52 @@ pub(crate) fn enqueue_config_write_detached<F>(
 where
     F: FnOnce() -> Result<(), String> + Send + 'static,
 {
-    config_write_queue().enqueue_detached(label, move || {
+    let task_ctx = Arc::clone(ctx);
+    ctx.config.queue().enqueue_detached(label, move || {
         let res = {
-            let _config_guard = CONFIG_WRITE_LOCK.lock();
+            let _config_guard = task_ctx.config.write_lock.lock();
             job()
         };
         if let Err(ref e) = res {
             if notify_renderer {
-                emit_config_write_error(label, e);
+                emit_config_write_error(&task_ctx, label, e);
             }
         }
         res
     })
 }
 
-/// Read config through the FIFO writer queue and `CONFIG_WRITE_LOCK` so
+/// Read config through the FIFO writer queue and `ctx.config.write_lock` so
 /// concurrent Windows `read_to_string` / `rename` calls cannot race or trigger
-/// false `CONFIG_PERSIST_SUPPRESSED`, and reads after writes observe committed state.
-pub(crate) async fn load_config_async() -> Value {
-    enqueue_config_write(|| Ok(load_config()))
+/// false `persist_suppressed`, and reads after writes observe committed state.
+pub(crate) async fn load_config_async(ctx: &Arc<AppContext>) -> Value {
+    let job_ctx = Arc::clone(ctx);
+    enqueue_config_write(ctx, move || Ok(load_config(&job_ctx)))
         .await
         .unwrap_or_else(|_| {
-            let _config_guard = CONFIG_WRITE_LOCK.lock();
-            load_config()
+            let _config_guard = ctx.config.write_lock.lock();
+            load_config(ctx)
         })
 }
 
-pub(crate) fn load_config_blocking() -> Value {
-    config_write_queue()
-        .run_sync(|| {
-            let _config_guard = CONFIG_WRITE_LOCK.lock();
-            Ok(load_config())
+pub(crate) fn load_config_blocking(ctx: &Arc<AppContext>) -> Value {
+    let job_ctx = Arc::clone(ctx);
+    ctx.config
+        .queue()
+        .run_sync(move || {
+            let _config_guard = job_ctx.config.write_lock.lock();
+            Ok(load_config(&job_ctx))
         })
         .unwrap_or_else(|_| {
-            let _config_guard = CONFIG_WRITE_LOCK.lock();
-            load_config()
+            let _config_guard = ctx.config.write_lock.lock();
+            load_config(ctx)
         })
 }
 
-pub(crate) fn drain_config_writes() {
-    if let Some(queue) = CONFIG_WRITE_QUEUE.get() {
+pub(crate) fn drain_config_writes(ctx: &AppContext) {
+    if let Some(queue) = ctx.config.existing_queue() {
         let _ = queue.drain();
     }
-}
-
-pub fn init_app_handle(app: &AppHandle) {
-    let _ = APP_HANDLE.set(app.clone());
 }
 
 // ── Config helpers ──
@@ -263,15 +309,19 @@ enum AccountSeed {
 //      non-overwriting hard link, so a concurrent writer can never be clobbered.
 // Only config.json is seeded: sibling files (private keys) are never copied.
 // Account-local publish or read failures suppress default-config saves for the
-// process (CONFIG_SEED_PENDING) so the next launch can retry instead of masking
+// context (seed_pending) so the next launch can retry instead of masking
 // user settings with defaults.
 // Dev builds resolve the anchor dir itself as the data dir, so the existing
 // target check makes this a natural no-op there.
-pub fn migrate_legacy_config() {
-    migrate_legacy_config_with(account_dirs(), legacy_release_data_config())
+pub fn migrate_legacy_config(ctx: &AppContext) {
+    migrate_legacy_config_with(ctx, account_dirs(), legacy_release_data_config())
 }
 
-fn migrate_legacy_config_with(dirs: Result<AccountDirs, String>, legacy: Option<PathBuf>) {
+fn migrate_legacy_config_with(
+    ctx: &AppContext,
+    dirs: Result<AccountDirs, String>,
+    legacy: Option<PathBuf>,
+) {
     let dirs = match dirs {
         Ok(dirs) => dirs,
         Err(error) => {
@@ -285,7 +335,7 @@ fn migrate_legacy_config_with(dirs: Result<AccountDirs, String>, legacy: Option<
     };
     let anchor = dirs.anchor_config_path();
     let target_dir = dirs.default_data_dir();
-    match seed_account_config(&anchor, &target_dir, legacy.as_deref()) {
+    match seed_account_config(ctx, &anchor, &target_dir, legacy.as_deref()) {
         AccountSeed::Seeded => eprintln!(
             "[zterm] seeded the account config in {}",
             target_dir.join("config.json").display()
@@ -316,6 +366,7 @@ fn legacy_release_data_config_from(exe_dir: Option<&std::path::Path>) -> Option<
 }
 
 fn seed_account_config(
+    ctx: &AppContext,
     anchor: &std::path::Path,
     target_dir: &std::path::Path,
     legacy: Option<&std::path::Path>,
@@ -325,7 +376,7 @@ fn seed_account_config(
         // Every failure path funnels here — a remnant that cannot be cleared
         // or a publish that cannot land: nothing was published, and saves
         // stay suppressed until the next launch retries the seed.
-        CONFIG_SEED_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+        ctx.config.seed_pending.store(true, Ordering::SeqCst);
     }
     outcome
 }
@@ -542,23 +593,23 @@ pub(crate) fn sanitize_config(raw: Value) -> (Value, bool) {
     (merged, false)
 }
 
-pub(crate) fn load_config() -> Value {
-    load_config_with(account_dirs())
+pub(crate) fn load_config(ctx: &AppContext) -> Value {
+    load_config_with(ctx, account_dirs())
 }
 
 /// Split from the environment lookup for unit tests: without account roots
 /// the load returns defaults with saves suppressed — a later save must not
 /// plant those defaults into a shared working directory.
-fn load_config_with(dirs: Result<AccountDirs, String>) -> Value {
+fn load_config_with(ctx: &AppContext, dirs: Result<AccountDirs, String>) -> Value {
     let dirs = match dirs {
         Ok(dirs) => dirs,
         Err(error) => {
             eprintln!("[zterm] config load failed closed: {error}");
-            CONFIG_PERSIST_SUPPRESSED.store(true, std::sync::atomic::Ordering::SeqCst);
+            ctx.config.persist_suppressed.store(true, Ordering::SeqCst);
             return default_config();
         }
     };
-    load_config_from(&dirs.config_path(), &dirs.anchor_config_path())
+    load_config_from(ctx, &dirs.config_path(), &dirs.anchor_config_path())
 }
 
 /// A loaded config plus where it came from. The anchor mirror is a recovery
@@ -573,11 +624,16 @@ pub(crate) struct ConfigSnapshot {
 /// IO condition, not corruption), read the anchor's recovery copy back.
 /// A readable primary still wins; save_config uses this same precedence to
 /// decide whether an anchor-only write is authoritative. Split for unit tests.
-pub(crate) fn load_config_from(path: &std::path::Path, anchor: &std::path::Path) -> Value {
-    load_config_from_with_source(path, anchor).config
+pub(crate) fn load_config_from(
+    ctx: &AppContext,
+    path: &std::path::Path,
+    anchor: &std::path::Path,
+) -> Value {
+    load_config_from_with_source(ctx, path, anchor).config
 }
 
 pub(crate) fn load_config_from_with_source(
+    ctx: &AppContext,
     path: &std::path::Path,
     anchor: &std::path::Path,
 ) -> ConfigSnapshot {
@@ -590,7 +646,7 @@ pub(crate) fn load_config_from_with_source(
                 if let Ok(raw) = serde_json::from_str::<Value>(&content) {
                     let (merged, corrupt) = sanitize_config(raw);
                     if !corrupt {
-                        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+                        ctx.config.persist_suppressed.store(false, Ordering::SeqCst);
                         return ConfigSnapshot {
                             config: merged,
                             from_anchor: false,
@@ -599,14 +655,14 @@ pub(crate) fn load_config_from_with_source(
                 }
                 // Corrupt config: back up the original file and notify the renderer (once only),
                 // so later saves don't silently overwrite user data (SSH profiles / encrypted passwords) with defaults
-                if !CONFIG_CORRUPT_HANDLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    backup_corrupt_config(path);
+                if !ctx.config.corrupt_handled.swap(true, Ordering::SeqCst) {
+                    backup_corrupt_config(ctx, path);
                 }
                 // Corruption is a known state (remnants backed up above), so
                 // saving defaults is safe — clear any stale suppression from
                 // an earlier unreadable load instead of refusing saves until
                 // the process restarts.
-                CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+                ctx.config.persist_suppressed.store(false, Ordering::SeqCst);
                 return ConfigSnapshot {
                     config: default_config(),
                     from_anchor: false,
@@ -637,7 +693,7 @@ pub(crate) fn load_config_from_with_source(
                         if let Value::Object(ref mut m) = merged {
                             m.remove("dataDir");
                         }
-                        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+                        ctx.config.persist_suppressed.store(false, Ordering::SeqCst);
                         return ConfigSnapshot {
                             config: merged,
                             from_anchor: true,
@@ -648,8 +704,8 @@ pub(crate) fn load_config_from_with_source(
                 // rebuild the anchor with defaults so the next launch does not
                 // re-detect (and re-back-up) the same corruption and the fallback
                 // mirror keeps working. Same notify-once policy as the branch above.
-                if !CONFIG_CORRUPT_HANDLED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    backup_corrupt_config(anchor);
+                if !ctx.config.corrupt_handled.swap(true, Ordering::SeqCst) {
+                    backup_corrupt_config(ctx, anchor);
                     if let Some(parent) = anchor.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
@@ -674,7 +730,9 @@ pub(crate) fn load_config_from_with_source(
     // with factory defaults. With nothing unreadable (files simply absent, or
     // corruption already backed up) the state is known — clear any stale
     // suppression so first-run saving keeps working.
-    CONFIG_PERSIST_SUPPRESSED.store(read_failed, std::sync::atomic::Ordering::SeqCst);
+    ctx.config
+        .persist_suppressed
+        .store(read_failed, Ordering::SeqCst);
     ConfigSnapshot {
         config: default_config(),
         from_anchor: false,
@@ -683,51 +741,54 @@ pub(crate) fn load_config_from_with_source(
 
 /// Copy a corrupt config file aside as a timestamped sibling and notify the
 /// renderer, before any later save overwrites the remnants. The once-per-
-/// process notification cadence is the caller's CONFIG_CORRUPT_HANDLED
-/// check. Split from load_config_from's file IO for unit testing.
-fn backup_corrupt_config(path: &std::path::Path) {
+/// context notification cadence is the caller's `corrupt_handled` check.
+/// Split from load_config_from's file IO for unit testing.
+fn backup_corrupt_config(ctx: &AppContext, path: &std::path::Path) {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let backup = path.with_file_name(format!("config.json.corrupt-{}", ts));
     let _ = std::fs::copy(path, &backup);
-    if let Some(app) = APP_HANDLE.get() {
-        let _ = app.emit("config-corrupted", json!({}));
-    }
+    ctx.sink.emit("config-corrupted", json!({}));
 }
 
-pub(crate) fn save_config(config: &Value) -> Result<(), String> {
-    save_config_with(account_dirs(), config)
+pub(crate) fn save_config(ctx: &AppContext, config: &Value) -> Result<(), String> {
+    save_config_with(ctx, account_dirs(), config)
 }
 
 /// Split from the environment lookup for unit tests: without account roots
 /// there is no account-owned path to write, so the save fails loudly rather
 /// than touching a shared location.
-fn save_config_with(dirs: Result<AccountDirs, String>, config: &Value) -> Result<(), String> {
+fn save_config_with(
+    ctx: &AppContext,
+    dirs: Result<AccountDirs, String>,
+    config: &Value,
+) -> Result<(), String> {
     let dirs = dirs.map_err(|error| {
         eprintln!("[zterm] config save failed closed: {error}");
         error
     })?;
-    save_config_to(&dirs.config_path(), &dirs.anchor_config_path(), config)
+    save_config_to(ctx, &dirs.config_path(), &dirs.anchor_config_path(), config)
 }
 
 /// Save body split from save_config's path resolution for unit testing
-/// (passes explicit paths). Refuses to write while CONFIG_PERSIST_SUPPRESSED
+/// (passes explicit paths). Refuses to write while `persist_suppressed`
 /// is set: the last load returned defaults without reading an existing
 /// (locked/unreadable) config, and writing now would replace its contents —
 /// SSH profiles, encrypted passwords — with factory defaults once the IO
 /// condition heals. The next successful load clears the flag and saving
 /// resumes automatically (every save_* command re-loads before saving).
-/// Also refuses while CONFIG_SEED_PENDING is set: the account seed failed to
+/// Also refuses while `seed_pending` is set: the account seed failed to
 /// publish, and a save now could plant derived defaults over the seed
 /// source's data; the next launch retries the seed instead.
 pub(crate) fn save_config_to(
+    ctx: &AppContext,
     path: &std::path::Path,
     anchor: &std::path::Path,
     config: &Value,
 ) -> Result<(), String> {
-    if CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst) {
+    if ctx.config.persist_suppressed.load(Ordering::SeqCst) {
         eprintln!(
             "[zterm] config save suppressed: the config was unreadable at load, refusing to overwrite it with defaults"
         );
@@ -736,7 +797,7 @@ pub(crate) fn save_config_to(
                 .to_string(),
         );
     }
-    if CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst) {
+    if ctx.config.seed_pending.load(Ordering::SeqCst) {
         eprintln!(
             "[zterm] config save suppressed: the account config seed did not complete; it retries on the next launch"
         );
@@ -851,20 +912,21 @@ fn window_state_to_config(state: &WindowState) -> Value {
     })
 }
 
-pub fn load_window_state() -> Option<WindowState> {
-    window_state_from_config(&load_config_blocking())
+pub fn load_window_state(ctx: &Arc<AppContext>) -> Option<WindowState> {
+    window_state_from_config(&load_config_blocking(ctx))
 }
 
-pub fn save_window_state(state: &WindowState) {
+pub fn save_window_state(ctx: &Arc<AppContext>, state: &WindowState) {
     let state = state.clone();
+    let job_ctx = Arc::clone(ctx);
     // Enqueue onto the FIFO config writer so CloseRequested never stalls the
-    // UI thread on CONFIG_WRITE_LOCK; quit_ready drains with a bounded timeout.
-    if let Err(e) = enqueue_config_write_detached("save-window-state", false, move || {
-        let mut config = load_config();
+    // UI thread on write_lock; quit_ready drains with a bounded timeout.
+    if let Err(e) = enqueue_config_write_detached(ctx, "save-window-state", false, move || {
+        let mut config = load_config(&job_ctx);
         if let Value::Object(ref mut c) = config {
             c.insert("window".into(), window_state_to_config(&state));
         }
-        save_config(&config)
+        save_config(&job_ctx, &config)
     }) {
         eprintln!("[zterm] save-window-state enqueue failed: {e}");
     }
@@ -1112,18 +1174,12 @@ fn restore_default_data_dir(
     .map_err(|e| format!("write {}: {e}", anchor_config.display()))
 }
 
-// The corrupt-config backup is once-per-process (CONFIG_CORRUPT_HANDLED):
-// serialize tests that trip the flag so they cannot flip each other's
-// guard between the reset and the load call.
-#[cfg(test)]
-pub(crate) static CORRUPT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::account_dirs::config_test_dir;
+    use crate::event_sink::RecordingEventSink;
     use parking_lot::Mutex;
-    use std::sync::Arc;
 
     #[test]
     fn default_config_shape() {
@@ -1227,7 +1283,7 @@ mod tests {
 
     #[test]
     fn load_config_from_reads_back_anchor_when_data_dir_config_missing() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         // The data dir staying unwritable must not reset settings to factory:
         // the anchor mirror (written by save_config's fallback) is read back.
         let dir = config_test_dir("anchor-readback");
@@ -1244,7 +1300,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let cfg = load_config_from(&data_dir_config, &anchor);
+        let cfg = load_config_from(&ctx, &data_dir_config, &anchor);
         assert_eq!(cfg["appearance"]["fontSize"], 18);
         assert_eq!(cfg["quickCommands"][0]["name"], "uptime");
         // Defaults still fill the gaps, and the pointer does not leak into the
@@ -1256,7 +1312,7 @@ mod tests {
 
     #[test]
     fn load_config_from_prefers_data_dir_config_over_anchor() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("data-dir-first");
         let data_dir_config = dir.join("data").join("config.json");
         let anchor = dir.join("anchor").join("config.json");
@@ -1272,26 +1328,24 @@ mod tests {
             serde_json::to_string(&json!({ "appearance": { "fontSize": 18 } })).unwrap(),
         )
         .unwrap();
-        let cfg = load_config_from(&data_dir_config, &anchor);
+        let cfg = load_config_from(&ctx, &data_dir_config, &anchor);
         assert_eq!(cfg["appearance"]["fontSize"], 12);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn load_config_from_defaults_when_nothing_readable() {
-        // The corrupt-anchor branch below trips the once-per-process backup
-        // flag; hold the shared lock so flag-sensitive tests stay isolated.
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("nothing");
         let missing = dir.join("missing").join("config.json");
         // Both missing → factory defaults.
-        let cfg = load_config_from(&missing, &missing);
+        let cfg = load_config_from(&ctx, &missing, &missing);
         assert_eq!(cfg, default_config());
         // Anchor present but not an object → defaults, no panic.
         let anchor = dir.join("anchor").join("config.json");
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
         std::fs::write(&anchor, "[1,2,3]").unwrap();
-        let cfg = load_config_from(&missing, &anchor);
+        let cfg = load_config_from(&ctx, &missing, &anchor);
         assert_eq!(cfg, default_config());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1305,8 +1359,7 @@ mod tests {
         // defeats the backup copy), and the anchor mirror is consulted so a
         // later save does not overwrite the unreadable config with factory
         // defaults.
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_CORRUPT_HANDLED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("io-read-fail");
         let data_dir_config = dir.join("data").join("config.json");
         let anchor = dir.join("anchor").join("config.json");
@@ -1336,7 +1389,7 @@ mod tests {
                 .open(&data_dir_config)
                 .unwrap()
         };
-        let cfg = load_config_from(&data_dir_config, &anchor);
+        let cfg = load_config_from(&ctx, &data_dir_config, &anchor);
         drop(lock);
         // The anchor mirror is read back (dataDir stays out of the effective
         // config), not factory defaults.
@@ -1354,7 +1407,7 @@ mod tests {
             backups.is_empty(),
             "no corrupt backup expected, got {backups:?}"
         );
-        assert!(!CONFIG_CORRUPT_HANDLED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.corrupt_handled.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1365,8 +1418,7 @@ mod tests {
         // not be "rebuilt" with defaults — that would clobber the fallback
         // mirror under exactly the read-blocked-but-writable conditions (ACL,
         // released lock) the mirror exists for.
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_CORRUPT_HANDLED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("anchor-io-read-fail");
         let data_dir_config = dir.join("data").join("config.json");
         let anchor = dir.join("anchor").join("config.json");
@@ -1384,7 +1436,7 @@ mod tests {
                 .open(&anchor)
                 .unwrap()
         };
-        let cfg = load_config_from(&data_dir_config, &anchor);
+        let cfg = load_config_from(&ctx, &data_dir_config, &anchor);
         drop(lock);
         // Nothing readable → factory defaults, but the mirror survives
         // byte-identical: no backup copy, no rebuild, no notification flag.
@@ -1400,11 +1452,8 @@ mod tests {
             backups.is_empty(),
             "no corrupt backup expected, got {backups:?}"
         );
-        assert!(!CONFIG_CORRUPT_HANDLED.load(std::sync::atomic::Ordering::SeqCst));
-        // The unreadable anchor also sets the save-suppression flag now; reset
-        // it so this test does not refuse writes in later save tests.
-        assert!(CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!ctx.config.corrupt_handled.load(Ordering::SeqCst));
+        assert!(ctx.config.persist_suppressed.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1417,9 +1466,7 @@ mod tests {
         // saves) would overwrite the still-unreadable files with factory
         // defaults the moment writability returns, losing SSH profiles and
         // encrypted passwords.
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_CORRUPT_HANDLED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("double-read-fail-suppress");
         let data_dir_config = dir.join("data").join("config.json");
         let anchor = dir.join("anchor").join("config.json");
@@ -1451,12 +1498,13 @@ mod tests {
                 .open(&anchor)
                 .unwrap()
         };
-        let cfg = load_config_from(&data_dir_config, &anchor);
+        let cfg = load_config_from(&ctx, &data_dir_config, &anchor);
         // Double read failure → defaults, but flagged as unsafe to persist.
         assert_eq!(cfg, default_config());
-        assert!(CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(ctx.config.persist_suppressed.load(Ordering::SeqCst));
         // The suppressed save is refused outright, before any write attempt.
         let err = save_config_to(
+            &ctx,
             &data_dir_config,
             &anchor,
             &json!({ "appearance": { "fontSize": 99 } }),
@@ -1477,18 +1525,17 @@ mod tests {
         // Recovery: with the locks gone, a successful read clears the
         // suppression and saving resumes — persisting the real config, not
         // the defaults that the failed load produced.
-        let mut recovered = load_config_from(&data_dir_config, &anchor);
+        let mut recovered = load_config_from(&ctx, &data_dir_config, &anchor);
         assert_eq!(recovered["appearance"]["fontSize"], 12);
-        assert!(!CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.persist_suppressed.load(Ordering::SeqCst));
         if let Value::Object(ref mut m) = recovered {
             m.insert("quickCommands".into(), json!([{ "name": "uptime" }]));
         }
-        save_config_to(&data_dir_config, &anchor, &recovered).unwrap();
+        save_config_to(&ctx, &data_dir_config, &anchor, &recovered).unwrap();
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&data_dir_config).unwrap()).unwrap();
         assert_eq!(written["appearance"]["fontSize"], 12);
         assert_eq!(written["quickCommands"][0]["name"], "uptime");
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1498,17 +1545,16 @@ mod tests {
         // save), so the corrupt branch must reconcile the suppression flag:
         // a stale suppression from an earlier unreadable load would otherwise
         // refuse every save until the process restarts.
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_CORRUPT_HANDLED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_PERSIST_SUPPRESSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
+        ctx.config.persist_suppressed.store(true, Ordering::SeqCst);
         let dir = config_test_dir("corrupt-clears-suppress");
         let data_dir_config = dir.join("data").join("config.json");
         let anchor = dir.join("anchor").join("config.json");
         std::fs::create_dir_all(data_dir_config.parent().unwrap()).unwrap();
         std::fs::write(&data_dir_config, "{ not json").unwrap();
-        let cfg = load_config_from(&data_dir_config, &anchor);
+        let cfg = load_config_from(&ctx, &data_dir_config, &anchor);
         assert_eq!(cfg, default_config());
-        assert!(!CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.persist_suppressed.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1519,9 +1565,7 @@ mod tests {
         // recovers through the anchor mirror is the long-standing path — the
         // flag must NOT be set and the recovered settings must keep saving
         // (old behavior, now guarded against regression).
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_CORRUPT_HANDLED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("single-read-fail-recover");
         let data_dir_config = dir.join("data").join("config.json");
         let anchor = dir.join("anchor").join("config.json");
@@ -1549,14 +1593,14 @@ mod tests {
                 .open(&data_dir_config)
                 .unwrap()
         };
-        let cfg = load_config_from(&data_dir_config, &anchor);
+        let cfg = load_config_from(&ctx, &data_dir_config, &anchor);
         assert_eq!(cfg["appearance"]["fontSize"], 18);
         // Single read failure with a successful mirror recovery: not suppressed.
-        assert!(!CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.persist_suppressed.load(Ordering::SeqCst));
         drop(data_lock);
         // Saving the recovered settings still works (writes them back to the
         // data dir now that it is writable again).
-        save_config_to(&data_dir_config, &anchor, &cfg).unwrap();
+        save_config_to(&ctx, &data_dir_config, &anchor, &cfg).unwrap();
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&data_dir_config).unwrap()).unwrap();
         assert_eq!(written["appearance"]["fontSize"], 18);
@@ -1578,17 +1622,16 @@ mod tests {
                 .open(&anchor2)
                 .unwrap()
         };
-        let cfg2 = load_config_from(&data2, &anchor2);
+        let cfg2 = load_config_from(&ctx, &data2, &anchor2);
         assert_eq!(cfg2, default_config());
-        assert!(CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
-        let err2 = save_config_to(&data2, &anchor2, &cfg2)
+        assert!(ctx.config.persist_suppressed.load(Ordering::SeqCst));
+        let err2 = save_config_to(&ctx, &data2, &anchor2, &cfg2)
             .expect_err("saving unreadable-mirror defaults must be refused");
         assert!(err2.contains("suppressed"), "unexpected error text: {err2}");
         drop(anchor2_lock);
         // Nothing was written: no defaults file created, mirror untouched.
         assert!(!data2.exists());
         assert_eq!(std::fs::read_to_string(&anchor2).unwrap(), anchor2_content);
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
     }
@@ -1597,26 +1640,25 @@ mod tests {
     fn load_config_from_missing_configs_keep_first_run_save_working() {
         // Fresh-install control: no config anywhere → defaults genuinely are
         // the state, suppression must stay off so the very first save lands.
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("first-run-save");
         let data_dir_config = dir.join("data").join("config.json");
         let anchor = dir.join("anchor").join("config.json");
-        let cfg = load_config_from(&data_dir_config, &anchor);
+        let cfg = load_config_from(&ctx, &data_dir_config, &anchor);
         assert_eq!(cfg, default_config());
-        assert!(!CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
-        save_config_to(&data_dir_config, &anchor, &cfg).unwrap();
+        assert!(!ctx.config.persist_suppressed.load(Ordering::SeqCst));
+        save_config_to(&ctx, &data_dir_config, &anchor, &cfg).unwrap();
         assert!(data_dir_config.exists());
-        let reloaded = load_config_from(&data_dir_config, &anchor);
+        let reloaded = load_config_from(&ctx, &data_dir_config, &anchor);
         assert_eq!(reloaded, cfg);
         // With every file absent the on-disk state is known, so a stale
         // suppression (e.g. the user deleted the unreadable files while the
         // app ran) must clear instead of wedging saves forever.
-        CONFIG_PERSIST_SUPPRESSED.store(true, std::sync::atomic::Ordering::SeqCst);
+        ctx.config.persist_suppressed.store(true, Ordering::SeqCst);
         let gone = dir.join("gone").join("config.json");
-        let cfg2 = load_config_from(&gone, &gone);
+        let cfg2 = load_config_from(&ctx, &gone, &gone);
         assert_eq!(cfg2, default_config());
-        assert!(!CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.persist_suppressed.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1815,17 +1857,21 @@ mod tests {
     fn load_config_from_backs_up_and_rebuilds_corrupt_anchor() {
         // A corrupt anchor must not be silently replaced by defaults: the
         // remnants survive as a timestamped copy, the renderer is notified
-        // (once per process), and the anchor is rebuilt as valid JSON so the
+        // (once per context), and the anchor is rebuilt as valid JSON so the
         // next launch does not re-detect the same corruption.
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_CORRUPT_HANDLED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let sink = Arc::new(RecordingEventSink::new());
+        let ctx = AppContext::new(Arc::clone(&sink) as Arc<dyn crate::event_sink::EventSink>);
         let dir = config_test_dir("anchor-corrupt");
         let data_dir_config = dir.join("data").join("config.json");
         let anchor = dir.join("anchor").join("config.json");
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
         std::fs::write(&anchor, "{ not json").unwrap();
-        let cfg = load_config_from(&data_dir_config, &anchor);
+        let cfg = load_config_from(&ctx, &data_dir_config, &anchor);
         assert_eq!(cfg, default_config());
+        assert_eq!(
+            sink.events(),
+            vec![("config-corrupted".to_string(), json!({}))]
+        );
         let anchor_parent = anchor.parent().unwrap();
         let backups: Vec<String> = std::fs::read_dir(anchor_parent)
             .unwrap()
@@ -1886,24 +1932,23 @@ mod tests {
 
     #[test]
     fn missing_primary_write_failure_succeeds_through_authoritative_anchor() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("missing-primary-anchor-success");
         let primary = dir.join("data/config.json");
         let anchor = dir.join("anchor/config.json");
         // Make the parent path a regular file so the primary atomic write fails
         // without creating a primary config, matching an unwritable data dir.
         std::fs::write(primary.parent().unwrap(), "blocker").unwrap();
-        let mut config = load_config_from(&primary, &anchor);
+        let mut config = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(config, default_config());
         config["appearance"]["fontSize"] = json!(20);
 
-        save_config_to(&primary, &anchor, &config).unwrap();
+        save_config_to(&ctx, &primary, &anchor, &config).unwrap();
 
         assert!(!primary.exists());
-        let reloaded = load_config_from(&primary, &anchor);
+        let reloaded = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(reloaded["appearance"]["fontSize"], 20);
-        assert!(!CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.persist_suppressed.load(Ordering::SeqCst));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1911,8 +1956,7 @@ mod tests {
     #[cfg(windows)]
     fn unreadable_primary_write_failure_stays_loud_when_stale_primary_can_return() {
         use std::os::windows::fs::OpenOptionsExt;
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("unreadable-primary-anchor-failure");
         let primary = dir.join("data/config.json");
         let anchor = dir.join("anchor/config.json");
@@ -1931,11 +1975,11 @@ mod tests {
             .share_mode(0)
             .open(&primary)
             .unwrap();
-        let mut config = load_config_from(&primary, &anchor);
+        let mut config = load_config_from(&ctx, &primary, &anchor);
         assert_eq!(config["appearance"]["fontSize"], 18);
         config["appearance"]["fontSize"] = json!(20);
 
-        let error = save_config_to(&primary, &anchor, &config).unwrap_err();
+        let error = save_config_to(&ctx, &primary, &anchor, &config).unwrap_err();
         assert!(
             error.contains("active configuration was not saved"),
             "{error}"
@@ -1946,7 +1990,7 @@ mod tests {
 
         drop(lock);
         assert_eq!(
-            load_config_from(&primary, &anchor)["appearance"]["fontSize"],
+            load_config_from(&ctx, &primary, &anchor)["appearance"]["fontSize"],
             12
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -1956,8 +2000,7 @@ mod tests {
     #[cfg(windows)]
     fn readable_primary_write_failure_never_reports_recovery_as_saved() {
         use std::os::windows::fs::OpenOptionsExt;
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("readable-write-failure");
         let primary = dir.join("data/config.json");
         let anchor = dir.join("anchor/config.json");
@@ -1975,10 +2018,10 @@ mod tests {
             .open(&primary)
             .unwrap();
         for size in [18, 20] {
-            let mut config = load_config_from(&primary, &anchor);
+            let mut config = load_config_from(&ctx, &primary, &anchor);
             assert_eq!(config["appearance"]["fontSize"], 12);
             config["appearance"]["fontSize"] = json!(size);
-            let error = save_config_to(&primary, &anchor, &config).unwrap_err();
+            let error = save_config_to(&ctx, &primary, &anchor, &config).unwrap_err();
             assert!(
                 error.contains("active configuration was not saved"),
                 "{error}"
@@ -1991,17 +2034,17 @@ mod tests {
                 primary.parent().unwrap().to_string_lossy().as_ref()
             );
             assert_eq!(
-                load_config_from(&primary, &anchor)["appearance"]["fontSize"],
+                load_config_from(&ctx, &primary, &anchor)["appearance"]["fontSize"],
                 12
             );
         }
         drop(lock);
-        let mut recovered = load_config_from(&dir.join("missing.json"), &anchor);
+        let mut recovered = load_config_from(&ctx, &dir.join("missing.json"), &anchor);
         assert_eq!(recovered["appearance"]["fontSize"], 20);
         recovered["appearance"]["fontSize"] = json!(22);
-        save_config_to(&primary, &anchor, &recovered).unwrap();
+        save_config_to(&ctx, &primary, &anchor, &recovered).unwrap();
         assert_eq!(
-            load_config_from(&primary, &anchor)["appearance"]["fontSize"],
+            load_config_from(&ctx, &primary, &anchor)["appearance"]["fontSize"],
             22
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -2011,7 +2054,7 @@ mod tests {
     #[cfg(windows)]
     fn data_dir_switch_current_read_failure_preserves_targets_and_pointer() {
         use std::os::windows::fs::OpenOptionsExt;
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("migration-current-read-failure");
         let primary = dir.join("current/config.json");
         let anchor = dir.join("anchor/config.json");
@@ -2031,10 +2074,10 @@ mod tests {
         let pointer_before = std::fs::read_to_string(&anchor).unwrap();
         let default_before = std::fs::read_to_string(&default).unwrap();
         assert_eq!(
-            load_config_from(&primary, &anchor)["appearance"]["fontSize"],
+            load_config_from(&ctx, &primary, &anchor)["appearance"]["fontSize"],
             27
         );
-        assert!(!CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.persist_suppressed.load(Ordering::SeqCst));
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -2068,8 +2111,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn failed_save_leaves_invalid_recovery_anchor_unchanged() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let dir = config_test_dir("invalid-recovery-anchor");
         let primary = dir.join("current/config.json");
         let anchor = dir.join("anchor/config.json");
@@ -2085,6 +2127,7 @@ mod tests {
         std::fs::create_dir_all(anchor.parent().unwrap()).unwrap();
         std::fs::write(&anchor, "{\"dataDir\":").unwrap();
         let save_res = save_config_to(
+            &ctx,
             &primary,
             &anchor,
             &json!({ "appearance": { "fontSize": 20 } }),
@@ -2093,7 +2136,7 @@ mod tests {
         assert!(save_res.is_err());
         assert_eq!(std::fs::read_to_string(&anchor).unwrap(), "{\"dataDir\":");
         assert_eq!(
-            load_config_from(&primary, &anchor)["appearance"]["fontSize"],
+            load_config_from(&ctx, &primary, &anchor)["appearance"]["fontSize"],
             12
         );
         assert!(crate::config_atomic::temp_siblings(primary.parent().unwrap()).is_empty());
@@ -2101,8 +2144,9 @@ mod tests {
     }
 
     #[test]
-    fn data_dir_switch_uses_successful_current_read_over_stale_suppression() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
+    fn data_dir_switch_migrates_current_config() {
+        // set_data_dir_from does not take &AppContext, so persistence-suppression
+        // flags are unreachable at compile time.
         let dir = config_test_dir("migration-current-success");
         let primary = dir.join("current/config.json");
         let anchor = dir.join("anchor/config.json");
@@ -2113,7 +2157,6 @@ mod tests {
             &json!({ "appearance": { "fontSize": 27 } }),
         )
         .unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(true, std::sync::atomic::Ordering::SeqCst);
         let switched = set_data_dir_from(
             &primary,
             &anchor,
@@ -2121,7 +2164,6 @@ mod tests {
             &target.to_string_lossy(),
             false,
         );
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(switched["ok"], true);
         let migrated: Value =
             serde_json::from_str(&std::fs::read_to_string(target.join("config.json")).unwrap())
@@ -2135,7 +2177,6 @@ mod tests {
 
     #[test]
     fn data_dir_switch_corrupt_source_is_read_only() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
         let dir = config_test_dir("migration-corrupt-source");
         let primary = dir.join("current/config.json");
         let anchor = dir.join("anchor/config.json");
@@ -2390,6 +2431,7 @@ mod tests {
 
     #[test]
     fn account_seed_prefers_the_legacy_release_config_over_the_anchor_mirror() {
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-legacy-first");
         let anchor = root.join("anchor/config.json");
         let target_dir = root.join("users/a/AppData/Local/ZTerm");
@@ -2403,7 +2445,7 @@ mod tests {
             &json!({ "appearance": { "fontSize": 21 }, "lastTabs": ["legacy-tab"] }),
         );
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Seeded
         );
         let seeded = read_json(&target_dir.join("config.json"));
@@ -2423,6 +2465,7 @@ mod tests {
 
     #[test]
     fn account_seed_preserves_in_account_legacy_config_verbatim() {
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-in-account-legacy");
         let anchor = root.join("users/a/AppData/Roaming/ZTerm/config.json");
         let target_dir = root.join("users/a/AppData/Local/ZTerm");
@@ -2445,7 +2488,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Seeded
         );
         let seeded = read_json(&target_dir.join("config.json"));
@@ -2465,6 +2508,7 @@ mod tests {
 
     #[test]
     fn account_seed_preserves_anchor_mirror_verbatim() {
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-anchor-verbatim");
         let anchor = root.join("users/a/AppData/Roaming/ZTerm/config.json");
         let target_dir = root.join("users/a/AppData/Local/ZTerm");
@@ -2486,7 +2530,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, None),
+            seed_account_config(&ctx, &anchor, &target_dir, None),
             AccountSeed::Seeded
         );
         let seeded = read_json(&target_dir.join("config.json"));
@@ -2502,6 +2546,7 @@ mod tests {
 
     #[test]
     fn account_seed_sanitizes_external_legacy_config_fields() {
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-external-sanitize");
         let anchor = root.join("users/a/AppData/Roaming/ZTerm/config.json");
         let target_dir = root.join("users/a/AppData/Local/ZTerm");
@@ -2543,7 +2588,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Seeded
         );
         let seeded_path = target_dir.join("config.json");
@@ -2569,7 +2614,7 @@ mod tests {
         assert!(seeded["sshProfiles"][0].get("privateKeyPath").is_none());
         assert!(seeded["sshProfiles"][0].get("loginScripts").is_none());
 
-        let loaded = load_config_from(&seeded_path, &anchor);
+        let loaded = load_config_from(&ctx, &seeded_path, &anchor);
         assert_eq!(loaded["lastTabs"], json!([]));
         assert_eq!(loaded["profiles"][0]["id"], "powershell");
         assert_eq!(loaded["sshProfiles"][0]["host"], "192.0.2.5");
@@ -2578,6 +2623,7 @@ mod tests {
 
     #[test]
     fn account_seed_filters_appearance_to_visual_keys_and_keeps_explicit_osc52_false() {
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-appearance-filter");
         let anchor = root.join("users/a/AppData/Roaming/ZTerm/config.json");
         let target = root.join("users/a/AppData/Local/ZTerm");
@@ -2599,7 +2645,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            seed_account_config(&anchor, &target, Some(&legacy)),
+            seed_account_config(&ctx, &anchor, &target, Some(&legacy)),
             AccountSeed::Seeded
         );
         let seeded = read_json(&target.join("config.json"));
@@ -2615,9 +2661,7 @@ mod tests {
 
     #[test]
     fn account_seed_stripped_only_external_config_falls_back_to_anchor() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
 
         let root = config_test_dir("seed-stripped-empty");
         let anchor_a = root.join("users/a/AppData/Roaming/ZTerm/config.json");
@@ -2634,10 +2678,10 @@ mod tests {
         write_json(&anchor_a, &json!({ "appearance": { "fontSize": 19 } }));
 
         assert_eq!(
-            seed_account_config(&anchor_a, &target_a, Some(&legacy_stripped)),
+            seed_account_config(&ctx, &anchor_a, &target_a, Some(&legacy_stripped)),
             AccountSeed::Seeded
         );
-        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.seed_pending.load(Ordering::SeqCst));
         assert_eq!(
             read_json(&target_a.join("config.json"))["appearance"]["fontSize"],
             19
@@ -2646,20 +2690,19 @@ mod tests {
         let anchor_b = root.join("users/b/AppData/Roaming/ZTerm/config.json");
         let target_b = root.join("users/b/AppData/Local/ZTerm");
         assert_eq!(
-            seed_account_config(&anchor_b, &target_b, Some(&legacy_stripped)),
+            seed_account_config(&ctx, &anchor_b, &target_b, Some(&legacy_stripped)),
             AccountSeed::Skipped
         );
-        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.seed_pending.load(Ordering::SeqCst));
 
         let mut cfg = default_config();
         cfg["appearance"]["fontSize"] = json!(24);
-        save_config_to(&target_b.join("config.json"), &anchor_b, &cfg).unwrap();
+        save_config_to(&ctx, &target_b.join("config.json"), &anchor_b, &cfg).unwrap();
         assert_eq!(
             read_json(&target_b.join("config.json"))["appearance"]["fontSize"],
             24
         );
 
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2667,9 +2710,7 @@ mod tests {
     #[cfg(windows)]
     fn account_seed_unreadable_file_branches_by_origin() {
         use std::os::windows::fs::OpenOptionsExt;
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
 
         // External non-empty file locked with share_mode(0): config_has_content is true,
         // read_and_classify_seed_file returns Err, and seed falls back to anchor without suppressing saves.
@@ -2689,10 +2730,10 @@ mod tests {
         let target_a = root.join("users/a/AppData/Local/ZTerm");
         write_json(&anchor_a, &json!({ "appearance": { "fontSize": 18 } }));
         assert_eq!(
-            seed_account_config(&anchor_a, &target_a, Some(&external_legacy)),
+            seed_account_config(&ctx, &anchor_a, &target_a, Some(&external_legacy)),
             AccountSeed::Seeded
         );
-        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.seed_pending.load(Ordering::SeqCst));
         assert_eq!(
             read_json(&target_a.join("config.json"))["appearance"]["fontSize"],
             18
@@ -2701,10 +2742,10 @@ mod tests {
         let anchor_b = root.join("users/b/AppData/Roaming/ZTerm/config.json");
         let target_b = root.join("users/b/AppData/Local/ZTerm");
         assert_eq!(
-            seed_account_config(&anchor_b, &target_b, Some(&external_legacy)),
+            seed_account_config(&ctx, &anchor_b, &target_b, Some(&external_legacy)),
             AccountSeed::Skipped
         );
-        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.seed_pending.load(Ordering::SeqCst));
         drop(ext_lock);
 
         // Account-local non-empty file locked with share_mode(0): config_has_content is true,
@@ -2722,19 +2763,24 @@ mod tests {
             .open(&in_account_legacy)
             .unwrap();
         assert_eq!(
-            seed_account_config(&anchor_c, &target_c, Some(&in_account_legacy)),
+            seed_account_config(&ctx, &anchor_c, &target_c, Some(&in_account_legacy)),
             AccountSeed::Failed
         );
-        assert!(CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
-        let save_err = save_config_to(&target_c.join("config.json"), &anchor_c, &default_config())
-            .unwrap_err();
+        assert!(ctx.config.seed_pending.load(Ordering::SeqCst));
+        let save_err = save_config_to(
+            &ctx,
+            &target_c.join("config.json"),
+            &anchor_c,
+            &default_config(),
+        )
+        .unwrap_err();
         assert!(save_err.contains("seed"), "{save_err}");
 
-        // Next launch after lock release: seed succeeds cleanly.
+        // Next launch after lock release: fresh context, seed succeeds cleanly.
         drop(local_lock);
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let retry_ctx = AppContext::for_test();
         assert_eq!(
-            seed_account_config(&anchor_c, &target_c, Some(&in_account_legacy)),
+            seed_account_config(&retry_ctx, &anchor_c, &target_c, Some(&in_account_legacy)),
             AccountSeed::Seeded
         );
         assert_eq!(
@@ -2742,15 +2788,12 @@ mod tests {
             27
         );
 
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn account_seed_invalid_external_json_falls_back_to_anchor_and_never_suppresses_saves() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
 
         let root = config_test_dir("seed-invalid-external");
         let anchor_a = root.join("users/a/AppData/Roaming/ZTerm/config.json");
@@ -2761,10 +2804,10 @@ mod tests {
         write_json(&anchor_a, &json!({ "appearance": { "fontSize": 18 } }));
 
         assert_eq!(
-            seed_account_config(&anchor_a, &target_a, Some(&legacy_bad)),
+            seed_account_config(&ctx, &anchor_a, &target_a, Some(&legacy_bad)),
             AccountSeed::Seeded
         );
-        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.seed_pending.load(Ordering::SeqCst));
         assert_eq!(
             read_json(&target_a.join("config.json"))["appearance"]["fontSize"],
             18
@@ -2773,25 +2816,25 @@ mod tests {
         let anchor_b = root.join("users/b/AppData/Roaming/ZTerm/config.json");
         let target_b = root.join("users/b/AppData/Local/ZTerm");
         assert_eq!(
-            seed_account_config(&anchor_b, &target_b, Some(&legacy_bad)),
+            seed_account_config(&ctx, &anchor_b, &target_b, Some(&legacy_bad)),
             AccountSeed::Skipped
         );
-        assert!(!CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!ctx.config.seed_pending.load(Ordering::SeqCst));
 
         let mut cfg = default_config();
         cfg["appearance"]["fontSize"] = json!(25);
-        save_config_to(&target_b.join("config.json"), &anchor_b, &cfg).unwrap();
+        save_config_to(&ctx, &target_b.join("config.json"), &anchor_b, &cfg).unwrap();
         assert_eq!(
             read_json(&target_b.join("config.json"))["appearance"]["fontSize"],
             25
         );
 
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn account_seed_falls_back_to_the_anchor_mirror_when_no_legacy_config_exists() {
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-anchor-fallback");
         let anchor = root.join("anchor/config.json");
         let target_dir = root.join("users/a/AppData/Local/ZTerm");
@@ -2801,7 +2844,7 @@ mod tests {
         // unavailable as a path (current_exe failed): both fall back to the
         // anchor mirror.
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Seeded
         );
         assert_eq!(
@@ -2810,7 +2853,7 @@ mod tests {
         );
         let target_dir_b = root.join("users/b/AppData/Local/ZTerm");
         assert_eq!(
-            seed_account_config(&anchor, &target_dir_b, None),
+            seed_account_config(&ctx, &anchor, &target_dir_b, None),
             AccountSeed::Seeded
         );
         assert_eq!(
@@ -2822,6 +2865,7 @@ mod tests {
 
     #[test]
     fn account_seed_respects_custom_pointer_and_existing_target_config() {
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-skip");
         let legacy = root.join("install/data/config.json");
         write_json(&legacy, &json!({ "appearance": { "fontSize": 21 } }));
@@ -2831,7 +2875,7 @@ mod tests {
         write_json(&anchor, &json!({ "dataDir": "D:/zterm-data" }));
         let target_dir = root.join("users/a/AppData/Local/ZTerm");
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Skipped
         );
         assert!(!target_dir.exists());
@@ -2844,7 +2888,7 @@ mod tests {
             &json!({ "appearance": { "fontSize": 30 }, "marker": "account-b" }),
         );
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Skipped
         );
         let kept = read_json(&target_dir.join("config.json"));
@@ -2855,7 +2899,7 @@ mod tests {
         std::fs::create_dir_all(&target_dir).unwrap();
         std::fs::write(target_dir.join("config.json"), "").unwrap();
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Seeded
         );
         assert_eq!(
@@ -2867,9 +2911,7 @@ mod tests {
 
     #[test]
     fn account_seed_failure_suppresses_config_saves_and_retries_next_launch() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-fail-suppress");
         let anchor = root.join("anchor/config.json");
         let target_dir = root.join("users/a/AppData/Local/ZTerm");
@@ -2880,26 +2922,31 @@ mod tests {
         std::fs::create_dir_all(root.join("users/a/AppData")).unwrap();
         std::fs::write(root.join("users/a/AppData/Local"), b"").unwrap();
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Failed
         );
         assert!(
-            CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst),
+            ctx.config.seed_pending.load(Ordering::SeqCst),
             "a failed seed must suppress saves: writing now could plant defaults over the seed source"
         );
         // Saves are refused while the seed is pending: neither the account
         // target nor the anchor may be written.
         let anchor_before = std::fs::read_to_string(&anchor).unwrap();
-        let error = save_config_to(&target_dir.join("config.json"), &anchor, &default_config())
-            .unwrap_err();
+        let error = save_config_to(
+            &ctx,
+            &target_dir.join("config.json"),
+            &anchor,
+            &default_config(),
+        )
+        .unwrap_err();
         assert!(error.contains("seed"), "{error}");
         assert_eq!(std::fs::read_to_string(&anchor).unwrap(), anchor_before);
-        // Next launch (fresh process state): the blocker is gone and the seed
+        // Next launch (fresh context): the blocker is gone and the seed
         // retry publishes the real legacy content — never masked by defaults.
         std::fs::remove_file(root.join("users/a/AppData/Local")).unwrap();
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let retry_ctx = AppContext::for_test();
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&retry_ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Seeded
         );
         assert_eq!(
@@ -2909,7 +2956,13 @@ mod tests {
         // With the seed landed, a normal save works again.
         let mut config = default_config();
         config["appearance"]["fontSize"] = json!(24);
-        save_config_to(&target_dir.join("config.json"), &anchor, &config).unwrap();
+        save_config_to(
+            &retry_ctx,
+            &target_dir.join("config.json"),
+            &anchor,
+            &config,
+        )
+        .unwrap();
         assert_eq!(
             read_json(&target_dir.join("config.json"))["appearance"]["fontSize"],
             24
@@ -2919,10 +2972,8 @@ mod tests {
 
     #[test]
     fn one_legacy_config_seeds_two_accounts_independently() {
-        // Calls save_config_to: hold the shared flag lock so a parallel test
-        // latching the seed-pending suppression cannot refuse this save.
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx_a = AppContext::for_test();
+        let ctx_b = AppContext::for_test();
         // Per-machine upgrade: the legacy shared config is readable by every
         // account (installer leaves it read-only); each account seeds its own
         // copy once and later saves never cross account boundaries.
@@ -2937,17 +2988,17 @@ mod tests {
         let anchor_b = root.join("users/b/Roaming/ZTerm/config.json");
         let target_b = root.join("users/b/Local/ZTerm");
         assert_eq!(
-            seed_account_config(&anchor_a, &target_a, Some(&legacy)),
+            seed_account_config(&ctx_a, &anchor_a, &target_a, Some(&legacy)),
             AccountSeed::Seeded
         );
         assert_eq!(
-            seed_account_config(&anchor_b, &target_b, Some(&legacy)),
+            seed_account_config(&ctx_b, &anchor_b, &target_b, Some(&legacy)),
             AccountSeed::Seeded
         );
         // Account A edits and saves; account B and the shared copy stay intact.
         let mut config = read_json(&target_a.join("config.json"));
         config["appearance"]["fontSize"] = json!(32);
-        save_config_to(&target_a.join("config.json"), &anchor_a, &config).unwrap();
+        save_config_to(&ctx_a, &target_a.join("config.json"), &anchor_a, &config).unwrap();
         assert_eq!(
             read_json(&target_a.join("config.json"))["appearance"]["fontSize"],
             32
@@ -2967,6 +3018,7 @@ mod tests {
 
     #[test]
     fn account_seed_copies_only_config_json_and_leaves_no_temp_files() {
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-copy-scope");
         let anchor = root.join("anchor/config.json");
         let target_dir = root.join("users/a/AppData/Local/ZTerm");
@@ -2981,7 +3033,12 @@ mod tests {
         std::fs::write(legacy_dir.join("id_ed25519"), "private key fixture").unwrap();
         std::fs::write(legacy_dir.join("known_hosts.json"), "{}").unwrap();
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy_dir.join("config.json"))),
+            seed_account_config(
+                &ctx,
+                &anchor,
+                &target_dir,
+                Some(&legacy_dir.join("config.json"))
+            ),
             AccountSeed::Seeded
         );
         let entries: Vec<String> = std::fs::read_dir(&target_dir)
@@ -2996,10 +3053,7 @@ mod tests {
 
     #[test]
     fn account_seed_failed_publish_leaves_no_temp_files() {
-        // Takes the shared flag lock: a Failed outcome latches the global
-        // seed-pending suppression, which must not leak into parallel tests.
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-fail-hygiene");
         let anchor = root.join("anchor/config.json");
         let legacy = root.join("install/data/config.json");
@@ -3011,7 +3065,7 @@ mod tests {
         let target_dir = root.join("users/a/AppData/Local/ZTerm");
         std::fs::create_dir_all(&target_dir).unwrap();
         std::fs::create_dir(target_dir.join("config.json")).unwrap();
-        let outcome = seed_account_config(&anchor, &target_dir, Some(&legacy));
+        let outcome = seed_account_config(&ctx, &anchor, &target_dir, Some(&legacy));
         assert_eq!(outcome, AccountSeed::Failed);
         let leftovers: Vec<String> = std::fs::read_dir(&target_dir)
             .unwrap()
@@ -3022,7 +3076,6 @@ mod tests {
             leftovers.is_empty(),
             "failed publish must clean its temp siblings: {leftovers:?}"
         );
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3030,9 +3083,7 @@ mod tests {
     #[cfg(windows)]
     fn account_seed_zero_length_target_removal_failure_suppresses_saves() {
         use std::os::windows::fs::OpenOptionsExt;
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let root = config_test_dir("seed-zerolen-remove-fail");
         let anchor = root.join("anchor/config.json");
         let target_dir = root.join("users/a/AppData/Local/ZTerm");
@@ -3048,17 +3099,22 @@ mod tests {
             .open(target_dir.join("config.json"))
             .unwrap();
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Failed
         );
         assert!(
-            CONFIG_SEED_PENDING.load(std::sync::atomic::Ordering::SeqCst),
+            ctx.config.seed_pending.load(Ordering::SeqCst),
             "a failed remnant removal must suppress saves exactly like a failed publish"
         );
-        let error = save_config_to(&target_dir.join("config.json"), &anchor, &default_config())
-            .unwrap_err();
+        let error = save_config_to(
+            &ctx,
+            &target_dir.join("config.json"),
+            &anchor,
+            &default_config(),
+        )
+        .unwrap_err();
         assert!(error.contains("seed"), "{error}");
-        // Next launch (fresh process state): the lock is gone, the remnant is
+        // Next launch (fresh context): the lock is gone, the remnant is
         // still a zero-length placeholder (the suppressed save replaced
         // nothing), and the seed publishes the legacy content over it.
         drop(lock);
@@ -3067,16 +3123,15 @@ mod tests {
             b"",
             "nothing may replace the remnant while suppressed"
         );
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let retry_ctx = AppContext::for_test();
         assert_eq!(
-            seed_account_config(&anchor, &target_dir, Some(&legacy)),
+            seed_account_config(&retry_ctx, &anchor, &target_dir, Some(&legacy)),
             AccountSeed::Seeded
         );
         assert_eq!(
             read_json(&target_dir.join("config.json"))["appearance"]["fontSize"],
             21
         );
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3135,27 +3190,25 @@ mod tests {
 
     #[test]
     fn config_pipeline_fails_closed_without_account_dirs() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let root = config_test_dir("no-account-dirs");
         let unavailable: Result<AccountDirs, String> =
             Err("no per-account profile directory is available".into());
         // Load: defaults, and saves suppressed — a later save must not plant
         // those defaults into some shared working directory.
-        let config = load_config_with(unavailable.clone());
+        let config = load_config_with(&ctx, unavailable.clone());
         assert_eq!(config, default_config());
         assert!(
-            CONFIG_PERSIST_SUPPRESSED.load(std::sync::atomic::Ordering::SeqCst),
+            ctx.config.persist_suppressed.load(Ordering::SeqCst),
             "defaults without an account dir must suppress saves"
         );
         // Save: a loud error, nothing written.
-        assert!(save_config_with(unavailable.clone(), &config).is_err());
+        assert!(save_config_with(&ctx, unavailable.clone(), &config).is_err());
         // Seed: no read or write of any location it cannot attribute to the
         // account — the shared legacy copy is left exactly as it was.
         let legacy = root.join("install/data/config.json");
         write_json(&legacy, &json!({ "appearance": { "fontSize": 21 } }));
-        migrate_legacy_config_with(unavailable, Some(legacy.clone()));
+        migrate_legacy_config_with(&ctx, unavailable, Some(legacy.clone()));
         assert_eq!(
             read_json(&legacy)["appearance"]["fontSize"],
             21,
@@ -3165,8 +3218,6 @@ mod tests {
             !root.join("ZTerm").exists(),
             "no config directory may appear beside the fixtures"
         );
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3224,31 +3275,137 @@ mod tests {
 
     #[test]
     fn config_write_queue_read_after_write_sees_committed_state() {
-        let _corrupt_lock = CORRUPT_TEST_LOCK.lock().unwrap();
-        CONFIG_PERSIST_SUPPRESSED.store(false, std::sync::atomic::Ordering::SeqCst);
-        CONFIG_SEED_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = AppContext::for_test();
         let queue = ConfigWriteQueue::spawn("zterm-test-config-raw");
         let dir = config_test_dir("config_queue_read_after_write");
         let primary = dir.join("config.json");
         let anchor = dir.join("anchor.json");
         let primary_w = primary.clone();
         let anchor_w = anchor.clone();
+        let ctx_w = Arc::clone(&ctx);
         queue
             .enqueue_detached("delayed-write", move || {
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 let mut cfg = default_config();
                 cfg["shortcuts"] = json!({ "newTab": "Ctrl+Shift+T" });
-                save_config_to(&primary_w, &anchor_w, &cfg)
+                save_config_to(&ctx_w, &primary_w, &anchor_w, &cfg)
             })
             .unwrap();
 
         let primary_r = primary.clone();
         let anchor_r = anchor.clone();
+        let ctx_r = Arc::clone(&ctx);
         let loaded = queue
-            .run_sync(move || Ok(load_config_from(&primary_r, &anchor_r)))
+            .run_sync(move || Ok(load_config_from(&ctx_r, &primary_r, &anchor_r)))
             .unwrap();
         assert_eq!(loaded["shortcuts"]["newTab"], json!("Ctrl+Shift+T"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_corrupted_emits_once_per_context_and_isolates_contexts() {
+        let sink_a = Arc::new(RecordingEventSink::new());
+        let ctx_a = AppContext::new(Arc::clone(&sink_a) as Arc<dyn crate::event_sink::EventSink>);
+        let sink_b = Arc::new(RecordingEventSink::new());
+        let ctx_b = AppContext::new(Arc::clone(&sink_b) as Arc<dyn crate::event_sink::EventSink>);
+
+        let dir_a = config_test_dir("corrupt-event-a");
+        let primary_a = dir_a.join("config.json");
+        let anchor_a = dir_a.join("anchor.json");
+        std::fs::write(&primary_a, "{broken").unwrap();
+
+        let dir_b = config_test_dir("corrupt-event-b");
+        let primary_b = dir_b.join("config.json");
+        let anchor_b = dir_b.join("anchor.json");
+        std::fs::write(&primary_b, "[1, 2, 3]").unwrap();
+
+        assert_eq!(
+            load_config_from(&ctx_a, &primary_a, &anchor_a),
+            default_config()
+        );
+        assert_eq!(
+            load_config_from(&ctx_a, &primary_a, &anchor_a),
+            default_config()
+        );
+        assert_eq!(
+            sink_a.events(),
+            vec![("config-corrupted".to_string(), json!({}))]
+        );
+        assert!(sink_b.events().is_empty());
+
+        assert_eq!(
+            load_config_from(&ctx_b, &primary_b, &anchor_b),
+            default_config()
+        );
+        assert_eq!(
+            sink_b.events(),
+            vec![("config-corrupted".to_string(), json!({}))]
+        );
+        assert_eq!(sink_a.events().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn config_write_error_emits_to_context_sink_on_detached_failure() {
+        let sink = Arc::new(RecordingEventSink::new());
+        let ctx = AppContext::new(Arc::clone(&sink) as Arc<dyn crate::event_sink::EventSink>);
+        let other_sink = Arc::new(RecordingEventSink::new());
+        let _other_ctx =
+            AppContext::new(Arc::clone(&other_sink) as Arc<dyn crate::event_sink::EventSink>);
+
+        enqueue_config_write_detached(
+            &ctx,
+            "save-shortcuts",
+            true,
+            || Err("disk full".to_string()),
+        )
+        .unwrap();
+        enqueue_config_write_detached(&ctx, "save-window-state", false, || {
+            Err("ignored".to_string())
+        })
+        .unwrap();
+        drain_config_writes(&ctx);
+
+        assert_eq!(
+            sink.events(),
+            vec![(
+                "config-write-error".to_string(),
+                json!({ "operation": "save-shortcuts", "error": "disk full" }),
+            )]
+        );
+        assert!(other_sink.events().is_empty());
+    }
+
+    #[test]
+    fn config_write_queue_drop_handles_drop_from_worker_without_deadlock() {
+        let ctx = AppContext::for_test();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let worker_ctx = Arc::clone(&ctx);
+        ctx.config
+            .queue()
+            .enqueue_detached("self-drop", move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+                drop(worker_ctx);
+                let _ = done_tx.send(());
+                Ok(())
+            })
+            .unwrap();
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker started");
+        // Drop the caller's Arc while the worker holds the last strong ref so
+        // ConfigWriteQueue::drop executes on the worker thread itself.
+        drop(ctx);
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker dropped final AppContext without self-join deadlock");
     }
 
     #[test]
