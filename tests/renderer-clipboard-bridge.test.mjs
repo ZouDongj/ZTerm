@@ -260,15 +260,16 @@ test('HostBridge.events.listenNative preserves raw payload event shape and retur
     assert.doesNotThrow(() => noopB());
 });
 
-test('HostBridge.events.once fires once and live HostBridge.events.removeListener detaches', async () => {
-    const handlers = new Map();
-    const unlistenCounts = new Map();
+test('HostBridge.events.once fires once and live HostBridge.events.removeListener detaches on() without clobbering', async () => {
+    const registrations = new Map(); // channel -> [{ handler, unlistened }]
     const listen = (channel, handler) => {
-        handlers.set(channel, handler);
-        unlistenCounts.set(channel, 0);
+        const entry = { handler, unlistened: 0 };
+        if (!registrations.has(channel)) registrations.set(channel, []);
+        registrations.get(channel).push(entry);
         return Promise.resolve(() => {
-            handlers.delete(channel);
-            unlistenCounts.set(channel, unlistenCounts.get(channel) + 1);
+            entry.unlistened += 1;
+            const list = registrations.get(channel) || [];
+            registrations.set(channel, list.filter((x) => x !== entry));
         });
     };
     const { bridge } = loadBridge({ tauri: true, eventListen: listen });
@@ -276,30 +277,37 @@ test('HostBridge.events.once fires once and live HostBridge.events.removeListene
     const onceSeen = [];
     await bridge.events.once('one-shot', (_ev, payload) => onceSeen.push(payload));
     await drain();
-    handlers.get('one-shot')({ payload: 'first' });
-    assert.equal(handlers.has('one-shot'), false, 'once detaches the Tauri listener after first delivery');
+    const onceEntry = registrations.get('one-shot')[0];
+    onceEntry.handler({ payload: 'first' });
+    assert.deepEqual(registrations.get('one-shot'), [], 'once detaches the Tauri listener after first delivery');
     assert.deepEqual(onceSeen, ['first']);
-    assert.equal(unlistenCounts.get('one-shot'), 1, 'once unlistens after its first event');
+    assert.equal(onceEntry.unlistened, 1, 'once unlistens after its first event');
 
     const onSeen = [];
     const onCb = (_ev, payload) => onSeen.push(payload);
     await bridge.events.on('live-ch', onCb);
     await drain();
-    handlers.get('live-ch')({ payload: 'a' });
+    const onEntry = registrations.get('live-ch')[0];
+    onEntry.handler({ payload: 'a' });
     bridge.events.removeListener('live-ch', onCb);
-    assert.equal(handlers.has('live-ch'), false, 'removeListener detaches the live Tauri listener');
+    assert.deepEqual(registrations.get('live-ch'), [], 'removeListener detaches the live on() listener');
     assert.deepEqual(onSeen, ['a']);
-    assert.equal(unlistenCounts.get('live-ch'), 1, 'removeListener invokes tracked unlisten handle');
+    assert.equal(onEntry.unlistened, 1, 'removeListener invokes tracked unlisten handle');
 
-    // removeListener also detaches a settled live once() listener before it fires.
-    const removedOnceSeen = [];
-    const removedOnceCb = (_ev, payload) => removedOnceSeen.push(payload);
-    await bridge.events.once('once-removed', removedOnceCb);
+    // A concurrent once() for the same (channel, callback) must not overwrite
+    // the tracked on() unlisten handle in liveListeners.
+    const sharedSeen = [];
+    const sharedCb = (_ev, payload) => sharedSeen.push(payload);
+    await bridge.events.on('shared-ch', sharedCb);
+    await bridge.events.once('shared-ch', sharedCb);
     await drain();
-    bridge.events.removeListener('once-removed', removedOnceCb);
-    assert.equal(handlers.has('once-removed'), false, 'removeListener detaches settled live once() listener');
-    assert.deepEqual(removedOnceSeen, []);
-    assert.equal(unlistenCounts.get('once-removed'), 1, 'removeListener invokes once() unlisten handle');
+    const [sharedOn, sharedOnce] = registrations.get('shared-ch');
+    bridge.events.removeListener('shared-ch', sharedCb);
+    assert.equal(sharedOn.unlistened, 1, 'removeListener still detaches the original on() handle');
+    assert.equal(sharedOnce.unlistened, 0, 'live once() is not tracked in liveListeners');
+    sharedOnce.handler({ payload: 'once-only' });
+    assert.equal(sharedOnce.unlistened, 1, 'once() still self-unlistens on firing');
+    assert.deepEqual(sharedSeen, ['once-only']);
 });
 
 test('HostBridge.platform resolves os/isTauri/getCurrentWindow dynamically and safely', () => {

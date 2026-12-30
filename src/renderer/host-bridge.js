@@ -47,11 +47,13 @@
   // Queue listeners registered before __TAURI__ injection and flush once ready.
   var eventQueue = new Map();
   var flushed = false;
-  // channel -> Map(original callback -> unlisten fn). removeListener maps the
-  // original callback back to Tauri's unlisten handle because on() wraps it.
-  // If an event fires before the unlisten promise settles, the handle is
-  // missing and the listener lingers as an inert no-op (callers guard done()
-  // idempotently).
+  // channel -> Map(original callback -> unlisten fn) for live on() listeners.
+  // removeListener maps the original callback back to Tauri's unlisten handle
+  // because on() wraps it. If removed before the unlisten promise settles, the
+  // handle is missing and the listener lingers as an inert no-op (callers guard
+  // done() idempotently). Live once() listeners auto-unlisten when fired and
+  // are intentionally kept out of this map so they cannot clobber a concurrent
+  // on() registration for the same (channel, callback).
   var liveListeners = new Map();
 
   function flushQueue() {
@@ -79,15 +81,6 @@
     var m = liveListeners.get(channel);
     if (!m) { m = new Map(); liveListeners.set(channel, m); }
     m.set(callback, unlisten);
-  }
-
-  function untrackListener(channel, callback) {
-    var m = liveListeners.get(channel);
-    if (!m) return null;
-    var u = m.get(callback);
-    if (u === undefined) return null;
-    m.delete(callback);
-    return u;
   }
 
   function bridgeInvoke(command) {
@@ -129,53 +122,31 @@
 
     once: function(channel, callback) {
       if (getTauri()) {
-        var fired = false;
-        var removed = false;
         var unlisten = null;
-        var detach = function() {
-          if (unlisten) {
-            var u = unlisten;
-            unlisten = null;
-            try { u(); } catch (e) { console.error('[host-bridge] once unlisten', channel, e); }
-          }
-        };
         listenNative(channel, function(event) {
-          if (fired || removed) return;
-          fired = true;
-          untrackListener(channel, callback);
           try { callback({}, event.payload); } catch (e) { console.error(e); }
-          detach();
-        }).then(function(u) {
-          if (typeof u !== 'function') return;
-          unlisten = u;
-          if (fired || removed) {
-            detach();
-          } else {
-            trackListener(channel, callback, function() {
-              removed = true;
-              detach();
-            });
-          }
-        });
-        return Promise.resolve(function() {
-          removed = true;
-          untrackListener(channel, callback);
-          detach();
-        });
+          if (unlisten) unlisten();
+        }).then(function(u) { unlisten = u; });
+        return Promise.resolve(function() { if (unlisten) unlisten(); });
       }
       if (!eventQueue.has(channel)) eventQueue.set(channel, []);
       eventQueue.get(channel).push({ callback: callback, once: true });
       return Promise.resolve(function() {});
     },
 
-    // Remove a callback registered via on()/once() in both pre-Tauri queued
-    // and live Tauri-listener phases (once settled).
+    // Remove queued on()/once() callbacks registered before __TAURI__ injected,
+    // and detach live on() listeners through the tracked unlisten handle (live
+    // once() listeners auto-unlisten on firing and are not tracked here).
     removeListener: function(channel, callback) {
       var q = eventQueue.get(channel);
       if (q) eventQueue.set(channel, q.filter(function(x) { return x.callback !== callback; }));
-      var u = untrackListener(channel, callback);
-      if (u) {
-        try { u(); } catch (e) { console.error('[host-bridge] removeListener', channel, e); }
+      var m = liveListeners.get(channel);
+      if (m) {
+        var u = m.get(callback);
+        if (u) {
+          m.delete(callback);
+          try { u(); } catch (e) { console.error('[host-bridge] removeListener', channel, e); }
+        }
       }
     },
 
