@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
-import { loadVm } from './helpers/renderer-vm.mjs';
+import { loadRendererPersistenceVm } from './helpers/persistence-vm.mjs';
 
 const require = createRequire(import.meta.url);
 require('../src/vendor/xterm.js');
@@ -105,24 +105,13 @@ async function settleReplay(term, maxTurns = 50) {
 // Harness mounting REAL vendored xterm + REAL restore-content + unicode-width +
 // terminal.js + tabs.js + ipc.js + saveConfig + saveTerminal.
 function createRestoreHarness({ viewportCols = 120, viewportRows = 30 } = {}) {
-    const ctx = loadVm();
-    vm.runInContext(src('tab-serialize.js'), ctx, { filename: 'tab-serialize.js' });
-    vm.runInContext(src('restore-content.js'), ctx, { filename: 'restore-content.js' });
-    vm.runInContext(src('unicode-width.js'), ctx, { filename: 'unicode-width.js' });
-    ctx.window.__unicodeWidth = ctx.__unicodeWidth;
+    const ctx = loadRendererPersistenceVm();
     ctx.applyHighlight = data => data;
     ctx._settingsConfig.restoreLocalContent = true;
     ctx.ClipboardAddon = class { activate() {} dispose() {} };
     ctx.WebglAddon = class { activate() {} dispose() {} onContextLoss() {} };
     ctx._createWebLinksAddon = () => ({ activate() {}, dispose() {} });
     ctx._wireSmoothCursorWebgl = () => ({ _adapter: null, setOptions() {}, dispose() {} });
-
-    const mainSrc = src('main.js');
-    vm.runInContext(
-        mainSrc.slice(mainSrc.indexOf('function saveConfig()'), mainSrc.indexOf('setInterval(() => { saveConfig(); }')),
-        ctx,
-        { filename: 'main.js' },
-    );
 
     const viewport = { cols: viewportCols, rows: viewportRows };
     const createdTerms = [];
@@ -1023,15 +1012,13 @@ test('lifecycle symmetry: unwired preservation, split/extract/collapse/drag clea
     tabA._contentCols = 80;
     tabA._contentRows = 30;
     tabA._contentColSegments = [{ offset: 0, cols: 120 }, { offset: 3, cols: 80 }];
-    const settingsSrc = src('settings.js');
-    const saveTermMatch = settingsSrc.match(/function saveTerminal\(\) \{[\s\S]*?\n\}/);
-    assert.ok(saveTermMatch);
     h.ctx.getToggle = id => id !== 'toggle-restore-local';
-    h.ctx.persistSettings = () => Promise.resolve();
     h.ctx.TabManager.profiles = [];
     const origGetById = h.ctx.document.getElementById;
     h.ctx.document.getElementById = () => null;
-    vm.runInContext(saveTermMatch[0], h.ctx);
+    vm.runInContext(src('color-utils.js'), h.ctx, { filename: 'color-utils.js' });
+    vm.runInContext(src('settings-dropdown.js'), h.ctx, { filename: 'settings-dropdown.js' });
+    vm.runInContext(src('settings.js'), h.ctx, { filename: 'settings.js' });
     h.ctx.saveTerminal();
     h.ctx.document.getElementById = origGetById;
 

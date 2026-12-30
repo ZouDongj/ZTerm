@@ -10,10 +10,8 @@
 // unicode-width.js, terminal.js, tabs.js, ipc.js and main.js (saveConfig).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import vm from 'node:vm';
-import { loadVm } from './helpers/renderer-vm.mjs';
+import { loadRendererPersistenceVm } from './helpers/persistence-vm.mjs';
 import { loadSftpVm } from './helpers/sftp-vm.mjs';
 
 const require = createRequire(import.meta.url);
@@ -28,8 +26,6 @@ const {
     normalizeReplayRows,
     MAX_REPLAY_COLS,
 } = require('../src/renderer/restore-content.js');
-
-const src = name => readFileSync(new URL('../src/renderer/' + name, import.meta.url), 'utf8');
 
 function displayWidth(text) {
     let w = 0;
@@ -93,23 +89,12 @@ function settleWrites(term) {
 // Harness mounting REAL vendored xterm + REAL restore-content + unicode-width +
 // terminal.js + tabs.js + ipc.js + saveConfig, with a controllable viewport grid.
 function createRestoreHarness({ viewportCols = 130, viewportRows = 35 } = {}) {
-    const ctx = loadVm();
-    vm.runInContext(src('tab-serialize.js'), ctx, { filename: 'tab-serialize.js' });
-    vm.runInContext(src('restore-content.js'), ctx, { filename: 'restore-content.js' });
-    vm.runInContext(src('unicode-width.js'), ctx, { filename: 'unicode-width.js' });
-    ctx.window.__unicodeWidth = ctx.__unicodeWidth;
+    const ctx = loadRendererPersistenceVm();
     ctx.applyHighlight = data => data;
     ctx._settingsConfig.restoreLocalContent = true;
     ctx.ClipboardAddon = class { activate() {} dispose() {} };
     ctx.WebglAddon = class { activate() {} dispose() {} onContextLoss() {} };
     ctx._createWebLinksAddon = () => ({ activate() {}, dispose() {} });
-
-    const mainSrc = src('main.js');
-    vm.runInContext(
-        mainSrc.slice(mainSrc.indexOf('function saveConfig()'), mainSrc.indexOf('setInterval(() => { saveConfig(); }')),
-        ctx,
-        { filename: 'main.js' },
-    );
 
     const viewport = { cols: viewportCols, rows: viewportRows };
     const createdTerms = [];

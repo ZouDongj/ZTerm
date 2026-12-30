@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
-import { loadVm } from './helpers/renderer-vm.mjs';
+import { loadRendererPersistenceVm } from './helpers/persistence-vm.mjs';
 
 const require = createRequire(import.meta.url);
 require('../src/vendor/xterm.js');
@@ -65,24 +65,13 @@ async function settleReplay(term, maxTurns = 50) {
 }
 
 function createRestoreHarness({ viewportCols = 80, viewportRows = 24 } = {}) {
-    const ctx = loadVm();
-    vm.runInContext(src('tab-serialize.js'), ctx, { filename: 'tab-serialize.js' });
-    vm.runInContext(src('restore-content.js'), ctx, { filename: 'restore-content.js' });
-    vm.runInContext(src('unicode-width.js'), ctx, { filename: 'unicode-width.js' });
-    ctx.window.__unicodeWidth = ctx.__unicodeWidth;
+    const ctx = loadRendererPersistenceVm();
     ctx.applyHighlight = data => data;
     ctx._settingsConfig.restoreLocalContent = true;
     ctx.ClipboardAddon = class { activate() {} dispose() {} };
     ctx.WebglAddon = class { activate() {} dispose() {} onContextLoss() {} };
     ctx._createWebLinksAddon = () => ({ activate() {}, dispose() {} });
     ctx._wireSmoothCursorWebgl = () => ({ _adapter: null, setOptions() {}, dispose() {} });
-
-    const mainSrc = src('main.js');
-    vm.runInContext(
-        mainSrc.slice(mainSrc.indexOf('function saveConfig()'), mainSrc.indexOf('setInterval(() => { saveConfig(); }')),
-        ctx,
-        { filename: 'main.js' },
-    );
 
     const viewport = { cols: viewportCols, rows: viewportRows };
     const createdTerms = [];
@@ -559,9 +548,10 @@ test('alt-screen output preserves pending separator, lifecycle clears reset it, 
     await settleReplay(symTab.term);
     assert.equal(symTab._replaySeparatorPending, true);
 
-    vm.runInContext(src('settings.js').match(/function saveTerminal\(\) \{[\s\S]*?\n\}/)[0], hSym.ctx, { filename: 'settings.js' });
+    vm.runInContext(src('color-utils.js'), hSym.ctx, { filename: 'color-utils.js' });
+    vm.runInContext(src('settings-dropdown.js'), hSym.ctx, { filename: 'settings-dropdown.js' });
+    vm.runInContext(src('settings.js'), hSym.ctx, { filename: 'settings.js' });
     hSym.ctx.getToggle = id => id !== 'toggle-restore-local';
-    hSym.ctx.persistSettings = () => Promise.resolve();
     hSym.ctx.saveTerminal();
     assert.equal(symTab._replaySeparatorPending, undefined, 'saveTerminal(restoreLocalContent=false) clears _replaySeparatorPending');
 

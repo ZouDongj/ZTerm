@@ -436,6 +436,7 @@ export function loadPersistenceVm({
     closingTabs = new Set(),
     restored = true,
     inputs = {},
+    includeTerminal = false,
 } = {}) {
     const tq = new TimerQueue();
     const intervals = new Map();
@@ -615,6 +616,9 @@ export function loadPersistenceVm({
 
     vm.createContext(ctx);
     for (const file of PERSISTENCE_SCRIPTS) {
+        if (includeTerminal && file === 'settings-dropdown.js') {
+            vm.runInContext(readRenderer('terminal.js'), ctx, { filename: 'terminal.js' });
+        }
         vm.runInContext(readRenderer(file), ctx, { filename: file });
     }
     calls.length = 0;
@@ -737,9 +741,13 @@ export function loadRendererPersistenceVm(options = {}) {
 
     // Remove the empty saveConfig stub from renderer-vm.mjs so main.js installs
     // the real production saveConfig, resetSaveConfigCache, and _handleBeforeQuit.
+    // Load unicode-width.js and mirror __unicodeWidth onto ctx.window because
+    // renderer-vm.mjs keeps ctx.window as a separate object from globalThis.
     delete ctx.saveConfig;
-    for (const file of ['tab-serialize.js', 'restore-content.js', 'main.js']) {
+    for (const file of ['tab-serialize.js', 'restore-content.js', 'unicode-width.js']) {
         vm.runInContext(readRenderer(file), ctx, { filename: file });
     }
+    ctx.window.__unicodeWidth = ctx.__unicodeWidth;
+    vm.runInContext(readRenderer('main.js'), ctx, { filename: 'main.js' });
     return ctx;
 }
