@@ -71,10 +71,10 @@ ipcRenderer.on('window-state-changed', (event, { maximized }) => {
 let _maxSyncSeq = 0;
 function _syncMaximizeStateFromWindow() {
     const runQuery = () => {
-        const tauriWindow = (window.__TAURI__ && window.__TAURI__.window) || null;
-        if (!tauriWindow || typeof tauriWindow.getCurrentWindow !== 'function') return;
-        let win = null;
-        try { win = tauriWindow.getCurrentWindow(); } catch (e) { return; }
+        const win = window.HostBridge && window.HostBridge.platform &&
+            typeof window.HostBridge.platform.getCurrentWindow === 'function'
+            ? window.HostBridge.platform.getCurrentWindow()
+            : null;
         if (!win || typeof win.isMaximized !== 'function') return;
         const seq = ++_maxSyncSeq; // only the latest query may apply its answer
         Promise.resolve(win.isMaximized())

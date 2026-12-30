@@ -522,6 +522,24 @@ export function loadVm({ wireSmoothCursorStub = true } = {}) {
         },
     };
     ctx.globalThis = ctx;
+    ctx.window.HostBridge = {
+        clipboard: clip,
+        platform: {
+            isTauri: () => !!(ctx.window.__TAURI__ && ctx.window.__TAURI__.event),
+            getCurrentWindow: () => {
+                const tw = ctx.window.__TAURI__ && ctx.window.__TAURI__.window;
+                if (!tw || typeof tw.getCurrentWindow !== 'function') return null;
+                try { return tw.getCurrentWindow() || null; } catch (e) { return null; }
+            },
+        },
+        events: {
+            listenNative: (ch, handler) => {
+                const ev = ctx.window.__TAURI__ && ctx.window.__TAURI__.event;
+                if (ev && typeof ev.listen === 'function') return ev.listen(ch, handler);
+                return Promise.resolve(() => {});
+            },
+        },
+    };
     vm.createContext(ctx);
     // _sftpAnimating is an sftp.js global in the page; sftp.js is not loaded
     // in this VM, so predeclare it (same convention as _windowResizing) —

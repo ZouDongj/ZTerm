@@ -600,6 +600,7 @@ test('main.js _syncMaximizeStateFromWindow throttles rapid resize bursts with le
     const winEl = makeClassEl('div', ['window']);
 
     const harness = loadMainMinimalVm({
+        scripts: ['host-bridge.js'],
         startNow: 1000,
         useFakeDate: true,
         globals: { Icons: { iconSvg } },
@@ -648,6 +649,7 @@ test('main.js window-state-changed cancels pending _syncMaximizeStateFromWindow.
     const winEl = makeClassEl('div', ['window']);
 
     const harness = loadMainMinimalVm({
+        scripts: ['host-bridge.js'],
         startNow: 2000,
         useFakeDate: true,
         globals: { Icons: { iconSvg } },

@@ -341,7 +341,7 @@ function _textMenuItems(el) {
     // overwriting this one.
     const writeClipboard = (text) => {
         try {
-            const bridge = window.require && window.require('electron').clipboard;
+            const bridge = window.HostBridge && window.HostBridge.clipboard;
             if (bridge && typeof bridge.noteDirectWrite === 'function') bridge.noteDirectWrite();
         } catch (e) {}
         return ipcRenderer.invoke('clipboard-write-text', { text });

@@ -13,7 +13,7 @@
 //   local-path-stat auto-answers "not a directory" (staged overrides via
 //   statAnswers) so drop tests drive the real guard.
 // Backend events are dispatched through the shared seam's __emit (the same
-// channel/payload path ipc-polyfill delivers). Effects only ever name SYNTHETIC
+// channel/payload path host-bridge delivers). Effects only ever name SYNTHETIC
 // sessions (sessA/sessB) and synthetic paths — no real SSH, files, dialogs or
 // clipboard.
 //
@@ -206,7 +206,7 @@ export async function loadSftpVm() {
     const settle = (call, value) => { call.settled = true; call.resolve(value); };
     const fail = (call, err) => { call.settled = true; call.reject(err instanceof Error ? err : new Error(String(err))); };
     const of = (cmd) => calls.filter(c => c.cmd === cmd);
-    // Backend event through the REAL ipcRenderer.on handlers (ipc-polyfill shape).
+    // Backend event through the REAL ipcRenderer.on handlers (host-bridge shape).
     const emit = (ch, payload) => ctx.__emit(ch, payload);
 
     return {

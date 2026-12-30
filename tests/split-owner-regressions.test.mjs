@@ -277,6 +277,10 @@ function loadVm() {
             __imeCaretAnchor: {
                 patchTerminal(term, opts) { imeProviders.set(term, opts.perceivedCaret); return true; },
             },
+            HostBridge: {
+                clipboard: clip,
+                platform: { isTauri: () => false },
+            },
         },
         // Recording event bus: ipc.js registers its REAL handlers at load
         // time; tests dispatch synthetic backend events through them.

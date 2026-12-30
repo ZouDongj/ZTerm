@@ -1,4 +1,4 @@
-// ipc-polyfill flushQueue: every queued channel's dispatch closure must bind
+// HostBridge flushQueue: every queued channel's dispatch closure must bind
 // its OWN channel. The loop declared the iteration variable with `var`, so
 // after the loop every closure read the LAST channel — a queued `on('a')` and
 // `on('b')` both dispatched channel b's callbacks: events crossed channels on
@@ -9,9 +9,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const polyfillSrc = readFileSync(new URL('../src/ipc-polyfill.js', import.meta.url), 'utf8');
+const bridgeSrc = readFileSync(new URL('../src/renderer/host-bridge.js', import.meta.url), 'utf8');
 
-// Load the polyfill with __TAURI__ NOT yet injected (the queueing race the
+// Load HostBridge with __TAURI__ NOT yet injected (the queueing race the
 // flush path exists for), then inject it and run one poll tick to flush.
 function loadDeferredTauri() {
     const tauriListeners = new Map(); // channel -> handler Tauri's listen registered
@@ -24,9 +24,9 @@ function loadDeferredTauri() {
     };
     ctx.globalThis = ctx;
     vm.createContext(ctx);
-    vm.runInContext(polyfillSrc, ctx, { filename: 'ipc-polyfill.js' });
+    vm.runInContext(bridgeSrc, ctx, { filename: 'renderer/host-bridge.js' });
 
-    const on = (channel, cb) => ctx.window.electron.ipcRenderer.on(channel, cb);
+    const on = (channel, cb) => ctx.window.HostBridge.events.on(channel, cb);
     const injectTauri = () => {
         ctx.window.__TAURI__ = {
             core: { invoke: () => Promise.resolve() },
@@ -36,7 +36,7 @@ function loadDeferredTauri() {
         };
     };
     const flush = () => {
-        assert.ok(pollTicks.length > 0, 'the polyfill armed its __TAURI__ poll');
+        assert.ok(pollTicks.length > 0, 'HostBridge armed its __TAURI__ poll');
         pollTicks[pollTicks.length - 1](); // one 100ms poll tick: sees Tauri, flushes
     };
     const emit = (channel, payload) => tauriListeners.get(channel)({ payload });

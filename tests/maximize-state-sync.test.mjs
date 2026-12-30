@@ -52,6 +52,7 @@ function fixture(respond, { getCurrentWindow } = {}) {
     const winEl = mkEl();
     const tauriGetWindow = getCurrentWindow || (() => ({ isMaximized: () => respond() }));
     const vm = loadMainMinimalVm({
+        scripts: ['host-bridge.js'],
         startNow: 1000,
         useFakeDate: true,
         globals: { Icons: { iconSvg } },
@@ -152,6 +153,10 @@ test('missing or broken Tauri API: sync is a silent no-op, presentation untouche
     const plain = fixture(() => { throw new Error('must not be called'); });
     plain.ctx.window.__TAURI__ = undefined;
     plain.btn.innerHTML = 'untouched';
+    assert.doesNotThrow(() => plain.fireResize());
+    await flush();
+    assert.equal(plain.btn.innerHTML, 'untouched');
+    plain.ctx.window.HostBridge = undefined;
     assert.doesNotThrow(() => plain.fireResize());
     await flush();
     assert.equal(plain.btn.innerHTML, 'untouched');
